@@ -28,6 +28,7 @@ v0.34.2 Phase 3/5 增强（不改变 A–F 与现有 API）：
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 import uuid
@@ -37,7 +38,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any
 
-from sqlalchemy import Column, DateTime, Integer, String, and_, case, func, or_, select
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.exc import IntegrityError, OperationalError, PendingRollbackError, SQLAlchemyError
 
 from .. import billing, observability, wechatpay
@@ -45,7 +46,13 @@ from ..audit import record_audit
 from ..billing import BillingError
 from ..clock import iso_utc, utc_now
 from ..db import session_scope
-from ..models import Base, CreditTransaction, RechargeOrder
+from ..models import (
+    Base,
+    CreditTransaction,
+    RechargeOrder,
+    ReconciliationCursor,
+    ReconciliationScheduleState,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -56,21 +63,11 @@ _UNPAID_STATES = frozenset(
 )
 _PAYING_STATES = frozenset({"USERPAYING", "ACCEPTPAY"})
 
-# v0.34.3：扫描游标持久化（跨 Worker / 重启仍可继续推进，消除固定候选池饥饿）。
-# 模型放在本模块避免与 v0.34.3 Phase 4 的告警模型改动冲突；迁移见
-# 0020_reconciliation_scan_cursor（同时 create_all 幂等建表）。
-class ReconciliationCursor(Base):
-    __tablename__ = "reconciliation_scan_cursors"
+# v0.34.3：扫描游标持久化模型于 v0.34.4 统一迁移到 bidcraft.models（保持本模块别名兼容）。
+# 真实权威调度状态在 reconciliation_schedule_state；下面的进程内结构只作为短期读缓存，
+# 且永不覆盖数据库状态。
 
-    scope = Column(String(120), primary_key=True)
-    last_created_at = Column(DateTime, nullable=True)
-    last_order_id = Column(String(64), nullable=True)
-    cycle = Column(Integer, nullable=False, default=0)
-    updated_at = Column(DateTime, nullable=False, default=utc_now, onupdate=utc_now)
-
-
-# 有界调度游标：进程内记录上次扫描时间与连续失败次数，避免旧/异常订单长期
-# 霸占批次。上限防止长期运行内存增长；超出后淘汰最早条目。
+# 有界调度缓存（兼容 shim）：测试与进程重启时清空；数据库为唯一权威来源。
 _MAX_SCHEDULE_ENTRIES = 10_000
 _SCHEDULE_LOCK = threading.Lock()
 _SCHEDULE_STATE: OrderedDict[str, tuple[float, int]] = OrderedDict()
@@ -93,6 +90,8 @@ def _schedule_info(order_id: str) -> tuple[float | None, int]:
 
 
 def _remember_scan(order_id: str, *, retryable: bool, timestamp: float) -> None:
+    """兼容缓存写入；数据库是权威来源，本缓存永不参与调度判定。"""
+
     with _SCHEDULE_LOCK:
         previous_failures = _SCHEDULE_STATE.get(order_id, (timestamp, 0))[1]
         failures = min(previous_failures + 1, 16) if retryable else 0
@@ -100,6 +99,96 @@ def _remember_scan(order_id: str, *, retryable: bool, timestamp: float) -> None:
         _SCHEDULE_STATE.move_to_end(order_id)
         while len(_SCHEDULE_STATE) > _MAX_SCHEDULE_ENTRIES:
             _SCHEDULE_STATE.popitem(last=False)
+
+
+from .reliability import (  # noqa: E402 - 放在 compat shim 之后避免循环依赖
+    ScanLease,
+    acquire_scan_lease,
+    get_backoff_policy,
+    load_schedule_states,
+    record_schedule_failure,
+    record_schedule_success,
+    refresh_scan_lease,
+    release_scan_lease,
+    verify_scan_lease,
+)
+
+
+def _persist_schedule_result(db, *, scope: str, order: Any, result: Any,
+                             exc: BaseException | None) -> bool:
+    """把调度结果写入数据库（独立于账务 SAVEPOINT），返回是否写回成功。"""
+
+    _remember_scan(str(order.id), retryable=bool(result.retryable), timestamp=time.monotonic())
+    nested = None
+    try:
+        nested = db.begin_nested()  # 调度写回失败绝不回滚已完成的账务操作
+        if result.retryable:
+            ok = record_schedule_failure(
+                db, scope=scope, order_id=str(order.id),
+                exc=exc or SQLAlchemyError(result.reason_code or "retryable"), result=result,
+                reason_code=str(result.reason_code or ""),
+            )
+        else:
+            ok = record_schedule_success(db, scope=scope, order_id=str(order.id))
+        nested.commit()
+    except SQLAlchemyError:
+        ok = False
+        try:
+            if nested is not None:
+                nested.rollback()
+        except SQLAlchemyError:  # noqa: BLE001 - 事务已失效
+            pass
+    if not ok:
+        # 数据库异常不得产生「调度成功」的假象，也不得吞掉账务结果。
+        result.retryable = True
+        result.detail["schedule_write_failed"] = True
+        observability.increment("bidcraft_reconciliation_schedule_write_failure_total")
+    return ok
+
+
+_DEFAULT_WORKER_ID = f"worker-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+_LEASE_TTL_SECONDS = max(0.01, float(os.environ.get("BIDCRAFT_RECONCILE_LEASE_TTL", "60")))
+# 心跳：每处理 N 笔（或超过 TTL/3 时间）刷新租约；刷新失败立即停止扫描。
+_LEASE_REFRESH_EVERY = max(1, int(os.environ.get("BIDCRAFT_RECONCILE_LEASE_REFRESH_EVERY", "16")))
+
+
+def _worker_id() -> str:
+    """Worker 唯一标识；可由部署环境注入，保证多 Worker 不重复。"""
+
+    return os.environ.get("BIDCRAFT_WORKER_ID") or _DEFAULT_WORKER_ID
+
+
+def _db_error_report(*, dry_run: bool, error_class: str) -> dict[str, Any]:
+    """数据库/租约获取失败：明确失败，绝不虚报调度成功。"""
+
+    failed_at = utc_now()
+    return {
+        "dry_run": bool(dry_run), "scanned": 0, "processed": 0,
+        "counts": {state: 0 for state in "ABCDEF"}, "results": [],
+        "batch_id": "", "total": 0, "reconciled": 0,
+        "already_reconciled": 0, "would_reconcile": 0, "not_paid": 0,
+        "pending": 0, "failed": 1, "conflict": 0, "retryable": 1,
+        "outcome_counts": {"DATABASE_ERROR": 1},
+        "started_at": iso_utc(failed_at), "finished_at": iso_utc(failed_at),
+        "duration_ms": 0.0, "commit_verified": False,
+        "commit_error_class": error_class,
+    }
+
+
+def _busy_report(*, dry_run: bool = True) -> dict[str, Any]:
+    """租约被占用时返回明确 SKIP，不产生任何扫描或账务副作用。"""
+
+    now = utc_now()
+    return {
+        "dry_run": bool(dry_run), "scanned": 0, "processed": 0,
+        "counts": {state: 0 for state in "ABCDEF"}, "results": [],
+        "batch_id": uuid.uuid4().hex[:12], "total": 0, "reconciled": 0,
+        "already_reconciled": 0, "would_reconcile": 0, "not_paid": 0,
+        "pending": 0, "failed": 0, "conflict": 0, "retryable": 0,
+        "outcome_counts": {}, "lease_busy": True,
+        "commit_verified": True, "started_at": iso_utc(now),
+        "finished_at": iso_utc(now), "duration_ms": 0.0,
+    }
 
 
 @dataclass
@@ -613,10 +702,14 @@ def _scan_page(db, *, older_than_seconds: int | None, limit: int,
     )
 
 
-def _advance_cursor(db, scope: str, orders: list[RechargeOrder], *, wrapped: bool) -> None:
-    """批次结束推进游标；无处理订单时不写入，避免高频无意义更新。"""
+def _advance_cursor(db, scope: str, orders: list[RechargeOrder], *, wrapped: bool,
+                    lease: ScanLease | None = None) -> None:
+    """批次结束推进游标；失效 Worker 必须通过 fencing 校验才能写入。"""
 
     if not orders:
+        return
+    if lease is not None and not verify_scan_lease(db, lease):
+        # Lease 已过期或被新 Worker 抢占：绝不推进 Cursor。
         return
     row = _cursor_row(db, scope)
     if row is None:
@@ -631,17 +724,20 @@ def _advance_cursor(db, scope: str, orders: list[RechargeOrder], *, wrapped: boo
     observability.increment("bidcraft_reconciliation_scan_total")
 
 
-def _candidate_orders(db, *, older_than_seconds: int | None, limit: int) -> list[RechargeOrder]:
-    """无饥饿扫描：持久化 keyset 游标逐页推进，末尾回卷并保留有界退避。
+def _candidate_orders(db, *, older_than_seconds: int | None, limit: int,
+                      lease: ScanLease | None = None) -> list[RechargeOrder]:
+    """无饥饿扫描：持久化 keyset 游标逐页推进，退避状态来自数据库。
 
-    旧实现固定取创建时间最早的 5000 条，超过池子的订单可能永远扫不到；
-    本实现每批只取有界一页，游标跨 Worker/重启持久保存，逐轮覆盖全部订单。
+    v0.34.4 起失败次数与下次重试时间由 ``reconciliation_schedule_state`` 提供，
+    Worker 重启 / 多 Worker 共享同一份权威状态；进程内缓存仅作兼容。
     """
 
     scope = _cursor_scope(older_than_seconds)
     # 兼容尚未执行 Alembic 的历史库：幂等补齐本模块定义的表。
     Base.metadata.create_all(
-        db.get_bind(), tables=[ReconciliationCursor.__table__], checkfirst=True
+        db.get_bind(),
+        tables=[ReconciliationCursor.__table__, ReconciliationScheduleState.__table__],
+        checkfirst=True,
     )
     cursor = _cursor_row(db, scope)
     page = _scan_page(
@@ -659,22 +755,26 @@ def _candidate_orders(db, *, older_than_seconds: int | None, limit: int) -> list
             db, older_than_seconds=older_than_seconds, limit=limit, cursor=None
         )
 
-    now = time.monotonic()
+    now = get_backoff_policy().now_fn()
+    states = load_schedule_states(db, scope, [str(order.id) for order in page])
     selected: list[tuple[int, Any, RechargeOrder]] = []
     for order in page:
-        last, failures = _schedule_info(str(order.id))
+        state = states.get(str(order.id))
         priority = 0 if order.status == "pending" else 3
-        if failures > 0:
-            backoff = min(300.0, 30.0 * (2 ** min(failures - 1, 4)))
-            if last is not None and now - last < backoff:
+        if state is not None and int(state.failure_count or 0) > 0:
+            next_retry = state.next_retry_at
+            # 时间统一 naive UTC；若异常库里存在 tz-aware 值则先归一化比较。
+            retry_at = next_retry.replace(tzinfo=None) if next_retry is not None else None
+            if retry_at is None or retry_at > now:
                 observability.increment("bidcraft_reconciliation_scan_skipped_total")
                 continue  # 退避期内不查询 provider，但游标仍推进
             priority += 1
-        elif last is not None and now - last < 60.0:
+        elif (state is not None and state.last_success_at is not None
+              and (now - state.last_success_at.replace(tzinfo=None)).total_seconds() < 60.0):
             priority += 2
         selected.append((priority, str(order.id), order))
     selected.sort(key=lambda row: (row[0], row[1]))
-    _advance_cursor(db, scope, page, wrapped=wrapped)
+    _advance_cursor(db, scope, page, wrapped=wrapped, lease=lease)
     return [row[2] for row in selected[:limit]]
 
 
@@ -776,43 +876,77 @@ def reconcile_all(
     older_than_seconds: int | None = None,
     limit: int = 200,
     actor: dict[str, Any] | None = None,
+    _lease: ScanLease | None = None,
 ) -> dict[str, Any]:
-    """批量对账：单笔异常隔离 + 结构化统计；保留 v0.34.1 返回字段。"""
+    """批量对账：单笔异常隔离 + 结构化统计；保留 v0.34.1 返回字段。
+
+    ``_lease`` 为内部参数：自管理路径抢占的租约传给内层调用，避免重复抢占。
+    """
 
     if db is None:
         # 自管理事务：批次报告必须等外层提交完成后再定稿，提交失败时不得虚报入账。
+        # v0.34.4：租约在独立短事务中抢占并提交，保证扫描期间其他 Worker 能看到。
+        scope = _cursor_scope(older_than_seconds)
+        lease: ScanLease | None = None
+        try:
+            with session_scope() as lease_db:
+                lease = acquire_scan_lease(
+                    lease_db, scope=scope, owner=_worker_id(), ttl_seconds=_LEASE_TTL_SECONDS
+                )
+        except Exception as exc:  # noqa: BLE001 - 数据库异常不得虚报成功
+            logger.error("payment.reconcile lease_acquire_failed error=%s", type(exc).__name__)
+            return _db_error_report(dry_run=dry_run, error_class=type(exc).__name__)
+        if lease is None:
+            return _busy_report(dry_run=dry_run)
+
         # SQLite 并发 Worker 写入扫描游标时可能短暂 locked，使用有界重试；
         # 重试前事务已回滚，不会保留上一轮的入账意图。
         report: dict[str, Any] | None = None
         committed = False
         commit_error_class = ""
-        for attempt in range(5):
+        try:
+            for attempt in range(5):
+                try:
+                    with session_scope() as check_db:
+                        if not verify_scan_lease(check_db, lease):
+                            observability.increment(
+                                "bidcraft_reconciliation_stale_worker_rejected_total"
+                            )
+                            return _busy_report(dry_run=dry_run)
+                    with session_scope() as own_db:
+                        report = reconcile_all(
+                            own_db, dry_run=dry_run, query_fn=query_fn,
+                            older_than_seconds=older_than_seconds, limit=limit,
+                            actor=actor, _lease=lease,
+                        )
+                    committed = True
+                    break
+                except Exception as exc:  # noqa: BLE001 - 提交失败也要给出真实结果
+                    commit_error_class = type(exc).__name__
+                    summary = _safe_error_summary(exc)
+                    is_lock = isinstance(exc, OperationalError) and (
+                        "locked" in summary.lower() or "busy" in summary.lower()
+                    )
+                    if is_lock and attempt < 4:
+                        logger.warning(
+                            "payment.reconcile commit_locked retry=%s error_class=%s",
+                            attempt + 1, commit_error_class,
+                        )
+                        time.sleep(0.05 * (attempt + 1))
+                        continue
+                    logger.error(
+                        "payment.reconcile commit_failed error_class=%s summary=%s",
+                        commit_error_class, summary,
+                    )
+                    break
+        finally:
+            # 正常/异常释放都必须 fencing；旧 Worker 不能释放新 Worker 的租约。
             try:
-                with session_scope() as own_db:
-                    report = reconcile_all(
-                        own_db, dry_run=dry_run, query_fn=query_fn,
-                        older_than_seconds=older_than_seconds, limit=limit, actor=actor,
-                    )
-                committed = True
-                break
-            except Exception as exc:  # noqa: BLE001 - 提交失败也要给出真实结果
-                commit_error_class = type(exc).__name__
-                summary = _safe_error_summary(exc)
-                is_lock = isinstance(exc, OperationalError) and (
-                    "locked" in summary.lower() or "busy" in summary.lower()
-                )
-                if is_lock and attempt < 4:
-                    logger.warning(
-                        "payment.reconcile commit_locked retry=%s error_class=%s",
-                        attempt + 1, commit_error_class,
-                    )
-                    time.sleep(0.05 * (attempt + 1))
-                    continue
-                logger.error(
-                    "payment.reconcile commit_failed error_class=%s summary=%s",
-                    commit_error_class, summary,
-                )
-                break
+                with session_scope() as release_db:
+                    release_scan_lease(release_db, lease)
+            except Exception as exc:  # noqa: BLE001 - 释放失败由 TTL 兜底回收
+                logger.warning("payment.reconcile lease_release_failed error=%s",
+                               type(exc).__name__)
         if report is None:
             return {
                 "dry_run": bool(dry_run), "scanned": 0, "processed": 0,
@@ -823,7 +957,7 @@ def reconcile_all(
                 "outcome_counts": {"DATABASE_ERROR": 1},
                 "started_at": iso_utc(failed_at := utc_now()),
                 "finished_at": iso_utc(failed_at), "duration_ms": 0.0,
-                "commit_verified": True, "commit_error_class": commit_error_class,
+                "commit_verified": False, "commit_error_class": commit_error_class,
             }
         return _finalize_report_after_commit(report, committed=committed)
 
@@ -831,14 +965,53 @@ def reconcile_all(
     started_at = utc_now()
     started = time.monotonic()
     capped = max(1, min(1000, int(limit)))
-    orders = _candidate_orders(
-        db, older_than_seconds=older_than_seconds, limit=capped
-    )
+    scope = _cursor_scope(older_than_seconds)
+    local_lease = _lease is None
+    lease = _lease
+    if lease is None:
+        lease = acquire_scan_lease(
+            db, scope=scope, owner=_worker_id(), ttl_seconds=_LEASE_TTL_SECONDS
+        )
+    if lease is None:
+        return _busy_report(dry_run=dry_run)
+    try:
+        orders = _candidate_orders(
+            db, older_than_seconds=older_than_seconds, limit=capped, lease=lease
+        )
+    except Exception:
+        if local_lease:
+            release_scan_lease(db, lease)
+        raise
 
     results: list[OrderReconciliation] = []
     session_broken = False
-    for order in orders:
+    last_refresh = time.monotonic()
+    for index, order in enumerate(orders):
         item_started = time.monotonic()
+        # v0.34.4 租约心跳：TTL 可能短于整批扫描时间，处理中必须续租；
+        # 任何 fencing 失败都停止后续订单，避免双 Worker 同时有效。
+        if lease is not None and not session_broken and index:
+            due = (
+                index % _LEASE_REFRESH_EVERY == 0
+                or time.monotonic() - last_refresh >= _LEASE_TTL_SECONDS / 3
+            )
+            if due:
+                try:
+                    renewed = refresh_scan_lease(
+                        db, lease, ttl_seconds=_LEASE_TTL_SECONDS
+                    )
+                except SQLAlchemyError:
+                    renewed = None
+                last_refresh = time.monotonic()
+                if renewed is None:
+                    observability.increment(
+                        "bidcraft_reconciliation_stale_worker_rejected_total"
+                    )
+                    logger.warning(
+                        "payment.reconcile lease_refresh_failed scope=%s", scope
+                    )
+                    break
+                lease = renewed
         if session_broken:
             result = classify_reconciliation_exception(
                 db, order, SQLAlchemyError("批次事务已失效，停止后续入账"),
@@ -849,6 +1022,7 @@ def reconcile_all(
             results.append(result)
             continue
         remote: dict[str, object] | None = None
+        failure_exc: BaseException | None = None
         try:
             # Provider 查询在事务外执行，避免持有数据库锁等待外部网络。
             remote = _query(order.out_trade_no, query_fn)
@@ -867,6 +1041,7 @@ def reconcile_all(
                     raise
                 raise
         except Exception as exc:  # noqa: BLE001 - 单笔异常必须隔离
+            failure_exc = exc
             txn = str((remote or {}).get("transaction_id") or "")
             result = classify_reconciliation_exception(
                 db, order, exc, txn=txn, batch_id=batch_id
@@ -879,9 +1054,14 @@ def reconcile_all(
                 batch_id, result.order_id, result.error_class,
                 result.reason_code, result.retryable,
             )
-        _remember_scan(
-            str(order.id), retryable=result.retryable, timestamp=time.monotonic()
-        )
+        if session_broken:
+            # 数据库事务已失效：不能写入调度状态，也不能虚报成功。
+            result.retryable = True
+            result.detail["schedule_write_failed"] = True
+        else:
+            _persist_schedule_result(
+                db, scope=scope, order=order, result=result, exc=failure_exc
+            )
         _log_item(result, batch_id=batch_id, duration_ms=(time.monotonic() - item_started) * 1000)
         results.append(result)
 
@@ -929,6 +1109,9 @@ def reconcile_all(
             or sum(1 for r in results if r.already_reconciled) != report["already_reconciled"]
             or sum(1 for r in results if r.would_reconcile) != report["would_reconcile"]):
         raise RuntimeError("批次守恒失败：入账语义统计与逐笔结果不一致")
+    if local_lease:
+        # 仅释放本调用抢占的租约；传入租约由外层负责（fencing 校验）。
+        release_scan_lease(db, lease)
     logger.info(
         "payment.reconcile batch batch_id=%s processed=%s reconciled=%s conflict=%s "
         "retryable=%s duration_ms=%.1f",

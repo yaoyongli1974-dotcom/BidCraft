@@ -1463,6 +1463,110 @@ class AlertStateRow(Base):
     )
 
 
+# ---------------------------------------------------------------------------
+# v0.34.4：可靠性持久化模型。全部字段有界、时间统一 naive UTC（与 utcnow 一致）。
+# ---------------------------------------------------------------------------
+
+
+class ReconciliationCursor(Base):
+    """扫描 keyset 游标；v0.34.4 在 0021 迁移中增加原子租约字段。"""
+
+    __tablename__ = "reconciliation_scan_cursors"
+
+    scope: Mapped[str] = mapped_column(String(120), primary_key=True)
+    last_created_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_order_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    cycle: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, default=utc_now, onupdate=utc_now
+    )
+    # v0.34.4 租约（0021）：抢占必须用条件 UPDATE + rowcount，禁止先 SELECT 后 UPDATE。
+    lease_owner: Mapped[str] = mapped_column(String(80), nullable=False, default="")
+    lease_token: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    lease_generation: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    lease_acquired_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class ReconciliationScheduleState(Base):
+    """每笔订单的持久化调度退避状态；进程内 `_SCHEDULE_STATE` 仅为兼容短期缓存。"""
+
+    __tablename__ = "reconciliation_schedule_state"
+    __table_args__ = (
+        Index("ix_reconciliation_schedule_next_retry", "scope", "next_retry_at"),
+    )
+
+    scope: Mapped[str] = mapped_column(String(120), primary_key=True)
+    order_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    failure_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    next_retry_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_failure_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_failure_class: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    last_failure_reason: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    last_success_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    schedule_updated_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, default=utc_now, onupdate=utc_now
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utc_now)
+
+
+class AlertOutbox(Base):
+    """告警通知持久化 Outbox：稳定 Event ID + 幂等投递状态机。"""
+
+    __tablename__ = "alert_outbox"
+    __table_args__ = (
+        Index("ix_alert_outbox_status_next_retry", "status", "next_retry_at"),
+        Index("ix_alert_outbox_claim", "claimed_by", "claim_expires_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    event_id: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
+    fingerprint: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    event_type: Mapped[str] = mapped_column(String(32), nullable=False, default="FIRING")
+    payload: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="PENDING")
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    next_retry_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    claimed_by: Mapped[str] = mapped_column(String(80), nullable=False, default="")
+    claim_token: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    claim_expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_error_class: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    last_error_summary: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, default=utc_now, onupdate=utc_now
+    )
+
+
+class AlertArchive(Base):
+    """告警历史归档：裁剪前必须先写入归档，checksum 用于完整性验证。"""
+
+    __tablename__ = "alert_archive"
+    __table_args__ = (
+        Index("ix_alert_archive_fp_created", "fingerprint", "created_at"),
+        Index("ix_alert_archive_batch", "archive_batch_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    event_id: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
+    fingerprint: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    event_type: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    severity: Mapped[str] = mapped_column(String(24), nullable=False, default="")
+    message: Mapped[str] = mapped_column(String(512), nullable=False, default="")
+    metric: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    value: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    threshold: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    labels: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    notification_status: Mapped[str] = mapped_column(String(24), nullable=False, default="")
+    created_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    archived_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utc_now)
+    archive_batch_id: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    archive_checksum: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+
+
 class AlertEventRow(Base):
     """告警事件流水（FIRING/REPEAT/RESOLVED/NOTIFICATION_FAILED/ACKNOWLEDGED）。"""
 
@@ -1487,6 +1591,8 @@ class AlertEventRow(Base):
     notification_owner: Mapped[str] = mapped_column(
         String(80), nullable=False, default=""
     )
+    # v0.34.4：稳定事件 ID（与 alert_outbox.event_id 一致；历史行为空）。
+    event_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, default=utc_now, index=True
     )
