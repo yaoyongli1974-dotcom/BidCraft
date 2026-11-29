@@ -14,10 +14,15 @@ v0.34.2 Phase 2：不再使用 ``bundle.extractall()``；任何 ZIP 安全异常
 
 from __future__ import annotations
 
+import ast
+import logging
 import os
+import re
+import shutil
 import sqlite3
 import subprocess
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 from sqlalchemy import create_engine, select, text
@@ -26,37 +31,344 @@ from sqlalchemy.engine import make_url
 from ..config import settings
 from .restore_zip import UnsafeBackupError, safe_extract_backup
 
-EXPECTED_HEAD = "0018_file_checksums"
+logger = logging.getLogger("bidcraft.services.restore_drill")
+
+
+def _alembic_head() -> str:
+    """从迁移文件读取唯一 head，避免演练硬编码易变的 revision 号。"""
+
+    versions = Path(__file__).resolve().parents[1] / "migrations" / "versions"
+    revisions: set[str] = set()
+    down_revisions: set[str] = set()
+    for file in sorted(versions.glob("*.py")):
+        if file.name == "__init__.py":
+            continue
+        tree = ast.parse(file.read_text(encoding="utf-8"), filename=str(file))
+        for node in tree.body:
+            if not isinstance(node, ast.Assign):
+                continue
+            for target in node.targets:
+                if not isinstance(target, ast.Name):
+                    continue
+                value = node.value
+                if (
+                    target.id == "revision" and isinstance(value, ast.Constant)
+                    and isinstance(value.value, str)
+                ):
+                    revisions.add(value.value)
+                elif (
+                    target.id == "down_revision" and isinstance(value, ast.Constant)
+                    and isinstance(value.value, str)
+                ):
+                    down_revisions.add(value.value)
+    heads = revisions - down_revisions
+    if len(heads) != 1:
+        raise RuntimeError(f"Alembic 必须恰好一个 head，实际为 {sorted(heads)}")
+    return heads.pop()
+
+
+# 演练校验的是当前迁移 head，跟随 0019/0020 等新迁移自动前移。
+EXPECTED_HEAD = _alembic_head()
 _PG_OBJECTS = ("users", "projects", "recharge_orders", "credit_transactions",
                "job_events", "image_assets")
-#: pg_dump 17 新增、旧版 PostgreSQL 服务不认识的参数。
-_PG_INCOMPATIBLE_SETS = ("set transaction_timeout",)
+#: 流式兼容处理上限，防止恶意/损坏 dump 无限占用磁盘。
 _MAX_COMPAT_DUMP_BYTES = 2 * 1024 ** 3
+#: 缺少上下文时采用保守默认值（最新 pg_dump → 最旧受支持服务）。
+_DEFAULT_SOURCE_VERSION = "17"
+_DEFAULT_TARGET_VERSION = "16"
+_MAX_DUMP_HEADER_LINES = 64
+_MAX_REMOVED_STATEMENT_CHARS = 160
+
+_SET_PARAM_RE = re.compile(
+    r"^SET\s+(?:SESSION\s+|LOCAL\s+)?([A-Za-z_][A-Za-z0-9_]*)\b", re.IGNORECASE
+)
+_COPY_IN_RE = re.compile(r"^COPY\s+.*\s+FROM\s+stdin\s*;", re.IGNORECASE)
+_DUMP_SOURCE_RE = re.compile(
+    r"^--\s*Dumped from database version\s+(.+?)\s*$", re.IGNORECASE
+)
+_DUMP_TOOL_RE = re.compile(
+    r"^--\s*Dumped by pg_dump version\s+(.+?)\s*$", re.IGNORECASE
+)
 
 
-def _compat_dump_for_server(dump_file: Path) -> Path:
-    """在临时恢复目录内流式剔除旧服务不认识的 SET 行（SHA256 已先行校验）。"""
+@dataclass(frozen=True)
+class PgDumpCompatRule:
+    """一条显式 pg_dump → 目标服务兼容规则。
 
+    ``source_min_major`` / ``target_max_major`` 定义适用范围：仅当源库主版本
+    >= source_min_major 且目标服务主版本 <= target_max_major 时才剔除语句。
+    """
+
+    rule_id: str
+    parameter: str
+    pattern: re.Pattern[str]
+    source_min_major: int
+    target_max_major: int
+    reason: str
+
+
+#: 显式规则表：新增兼容规则必须在此登记，禁止按前缀静默删除未知语句。
+PG_DUMP_COMPAT_RULES: tuple[PgDumpCompatRule, ...] = (
+    PgDumpCompatRule(
+        rule_id="pg17_transaction_timeout",
+        parameter="transaction_timeout",
+        pattern=re.compile(
+            r"^SET\s+(?:SESSION\s+|LOCAL\s+)?transaction_timeout\b", re.IGNORECASE
+        ),
+        source_min_major=17,
+        target_max_major=16,
+        reason=(
+            "pg_dump 17 emits a version-specific timeout GUC that PostgreSQL "
+            "16 and earlier servers do not recognize"
+        ),
+    ),
+)
+
+#: pg_dump 可能输出、受支持目标服务均可识别的 SET 参数 → 首次引入的 server 主版本。
+#: 未在此表且未命中显式规则的参数一律 fail-closed，绝不静默剔除。
+KNOWN_PG_SET_PARAMETERS: dict[str, int] = {
+    "statement_timeout": 0,
+    "lock_timeout": 0,
+    "idle_in_transaction_session_timeout": 0,
+    "client_encoding": 0,
+    "standard_conforming_strings": 0,
+    "check_function_bodies": 0,
+    "xmloption": 0,
+    "client_min_messages": 0,
+    "row_security": 9,
+    "default_tablespace": 0,
+    "default_table_access_method": 12,
+    "search_path": 0,
+    "timezone": 0,
+    "transaction_timeout": 17,
+}
+
+
+class DrillError(RuntimeError):
+    """恢复演练失败（任何一步校验不通过）。"""
+
+
+def _parse_pg_major(version: str) -> int:
+    match = re.search(r"(\d+)", str(version or ""))
+    if not match:
+        raise DrillError(f"无法解析 PostgreSQL 版本号：{version!r}")
+    return int(match.group(1))
+
+
+def _sanitize_statement(line: str) -> str:
+    """压缩、脱敏并截断语句，仅用于结构化日志，不输出原文中的秘密。"""
+
+    text = " ".join(line.split())
+    text = re.sub(
+        r"(?i)\b(password|secret|token|api[_-]?key|credential)\b\s*=?\s*[^\s;]+",
+        r"\1=[REDACTED]",
+        text,
+    )
+    if len(text) > _MAX_REMOVED_STATEMENT_CHARS:
+        text = text[:_MAX_REMOVED_STATEMENT_CHARS] + "...(truncated)"
+    return text
+
+
+def _compat_dump_for_server(
+    dump_file: Path,
+    *,
+    source_version: str = _DEFAULT_SOURCE_VERSION,
+    target_version: str = _DEFAULT_TARGET_VERSION,
+    events: list[dict] | None = None,
+) -> Path:
+    """流式应用显式兼容规则（SHA256 必须在调用前对原始 dump 校验完毕）。
+
+    只处理列 0 的 ``SET`` 语句；``COPY ... FROM stdin`` 数据块逐字保留，避免把
+    业务数据中形似 SET 的文本误删。未知/目标版本不支持的 SET 参数直接失败。
+    """
+
+    source_major = _parse_pg_major(source_version)
+    target_major = _parse_pg_major(target_version)
     compat = dump_file.with_name("dump.compat.sql")
     changed = False
     written = 0
+    in_copy_data = False
     with dump_file.open("r", encoding="utf-8", errors="replace") as src, \
             compat.open("w", encoding="utf-8") as dst:
         for line in src:
             written += len(line.encode("utf-8"))
             if written > _MAX_COMPAT_DUMP_BYTES:
                 raise DrillError("PG dump 超过兼容处理上限，拒绝恢复")
-            stripped = line.strip().lower()
-            if any(stripped.startswith(prefix) for prefix in _PG_INCOMPATIBLE_SETS):
-                changed = True
-                dst.write("-- removed: unsupported by target PostgreSQL server\n")
-            else:
+            if in_copy_data:
                 dst.write(line)
-    return compat if changed else dump_file
+                if line.rstrip("\r\n") == r"\.":
+                    in_copy_data = False
+                continue
+            if _COPY_IN_RE.match(line):
+                in_copy_data = True
+                dst.write(line)
+                continue
+            match = _SET_PARAM_RE.match(line)
+            if match is not None:
+                parameter = match.group(1).lower()
+                rule = next(
+                    (
+                        item for item in PG_DUMP_COMPAT_RULES
+                        if item.parameter == parameter
+                    ),
+                    None,
+                )
+                if (
+                    rule is not None
+                    and rule.pattern.match(line)
+                    and source_major >= rule.source_min_major
+                    and target_major <= rule.target_max_major
+                ):
+                    event = {
+                        "event": "pg_dump_compat_rule_applied",
+                        "compatibility_rule": rule.rule_id,
+                        "source_version": source_version,
+                        "target_version": target_version,
+                        "parameter": parameter,
+                        "removed_statement": _sanitize_statement(line),
+                        "reason": rule.reason,
+                    }
+                    logger.info(
+                        "pg_dump 兼容规则已应用 rule=%s source=%s target=%s "
+                        "removed_statement=%s",
+                        rule.rule_id, source_version, target_version,
+                        event["removed_statement"],
+                        extra=event,
+                    )
+                    if events is not None:
+                        events.append(event)
+                    dst.write(
+                        f"-- removed by compatibility rule {rule.rule_id}: "
+                        f"{rule.reason}\n"
+                    )
+                    changed = True
+                    continue
+                min_major = KNOWN_PG_SET_PARAMETERS.get(parameter)
+                if min_major is None or target_major < min_major:
+                    raise DrillError(
+                        f"未知或目标版本不支持的 SET 参数 {parameter} "
+                        f"(source={source_version}, target={target_version})；"
+                        "拒绝静默剔除"
+                    )
+            dst.write(line)
+    if not changed:
+        compat.unlink(missing_ok=True)
+        return dump_file
+    return compat
 
 
-class DrillError(RuntimeError):
-    """恢复演练失败（任何一步校验不通过）。"""
+def _read_dump_versions(dump_file: Path) -> tuple[str, str]:
+    """从 pg_dump 头部读取 (源库版本, pg_dump 版本)；头部缺失时返回空串。"""
+
+    source = ""
+    tool = ""
+    with dump_file.open("r", encoding="utf-8", errors="replace") as handle:
+        for index, line in enumerate(handle):
+            if index >= _MAX_DUMP_HEADER_LINES or line.startswith("SET "):
+                break
+            stripped = line.strip()
+            if not source:
+                match = _DUMP_SOURCE_RE.match(stripped)
+                if match:
+                    source = match.group(1)
+            if not tool:
+                match = _DUMP_TOOL_RE.match(stripped)
+                if match:
+                    tool = match.group(1)
+    return source, tool
+
+
+def _pg_client_version(psql_bin: str) -> str:
+    """取同目录 pg_dump 的版本；不可用时返回空串（不伪造版本）。"""
+
+    dump_bin = Path(psql_bin).with_name("pg_dump")
+    if not dump_bin.is_file():
+        found = shutil.which("pg_dump")
+        if not found:
+            return ""
+        dump_bin = Path(found)
+    try:
+        result = subprocess.run(
+            [str(dump_bin), "--version"], capture_output=True, text=True,
+            check=False, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if result.returncode != 0:
+        return ""
+    match = re.search(r"(\d+(?:\.\d+)+)", result.stdout)
+    return match.group(1) if match else ""
+
+
+def _target_server_version(psql_bin: str, libpq_uri: str, env: dict[str, str]) -> str:
+    """真实连接目标库执行 SHOW server_version；任何失败都 fail-closed。"""
+
+    try:
+        result = subprocess.run(
+            [psql_bin, "-v", "ON_ERROR_STOP=1", "-A", "-t", "-q", "-d", libpq_uri,
+             "-c", "SHOW server_version"],
+            env=env, capture_output=True, text=True, check=False, timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise DrillError(f"无法读取目标 PostgreSQL 版本：{exc}") from exc
+    if result.returncode != 0:
+        raise DrillError(
+            "无法读取目标 PostgreSQL 版本：" + (result.stderr or "").strip()[:300]
+        )
+    version = result.stdout.strip().splitlines()
+    if not version or not version[0].strip():
+        raise DrillError("目标 PostgreSQL 返回空 server_version")
+    return version[0].strip()
+
+
+def _restore_version_metadata(
+    manifest: dict,
+    dump_file: Path,
+    psql_bin: str,
+    server_version: str,
+    head: str,
+    compat_events: list[dict],
+) -> dict:
+    """汇总恢复报告的版本/时间字段；旧备份缺字段时显式记为 None 并列出。"""
+
+    header_source, header_dump = _read_dump_versions(dump_file)
+    source_version = (
+        str(manifest.get("source_database_version") or "").strip()
+        or header_source
+        or str(manifest.get("postgres_server_version") or "").strip()
+        or None
+    )
+    dump_version = (
+        str(manifest.get("pg_dump_version") or "").strip()
+        or header_dump
+        or _pg_client_version(psql_bin)
+        or None
+    )
+    created_at = (
+        str(manifest.get("backup_created_at") or "").strip()
+        or str(manifest.get("created_at") or "").strip()
+        or None
+    )
+    fields = {
+        "pg_dump_version": dump_version,
+        "postgres_server_version": server_version,
+        "source_database_version": source_version,
+        "target_database_version": server_version,
+        "migration_head": head or None,
+        "backup_created_at": created_at,
+    }
+    missing = [name for name, value in fields.items() if not value]
+    if missing:
+        logger.warning(
+            "PG 恢复报告版本/时间字段缺失（旧备份兼容） missing_fields=%s",
+            ",".join(missing),
+            extra={"event": "pg_restore_metadata_missing", "missing_fields": missing},
+        )
+    return {
+        **fields,
+        "manifest_version_fields_missing": missing,
+        "compatibility_rules_applied": list(compat_events),
+    }
 
 
 def _version(db_file: Path) -> str:
@@ -218,10 +530,7 @@ def run_postgres_restore_drill(
                 raise DrillError("secret.key 实际 SHA256 与 manifest 声明不一致")
 
             dump_file = restore_home / "dump.sql"
-            # 兼容性：pg_dump 17 会输出 PG17 新增的 SET transaction_timeout，
-            # PG16 及更早服务无法识别。先保留 SHA256 校验结果，再在临时恢复目录
-            # 内流式剔除该参数行；dump 业务数据一字不改。
-            dump_for_restore = _compat_dump_for_server(dump_file)
+            # 原始 dump 的 SHA256 已校验完毕；兼容处理只作用于临时副本。
             user = f"{target.username}@" if target.username else ""
             port = f":{target.port}" if target.port else ""
             libpq_uri = f"postgresql://{user}{target.host}{port}/{target.database or ''}"
@@ -229,6 +538,19 @@ def run_postgres_restore_drill(
             if target.password:
                 env["PGPASSWORD"] = target.password
             env["PATH"] = str(Path(psql_bin).resolve().parent) + os.pathsep + env.get("PATH", "")
+            server_version = _target_server_version(psql_bin, libpq_uri, env)
+            header_source, _header_dump = _read_dump_versions(dump_file)
+            source_version = (
+                header_source or str(manifest.get("source_database_version") or "")
+            )
+            compat_events: list[dict] = []
+            # 显式规则表按真实源/目标版本决定是否剔除；未知 SET 一律失败。
+            dump_for_restore = _compat_dump_for_server(
+                dump_file,
+                source_version=source_version or _DEFAULT_SOURCE_VERSION,
+                target_version=server_version,
+                events=compat_events,
+            )
             result = subprocess.run(
                 [psql_bin, "-v", "ON_ERROR_STOP=1", "-q", "-d", libpq_uri,
                  "-f", str(dump_for_restore)],
@@ -307,6 +629,9 @@ def run_postgres_restore_drill(
                 if not api_ok:
                     raise DrillError("恢复库 API smoke 失败")
 
+            version_meta = _restore_version_metadata(
+                manifest, dump_file, psql_bin, server_version, str(head), compat_events
+            )
             return {
                 "ok": True,
                 "archive": str(archive),
@@ -321,6 +646,7 @@ def run_postgres_restore_drill(
                 "zip_members_verified": extraction["members"],
                 "zip_bytes_verified": extraction["bytes"],
                 "dump_sha256": digests.get("dump.sql"),
+                **version_meta,
             }
     finally:
         settings.home = old_home

@@ -41,12 +41,12 @@ def _make_backup(tmp_path):
 
 def test_restore_drill_verifies_everything(tmp_path, session):
     from bidcraft.models import Project
-    from bidcraft.services.restore_drill import run_restore_drill
+    from bidcraft.services.restore_drill import EXPECTED_HEAD, run_restore_drill
 
     archive = _make_backup(tmp_path)
     report = run_restore_drill(archive)
     assert report["ok"] is True
-    assert report["migration_head"] == "0018_file_checksums"
+    assert report["migration_head"] == EXPECTED_HEAD
     assert report["integrity_check"] == "ok"
     assert report["data_files_verified"] >= 0
     assert report["secret_key_ok"] is True

@@ -589,7 +589,14 @@ jobs:
           # 必须包含 tests/postgres/** 全部真实并发/迁移/权限用例，
           # 含历史 0013-0015 迁移往返与 v0.34.0 新增的 DB 并发用例；
           # 显式列出新文件，避免它被目录收集规则遗漏或只跑单个旧文件。
+          # v0.34.3 PG16/PG17 兼容矩阵需要双版本服务/客户端，由独立
+          # postgres-compat-matrix job 执行；本 job 只有单版本服务，显式忽略
+          # 这些 opt-in 文件，避免 skip 被本 job 的 skipped==0 门禁误判。
           uv run --frozen pytest -q --junitxml=/tmp/pg-results.xml \
+            --ignore=tests/postgres/test_v0343_pg16_pg16_restore.py \
+            --ignore=tests/postgres/test_v0343_pg17_pg17_restore.py \
+            --ignore=tests/postgres/test_v0343_pg17_pg16_restore.py \
+            --ignore=tests/postgres/test_v0343_pg16_pg17_restore.py \
             tests/postgres \
             tests/postgres/test_v032_migrations.py \
             tests/postgres/test_v0340_db_concurrency.py \
@@ -651,6 +658,157 @@ jobs:
           print(f"FAILED POSTGRES TESTS ({len(failed)}):")
           for name in failed[:40]:
               print(" -", name)
+          PY
+
+  # v0.34.3 Phase 5：PG16/17 备份恢复兼容矩阵（4 组显式 source→target）。
+  # 同一 job 同时起 PG16/PG17 两个服务，客户端工具链按主版本安装并校验；
+  # 缺任一组合、跳过或失败都会让该 job 失败，ci-report 按 fail-closed 汇总。
+  postgres-compat-matrix:
+    name: pg-compat (${{ matrix.source }}→${{ matrix.postgres }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    needs:
+      - python-lint
+      - python-tests
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ["16", "17"]
+        source: ["16", "17"]
+        include:
+          - postgres: "16"
+            source: "16"
+            test_file: tests/postgres/test_v0343_pg16_pg16_restore.py
+          - postgres: "16"
+            source: "17"
+            test_file: tests/postgres/test_v0343_pg17_pg16_restore.py
+          - postgres: "17"
+            source: "16"
+            test_file: tests/postgres/test_v0343_pg16_pg17_restore.py
+          - postgres: "17"
+            source: "17"
+            test_file: tests/postgres/test_v0343_pg17_pg17_restore.py
+    services:
+      postgres16:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: bidcraft
+          POSTGRES_PASSWORD: bidcraft_test
+          POSTGRES_DB: bidcraft16
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U bidcraft -d bidcraft16"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      postgres17:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: bidcraft
+          POSTGRES_PASSWORD: bidcraft_test
+          POSTGRES_DB: bidcraft17
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready -U bidcraft -d bidcraft17"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install version-matched PostgreSQL 16/17 clients (PGDG)
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ca-certificates curl gnupg
+          sudo install -d -m 0755 /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+            | sudo gpg --batch --yes --dearmor -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.gpg
+          . /etc/os-release
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.gpg] https://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" \
+            | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            postgresql-client-16 postgresql-client-17
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: |
+            pyproject.toml
+            uv.lock
+
+      - name: Install Python
+        run: uv python install 3.13
+
+      - name: Sync dependencies (locked, with postgres)
+        run: uv sync --frozen --python 3.13 --extra api --extra dev --extra postgres
+
+      - name: Verify toolchain majors and service reachability
+        run: |
+          set -euo pipefail
+          /usr/lib/postgresql/16/bin/pg_dump --version
+          /usr/lib/postgresql/17/bin/pg_dump --version
+          /usr/lib/postgresql/16/bin/pg_dump --version | grep -Eq ' 16\.'
+          /usr/lib/postgresql/17/bin/pg_dump --version | grep -Eq ' 17\.'
+          pg_isready -h 127.0.0.1 -p 5432 -U bidcraft -d bidcraft16
+          pg_isready -h 127.0.0.1 -p 5433 -U bidcraft -d bidcraft17
+
+      - name: Test (PG${{ matrix.source }} dump -> PG${{ matrix.postgres }} server)
+        env:
+          BIDCRAFT_TEST_PG_URL: postgresql+psycopg://bidcraft:bidcraft_test@127.0.0.1:${{ matrix.postgres == '16' && '5432' || '5433' }}/bidcraft${{ matrix.postgres }}
+          BIDCRAFT_TEST_PG16_URL: postgresql+psycopg://bidcraft:bidcraft_test@127.0.0.1:5432/bidcraft16
+          BIDCRAFT_TEST_PG17_URL: postgresql+psycopg://bidcraft:bidcraft_test@127.0.0.1:5433/bidcraft17
+          BIDCRAFT_TEST_PG16_BIN_DIR: /usr/lib/postgresql/16/bin
+          BIDCRAFT_TEST_PG17_BIN_DIR: /usr/lib/postgresql/17/bin
+        run: |
+          set -euo pipefail
+          uv run --frozen pytest -q --junitxml=/tmp/pg-compat-results.xml \
+            ${{ matrix.test_file }}
+          uv run --frozen python - <<'PY'
+          import xml.etree.ElementTree as ET
+
+          root = ET.parse('/tmp/pg-compat-results.xml').getroot()
+          suite = root.find('testsuite') if root.tag == 'testsuites' else root
+          tests = int(suite.get('tests', 0))
+          skipped = int(suite.get('skipped', 0))
+          failures = int(suite.get('failures', 0)) + int(suite.get('errors', 0))
+          assert tests == 1, f"兼容矩阵用例数量不足: {tests}（组合缺失）"
+          assert skipped == 0, f"兼容矩阵用例被跳过: {skipped}（环境/版本不匹配）"
+          assert failures == 0, f"兼容矩阵用例失败: {failures}"
+          print(f"PG compat matrix OK: {tests} test, 0 skipped")
+          PY
+
+      - name: Upload compatibility matrix JUnit
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pg-compat-${{ matrix.source }}-to-${{ matrix.postgres }}-junit
+          path: /tmp/pg-compat-results.xml
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Compatibility matrix failure summary
+        if: failure()
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          path = Path('/tmp/pg-compat-results.xml')
+          if not path.is_file():
+              print('PG compat JUnit not produced; see raw logs above.')
+              raise SystemExit(0)
+          root = ET.parse(path).getroot()
+          for case in root.iter('testcase'):
+              skip = case.find('skipped')
+              failure = case.find('failure') or case.find('error')
+              if skip is not None or failure is not None:
+                  state = 'SKIPPED' if skip is not None else 'FAILED'
+                  print(f"{state}: {case.get('classname')}::{case.get('name')}")
           PY
 
   docx-render:
@@ -842,6 +1000,7 @@ jobs:
       - docker-image
       - web
       - postgres
+      - postgres-compat-matrix
       - docx-render
       - security-dependency-audit
       - security-sast
@@ -863,6 +1022,7 @@ jobs:
           J_DOCKER: ${{ needs.docker-image.result }}
           J_WEB: ${{ needs.web.result }}
           J_POSTGRES: ${{ needs.postgres.result }}
+          J_PG_COMPAT: ${{ needs.postgres-compat-matrix.result }}
           J_DOCX: ${{ needs.docx-render.result }}
           J_DEP_AUDIT: ${{ needs.security-dependency-audit.result }}
           J_SAST: ${{ needs.security-sast.result }}
@@ -871,25 +1031,30 @@ jobs:
           python3 scripts/generate_ci_report.py \
             --suite "backend pytest=artifacts/pytest-junit/pytest-results.xml" \
             --suite "PostgreSQL=artifacts/postgres-junit/pg-results.xml" \
+            --suite "PG compat 16->16=artifacts/pg-compat-16-to-16-junit/pg-compat-results.xml" \
+            --suite "PG compat 17->17=artifacts/pg-compat-17-to-17-junit/pg-compat-results.xml" \
+            --suite "PG compat 17->16=artifacts/pg-compat-17-to-16-junit/pg-compat-results.xml" \
+            --suite "PG compat 16->17=artifacts/pg-compat-16-to-17-junit/pg-compat-results.xml" \
             --suite "docx render=artifacts/docx-junit/docx-results.xml" \
             --job "python-lint=$J_PYTHON_LINT" \
             --job "python-tests (pytest + restore drill)=$J_PYTHON_TESTS" \
             --job "docker-image=$J_DOCKER" \
             --job "web=$J_WEB" \
             --job "postgres=$J_POSTGRES" \
+            --job "postgres-compat-matrix=$J_PG_COMPAT" \
             --job "docx-render=$J_DOCX" \
             --job "security-dependency-audit=$J_DEP_AUDIT" \
             --job "security-sast=$J_SAST" \
             --job "security-secret-scan=$J_SECRET_SCAN" \
-            --output docs/development/rc/v0.34.2/CI_REPORT.md
-          cat docs/development/rc/v0.34.2/CI_REPORT.md >> "$GITHUB_STEP_SUMMARY"
+            --output docs/development/rc/v0.34.3/CI_REPORT.md
+          cat docs/development/rc/v0.34.3/CI_REPORT.md >> "$GITHUB_STEP_SUMMARY"
       - name: Verify CI report covers all required jobs
         # v0.34.2 Phase 1：报告必须真实覆盖全部 required job / suite，且结论明确。
         if: always()
         run: |
           python3 - <<'PY'
           from pathlib import Path
-          report = Path("docs/development/rc/v0.34.2/CI_REPORT.md")
+          report = Path("docs/development/rc/v0.34.3/CI_REPORT.md")
           assert report.is_file(), "CI_REPORT.md 缺失，门禁不得放行"
           text = report.read_text(encoding="utf-8")
           assert any(f"**{status}**" in text for status in ("PASS", "FAIL", "INCOMPLETE")), (
@@ -897,22 +1062,28 @@ jobs:
           )
           required_jobs = [
               "python-lint", "python-tests (pytest + restore drill)", "docker-image",
-              "web", "postgres", "docx-render", "security-dependency-audit",
-              "security-sast", "security-secret-scan",
+              "web", "postgres", "postgres-compat-matrix", "docx-render",
+              "security-dependency-audit", "security-sast", "security-secret-scan",
+          ]
+          required_suites = [
+              "PG compat 16->16", "PG compat 17->17", "PG compat 17->16",
+              "PG compat 16->17",
           ]
           for name in required_jobs:
               assert name in text, f"required job 未进入报告：{name}"
+          for name in required_suites:
+              assert name in text, f"required PG compat suite 未进入报告：{name}"
           for section in ("## Required Jobs", "## JUnit Suites", "## 门禁结论",
                           "- Failed Jobs：", "- Missing Reports：", "- Invalid Reports：",
                           "- Incomplete Items："):
               assert section in text, f"报告缺少字段：{section}"
-          print("CI report verified: 9 required jobs + mandatory sections present")
+          print("CI report verified: 10 required jobs + 4 PG compat suites + mandatory sections present")
           PY
       - name: Upload CI report
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: ci-report
-          path: docs/development/rc/v0.34.2/CI_REPORT.md
+          path: docs/development/rc/v0.34.3/CI_REPORT.md
           if-no-files-found: error
           retention-days: 7
