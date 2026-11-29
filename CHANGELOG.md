@@ -2,6 +2,10 @@
 
 按版本倒序。对外口径以 `docs/release-notes/` 下对应文件为准；本文件是仓库内的简明索引。
 
+## v0.34.4 (2026-11-30)
+
+第五轮持久化可靠性专项改造：对账失败退避状态落库并支持重启/多 Worker 恢复；SQLite 扫描租约原子抢占、Token/Generation fencing 与过期回收；告警 durable Outbox、稳定 Event ID、HMAC 签名与人工重放审计；告警历史安全归档；发布证据自动一致性校验（fail-closed）；长时运行故障注入与管理员诊断 API。验证结果见 `docs/development/rc/v0.34.4/`。本版本发布门禁未通过（PG/云端 CI 证据缺失），不得打 tag 或部署。
+
 ## v0.34.3 (2026-11-29)
 
 第四轮资金统计真实性、数据库异常精确分类、无饥饿扫描、告警分布式状态与 PostgreSQL 16/17 恢复矩阵专项整改：对账统计严格来自已提交账变（dry-run 只计 would_reconcile）；IntegrityError 仅在交易号归属证据确凿时分类为冲突；持久化 keyset 扫描游标替代固定候选池；告警状态与通知租约落库并支持多 Worker；新增 PG16/17 四组兼容矩阵与 CI 必需 Job。验证结果见 `docs/development/rc/v0.34.3/`。

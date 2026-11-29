@@ -1,0 +1,189 @@
+{
+  "version": "0.34.4",
+  "base_version": "0.34.3",
+  "base_commit": "4bc2fd37076048a4ad026f5a3aa5e42cd02e4c4e",
+  "task_base_commit": "77188ad8302182dd7216e0a9ff4d67b613869a34",
+  "release_commit": "",
+  "tag": "v0.34.4",
+  "git": {
+    "tag_sha": "",
+    "release_commit_sha": "",
+    "ci_commit_sha": ""
+  },
+  "ci_run_id": "",
+  "ci_commit_sha": "",
+  "ci_overall_status": "",
+  "ci_jobs": {},
+  "required_jobs": [
+    "python-lint",
+    "python-tests",
+    "docker-image",
+    "web",
+    "postgres",
+    "postgres-compat-matrix",
+    "docx-render",
+    "security-dependency-audit",
+    "security-sast",
+    "security-secret-scan",
+    "reliability-tests"
+  ],
+  "required_suites": [
+    "reconciliation-scheduler",
+    "sqlite-multiworker",
+    "alert-outbox",
+    "alert-delivery-failure",
+    "migration-compatibility",
+    "reliability-api",
+    "release-evidence",
+    "alert-archive"
+  ],
+  "test_results": {
+    "reconciliation-scheduler": {
+      "collected": 12,
+      "passed": 12,
+      "failed": 0,
+      "skipped": 0,
+      "junit": "artifacts/v0344-scheduler.xml",
+      "skip_reason": "",
+      "duration_seconds": 3.26
+    },
+    "sqlite-multiworker": {
+      "collected": 14,
+      "passed": 13,
+      "failed": 0,
+      "skipped": 1,
+      "junit": "artifacts/v0344-sqlite-lease.xml",
+      "skip_reason": "PG 未配置（可选真实 PG 回归）",
+      "duration_seconds": 7.154
+    },
+    "alert-outbox": {
+      "collected": 24,
+      "passed": 24,
+      "failed": 0,
+      "skipped": 0,
+      "junit": "artifacts/v0344-outbox.xml",
+      "skip_reason": "",
+      "duration_seconds": 5.227
+    },
+    "alert-delivery-failure": {
+      "collected": 8,
+      "passed": 8,
+      "failed": 0,
+      "skipped": 0,
+      "junit": "artifacts/v0344-faults.xml",
+      "skip_reason": "",
+      "duration_seconds": 2.558
+    },
+    "migration-compatibility": {
+      "collected": 9,
+      "passed": 9,
+      "failed": 0,
+      "skipped": 0,
+      "junit": "artifacts/v0344-migration.xml",
+      "skip_reason": "",
+      "duration_seconds": 1.786
+    },
+    "reliability-api": {
+      "collected": 7,
+      "passed": 7,
+      "failed": 0,
+      "skipped": 0,
+      "junit": "artifacts/v0344-api.xml",
+      "skip_reason": "",
+      "duration_seconds": 5.026
+    },
+    "release-evidence": {
+      "collected": 21,
+      "passed": 21,
+      "failed": 0,
+      "skipped": 0,
+      "junit": "artifacts/v0344-evidence.xml",
+      "skip_reason": "",
+      "duration_seconds": 0.131
+    },
+    "alert-archive": {
+      "collected": 9,
+      "passed": 9,
+      "failed": 0,
+      "skipped": 0,
+      "junit": "artifacts/v0344-archive.xml",
+      "skip_reason": "",
+      "duration_seconds": 2.676
+    }
+  },
+  "postgres_matrix": {
+    "pg16->pg16": {
+      "status": "PENDING"
+    },
+    "pg17->pg17": {
+      "status": "PENDING"
+    },
+    "pg17->pg16": {
+      "status": "PENDING"
+    },
+    "pg16->pg17": {
+      "status": "PENDING"
+    }
+  },
+  "artifacts": [
+    {
+      "name": "local-junit:v0344-api.xml",
+      "path": "artifacts/v0344-api.xml",
+      "checksum": "a12eac4f9ab40944aa1d8270f2561c8b072f6ca4ee98e8e6694bb9c7bfb450fa"
+    },
+    {
+      "name": "local-junit:v0344-archive.xml",
+      "path": "artifacts/v0344-archive.xml",
+      "checksum": "cb41182e17ee73db0bcf9d4cac5b231a6b5e13a53f47b38a8cb7b6fd954bdad0"
+    },
+    {
+      "name": "local-junit:v0344-evidence.xml",
+      "path": "artifacts/v0344-evidence.xml",
+      "checksum": "ba4b976d83237922df2a3eaca29f48b9b029d20e3e82030cdfba976e180588a1"
+    },
+    {
+      "name": "local-junit:v0344-faults.xml",
+      "path": "artifacts/v0344-faults.xml",
+      "checksum": "4d11719b401e4a6f4293dc26fbac41a2cdeaec976f99e39741e4c2a65ae1be3a"
+    },
+    {
+      "name": "local-junit:v0344-migration.xml",
+      "path": "artifacts/v0344-migration.xml",
+      "checksum": "98b974040f7907eb3b0ee1af7ed71af412e7653e4e6ee2f4b44f92d9eb0b5299"
+    },
+    {
+      "name": "local-junit:v0344-outbox.xml",
+      "path": "artifacts/v0344-outbox.xml",
+      "checksum": "fd0effa54e94dbd70587f60d648f4665225ac372563d3c200efab669298618fe"
+    },
+    {
+      "name": "local-junit:v0344-scheduler.xml",
+      "path": "artifacts/v0344-scheduler.xml",
+      "checksum": "69b74f002c266dec5ddc0fee740637803a5092417c99a22dcf5bf98d690387fd"
+    },
+    {
+      "name": "local-junit:v0344-sqlite-lease.xml",
+      "path": "artifacts/v0344-sqlite-lease.xml",
+      "checksum": "63ad65da77cc0065eca96d2cd1a043ad13226880f85e3aeaab3722d796603ddf"
+    }
+  ],
+  "documents": {
+    "00_RC_MASTER_ACCEPTANCE_REPORT.md": {
+      "status": "PENDING"
+    },
+    "06_RELEASE_EVIDENCE_VALIDATION_REPORT.md": {
+      "status": "PENDING"
+    },
+    "10_CI_AND_TEST_MATRIX_REPORT.md": {
+      "status": "PENDING"
+    },
+    "12_REMAINING_RISKS.md": {
+      "status": "PENDING"
+    },
+    "13_RELEASE_DECISION.md": {
+      "status": "PENDING"
+    }
+  },
+  "generated_at": "2026-11-30T04:00:00Z",
+  "decision": "PENDING"
+}

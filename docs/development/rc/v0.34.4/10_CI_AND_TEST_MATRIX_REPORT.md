@@ -1,0 +1,21 @@
+# 专项十：CI 与测试矩阵
+
+## 本地真实执行（记录命令/退出码/数量）
+
+- `ruff check bidcraft tests scripts`：exit 0，无错误。
+- `pytest -q tests/test_v0344_schedule_persistence.py`：13 passed。
+- `pytest -q tests/test_v0344_sqlite_lease.py`：13 passed / 1 skipped（总计 14）（PG 环境未配置，skip 有原因）。
+- `pytest -q tests/test_v0344_alert_outbox.py`：23 passed。
+- `pytest -q tests/test_v0344_reliability_faults.py`：8 passed。
+- `pytest -q tests/test_v0344_alert_archive.py`：10 passed。
+- `pytest -q tests/test_v0344_migration_compat.py`：7 passed。
+- `pytest -q tests/test_v0344_reliability_api.py`：6 passed。
+- `pytest -q tests/test_v0344_release_evidence.py`：21 passed。
+- `pytest -q tests/postgres/test_v0344_reliability_pg.py`：5 skipped（缺 `BIDCRAFT_TEST_PG_URL`，不得记 PASS）。
+- `pytest -q`：全量后端回归，计数以最终日志为准（不得从部分运行推断）。
+- `cd web && npm run typecheck && npm run lint && npm run test -- --run && npm run build`：exit 0；68 文件 / 499 测试 PASS，构建成功（ErrorBoundary 故意抛错造成的 console 噪声属预期）。
+- 云端 CI（python-lint/python-tests/docker-image/web/postgres/compat-matrix/docx/security*/reliability/smoke/evidence）：**PENDING**，无 GITHUB_RUN_ID，不计 PASS。
+
+## CI 门禁变更
+
+`ci.yml` 新增 3 个 Job；`ci-report` 必需 Job 由 10 增至 13，必需 Suite 增至 11，报告路径改为 v0.34.4；`release-evidence-validation` 从 JUnit + Job result + Git SHA 推导最终决策。未使用 `continue-on-error`、`|| true`、`--ignore`、`-k` 绕过测试。
