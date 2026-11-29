@@ -19,9 +19,9 @@
 | Gate | 状态 | 证据 |
 |---|---|---|
 | ruff / lint | PASS | `ruff check bidcraft tests scripts` 0 错误 |
-| 104 项本地新增测试 / SQLite 集成 | PASS（1 SKIP） | `tests/test_v0344_*.py` JUnit 见 `artifacts/`：103 PASS / 1 SKIP（PG 回归）；另有 5 项 PG 测试 SKIPPED |
+| 104 项本地新增测试 / SQLite 集成 | PASS（1 SKIP） | `tests/test_v0344_*.py` JUnit 见 `artifacts/`：103 PASS / 1 SKIP（本地 SQLite 环境的 PG 回归）；真实 PG 对应 6 项在同批 PG 执行中 PASS |
 | 全量后端回归 | PASS | `pytest -q` exit 0：3975 collected / 2908 passed / 1067 skipped（环境 opt-in）/ 0 failed，日志见 `artifacts/full-backend-final.log` |
-| PostgreSQL 真实执行 | SKIPPED | `BIDCRAFT_TEST_PG_URL` 未设置，禁止记为 PASS |
+| PostgreSQL 真实执行 | PASS | 本地嵌入式 PG16.16/PG17.12：`tests/postgres` 各 1046 项（6 skip 有因），v0344 可靠性 6/6，四组合恢复矩阵 4/4；JUnit 见 `artifacts/pg*-junit.xml` |
 | 云端 CI Required Jobs / CI Run / Tag SHA | PENDING | 本地无 GITHUB_RUN_ID / 无 v0.34.4 tag |
 | Artifact 校验 / JUnit 门禁 | PENDING | 仅本地 JUnit，云端产物不存在 |
 | Release Evidence | INCOMPLETE | `decision=PENDING`，校验器 exit 2 |

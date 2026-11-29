@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -102,6 +103,39 @@ def test_alert_outbox_migration_postgres(pg_engine):
     assert "event_id" in {
         c["name"] for c in inspector.get_columns("alert_events")
     }
+
+
+def test_postgres_v0344_downgrade_and_upgrade(pg_engine):
+    """真实 PG 上 0023→0020→0023 往返：删除新增对象、恢复后结构完整。"""
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import text
+
+    cfg = Config()
+    cfg.set_main_option(
+        "script_location", str(Path(__file__).resolve().parents[2] / "bidcraft" / "migrations")
+    )
+    cfg.set_main_option(
+        "sqlalchemy.url",
+        pg_engine.url.render_as_string(hide_password=False).replace("%", "%%"),
+    )
+    command.downgrade(cfg, "0020_reconciliation_scan_cursor")
+    inspector = inspect(pg_engine)
+    tables = set(inspector.get_table_names())
+    assert "alert_outbox" not in tables and "alert_archive" not in tables
+    assert "reconciliation_schedule_state" not in tables
+    assert "event_id" not in {c["name"] for c in inspector.get_columns("alert_events")}
+    assert "lease_owner" not in {
+        c["name"] for c in inspector.get_columns("reconciliation_scan_cursors")
+    }
+    command.upgrade(cfg, "0023_v0344_alert_archive")
+    with pg_engine.connect() as connection:
+        assert connection.execute(
+            text("SELECT version_num FROM alembic_version")
+        ).scalar_one() == "0023_v0344_alert_archive"
+    inspector = inspect(pg_engine)
+    assert "alert_outbox" in inspector.get_table_names()
+    assert "event_id" in {c["name"] for c in inspector.get_columns("alert_events")}
 
 
 def test_postgres_lease_scope_independence(pg_engine):

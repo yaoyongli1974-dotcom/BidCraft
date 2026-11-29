@@ -29,3 +29,6 @@ tests/fixtures/retrieval_real/*
 tests/fixtures/expert_ratings_real/*
 !tests/fixtures/expert_ratings_real/README.md
 !tests/fixtures/expert_ratings_real/dataset.example.json
+
+# Local embedded PostgreSQL binaries/data
+.pg-embedded/

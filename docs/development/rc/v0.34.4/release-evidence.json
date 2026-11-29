@@ -109,20 +109,69 @@
       "junit": "artifacts/v0344-archive.xml",
       "skip_reason": "",
       "duration_seconds": 2.676
+    },
+    "postgres-suite-pg17": {
+      "collected": 1046,
+      "passed": 1040,
+      "failed": 0,
+      "skipped": 6,
+      "duration_seconds": 357.689
+    },
+    "postgres-reliability-pg16": {
+      "collected": 6,
+      "failed": 0,
+      "skipped": 0,
+      "junit": "artifacts/pg16-reliability-junit.xml",
+      "skip_reason": "",
+      "duration_seconds": 7.818,
+      "passed": 6
+    },
+    "postgres-reliability-pg17": {
+      "collected": 6,
+      "failed": 0,
+      "skipped": 0,
+      "junit": "artifacts/pg17-reliability-junit.xml",
+      "skip_reason": "",
+      "duration_seconds": 2.989,
+      "passed": 6
+    },
+    "postgres-restore-matrix": {
+      "collected": 4,
+      "failed": 0,
+      "skipped": 0,
+      "junit": "artifacts/pg-matrix-junit.xml",
+      "skip_reason": "",
+      "duration_seconds": 39.119,
+      "passed": 4
+    },
+    "postgres-suite-pg16": {
+      "collected": 1046,
+      "passed": 1040,
+      "failed": 0,
+      "skipped": 6,
+      "duration_seconds": 803.59
     }
   },
   "postgres_matrix": {
     "pg16->pg16": {
-      "status": "PENDING"
+      "status": "PASS",
+      "evidence": "artifacts/pg-matrix-junit.xml",
+      "environment": "local embedded PostgreSQL 16.16/17.12 with version-matched pg_dump clients"
     },
     "pg17->pg17": {
-      "status": "PENDING"
+      "status": "PASS",
+      "evidence": "artifacts/pg-matrix-junit.xml",
+      "environment": "local embedded PostgreSQL 16.16/17.12 with version-matched pg_dump clients"
     },
     "pg17->pg16": {
-      "status": "PENDING"
+      "status": "PASS",
+      "evidence": "artifacts/pg-matrix-junit.xml",
+      "environment": "local embedded PostgreSQL 16.16/17.12 with version-matched pg_dump clients"
     },
     "pg16->pg17": {
-      "status": "PENDING"
+      "status": "PASS",
+      "evidence": "artifacts/pg-matrix-junit.xml",
+      "environment": "local embedded PostgreSQL 16.16/17.12 with version-matched pg_dump clients"
     }
   },
   "artifacts": [
@@ -185,6 +234,41 @@
       "name": "local-full-backend-log",
       "path": "artifacts/full-backend-final.log",
       "checksum": "b8388552f595752a425746013ddcd28488c882c5a8d6ec8372f35453dbb376f6"
+    },
+    {
+      "name": "local-sast-bandit",
+      "path": "artifacts/bandit.json",
+      "checksum": "62e4b576e5be2c539c0e5605b61d8b99a6389162c36a74c628b3539b9008352a"
+    },
+    {
+      "name": "local-bandit",
+      "path": "artifacts/bandit.json",
+      "checksum": "62e4b576e5be2c539c0e5605b61d8b99a6389162c36a74c628b3539b9008352a"
+    },
+    {
+      "name": "local-pg17-junit",
+      "path": "artifacts/pg17-junit.xml",
+      "checksum": "47fbf79d578e8af8f0e657266be7b8c6d951f9a2d0fea3f6dc3137f3422a7034"
+    },
+    {
+      "name": "local-pg16-reliability-junit",
+      "path": "artifacts/pg16-reliability-junit.xml",
+      "checksum": "9e83b681768d3466a84986867df18169919b83fbb1367a0c8be5f62a06914938"
+    },
+    {
+      "name": "local-pg17-reliability-junit",
+      "path": "artifacts/pg17-reliability-junit.xml",
+      "checksum": "1b657de9ef5611efa987848d75ad206a0cfa5cad1f7caf20b6b125a538542f61"
+    },
+    {
+      "name": "local-pg-matrix-junit",
+      "path": "artifacts/pg-matrix-junit.xml",
+      "checksum": "cf1286bacfade45adfe8bfe431459dc1b7ee3ac3b43790f9fdcf37e47037238f"
+    },
+    {
+      "name": "local-junit:pg16-junit.xml",
+      "path": "artifacts/pg16-junit.xml",
+      "checksum": "839a80c5769419baa8bf3caff073797656217845401add231224b3304cb0e17e"
     }
   ],
   "documents": {

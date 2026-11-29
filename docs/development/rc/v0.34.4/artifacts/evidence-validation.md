@@ -4,7 +4,7 @@
 - Declared decision: `PENDING`
 - Derived decision: `INCOMPLETE`
 - Errors: 0
-- Incomplete: 25
+- Incomplete: 21
 
 - INCOMPLETE: tag_sha is empty
 - INCOMPLETE: release_commit_sha is empty
@@ -27,8 +27,4 @@
 - INCOMPLETE: missing required job: security-sast
 - INCOMPLETE: missing required job: security-secret-scan
 - INCOMPLETE: missing required job: reliability-tests
-- INCOMPLETE: postgres matrix leg missing/failed: pg16->pg16
-- INCOMPLETE: postgres matrix leg missing/failed: pg17->pg17
-- INCOMPLETE: postgres matrix leg missing/failed: pg17->pg16
-- INCOMPLETE: postgres matrix leg missing/failed: pg16->pg17
 
