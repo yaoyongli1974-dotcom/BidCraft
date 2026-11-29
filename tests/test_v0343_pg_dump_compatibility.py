@@ -36,7 +36,8 @@ def test_rule_table_is_explicit_and_has_required_metadata():
     assert RULE_ID in ids
     rule = next(item for item in PG_DUMP_COMPAT_RULES if item.rule_id == RULE_ID)
     assert rule.parameter == "transaction_timeout"
-    assert rule.source_min_major == 17
+    # 该 GUC 由 pg_dump 客户端生成（17+），源库版本不影响其出现。
+    assert rule.source_min_major == 0
     assert rule.target_max_major == 16
     assert rule.reason and rule.pattern.match("SET transaction_timeout = 0;")
 
@@ -113,11 +114,21 @@ def test_unknown_set_parameter_fails_closed(tmp_path):
         assert "SET future_new_guc" not in compat.read_text(encoding="utf-8")
 
 
-def test_set_parameter_unsupported_by_target_fails_closed(tmp_path):
-    dump = _dump(tmp_path, "SET transaction_timeout = 0;\n")
-    # 源库版本低于引入版本却出现该参数：不适用规则，且目标不支持 → 失败。
-    with pytest.raises(DrillError, match="transaction_timeout"):
-        _compat_dump_for_server(dump, source_version="16.10", target_version="16.10")
+def test_newer_pg_dump_emits_timeout_for_older_source_too(tmp_path):
+    """云端实证：pg_dump 18 对 PG16 源库也会输出该 GUC。
+
+    该 GUC 只由客户端生成，目标服务端 <17 时必须过滤；不能因为源库版本低
+    就误判为未知参数。真正的未知 SET 仍然 fail-closed（见上一个测试）。
+    """
+
+    dump = _dump(tmp_path, "SET transaction_timeout = 0;\nSELECT 1;\n")
+    compat = _compat_dump_for_server(dump, source_version="16.10", target_version="16.10")
+    assert "SET transaction_timeout" not in compat.read_text(encoding="utf-8")
+
+    dump17 = _dump(tmp_path, "SET transaction_timeout = 0;\nSELECT 1;\n")
+    assert _compat_dump_for_server(
+        dump17, source_version="16.10", target_version="17.12"
+    ) == dump17
 
 
 def test_session_and_local_prefixes_are_filtered(tmp_path):

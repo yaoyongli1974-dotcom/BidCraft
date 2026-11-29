@@ -12,6 +12,7 @@ import stat
 
 import pytest
 
+from bidcraft.services import restore_drill as rd
 from bidcraft.services.restore_drill import _pg_client_version, _restore_version_metadata
 
 REPORT_FIELDS = (
@@ -66,7 +67,9 @@ def test_dump_header_is_fallback_for_versions(tmp_path):
     assert meta["manifest_version_fields_missing"] == ["backup_created_at"]
 
 
-def test_old_backup_missing_fields_is_explicit(tmp_path):
+def test_old_backup_missing_fields_is_explicit(tmp_path, monkeypatch):
+    # 隔离 CI 上已安装的 pg_dump：旧备份字段缺失场景不能依赖本机工具链。
+    monkeypatch.setattr(rd.shutil, "which", lambda name: None)
     meta = _restore_version_metadata(
         {"created_at": "2026-01-01T00:00:00+00:00"},
         _dump(tmp_path, "-- PostgreSQL database dump"),

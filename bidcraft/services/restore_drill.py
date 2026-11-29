@@ -115,11 +115,12 @@ PG_DUMP_COMPAT_RULES: tuple[PgDumpCompatRule, ...] = (
         pattern=re.compile(
             r"^SET\s+(?:SESSION\s+|LOCAL\s+)?transaction_timeout\b", re.IGNORECASE
         ),
-        source_min_major=17,
+        source_min_major=0,
         target_max_major=16,
         reason=(
-            "pg_dump 17 emits a version-specific timeout GUC that PostgreSQL "
-            "16 and earlier servers do not recognize"
+            "pg_dump 17+ (including newer clients dumping older sources) emits a "
+            "version-specific timeout GUC that PostgreSQL 16 and earlier servers "
+            "do not recognize"
         ),
     ),
 )
