@@ -55,7 +55,9 @@ def test_domain_routers_are_importable_and_populated():
     # （admin.py: POST /admin/payment/reconcile、GET /admin/billing/reconcile）；
     # Phase 8 新增 1 条 Prometheus 指标路由（admin.py: GET /admin/metrics）。
     # v0.34.3 新增 4 个管理员告警生命周期路由（列表/详情/事件/确认）。
-    assert sum(len(mod.router.routes) for mod in modules) == 283
+    # v0.34.4 新增 6 个管理员可靠性路由（Outbox 列表/健康/投递/重放、
+    # 对账健康、可靠性摘要），精确计数防止路由被静默移除。
+    assert sum(len(mod.router.routes) for mod in modules) == 289
 
 
 def test_route_modules_do_not_import_api_module_through_package():

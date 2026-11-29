@@ -18,7 +18,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
-from ..clock import utc_now
+from ..clock import iso_utc, utc_now
 from ..models import AlertArchive, AlertEventRow
 
 DEFAULT_RETENTION_DAYS = 365
@@ -46,8 +46,8 @@ def canonical_record(row: AlertEventRow, *, event_id: str, archived_at: datetime
         "threshold": float(row.threshold or 0.0),
         "labels": getattr(row, "labels", None) or {},
         "notification_status": status,
-        "created_at": row.created_at.isoformat() if row.created_at else None,
-        "archived_at": archived_at.isoformat(),
+        "created_at": iso_utc(row.created_at),
+        "archived_at": iso_utc(archived_at),
         "archive_batch_id": batch_id,
     }
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
@@ -184,8 +184,8 @@ def canonical_from_archive(row: AlertArchive) -> str:
         "threshold": float(row.threshold or 0.0),
         "labels": getattr(row, "labels", None) or {},
         "notification_status": row.notification_status,
-        "created_at": row.created_at.isoformat() if row.created_at else None,
-        "archived_at": row.archived_at.isoformat() if row.archived_at else None,
+        "created_at": iso_utc(row.created_at),
+        "archived_at": iso_utc(row.archived_at),
         "archive_batch_id": row.archive_batch_id,
     }
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
