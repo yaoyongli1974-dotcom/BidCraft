@@ -165,6 +165,26 @@
       "name": "local-junit:v0344-sqlite-lease.xml",
       "path": "artifacts/v0344-sqlite-lease.xml",
       "checksum": "63ad65da77cc0065eca96d2cd1a043ad13226880f85e3aeaab3722d796603ddf"
+    },
+    {
+      "name": "local-junit:stability/v0344-repeat-1.xml",
+      "path": "artifacts/stability/v0344-repeat-1.xml",
+      "checksum": "57148354721fac1148926ca6c34424bc8f944814c63ae31a8b01158b90b9a76a"
+    },
+    {
+      "name": "local-junit:stability/v0344-repeat-2.xml",
+      "path": "artifacts/stability/v0344-repeat-2.xml",
+      "checksum": "32b3d308f981e820600a13f68707cac56db094e493f0c3e098241bcc37731f04"
+    },
+    {
+      "name": "local-junit:stability/v0344-repeat-3.xml",
+      "path": "artifacts/stability/v0344-repeat-3.xml",
+      "checksum": "995833327b1d54af2074931cf35528be6c23ac77640f228721692f7e9fa91ca3"
+    },
+    {
+      "name": "local-full-backend-log",
+      "path": "artifacts/full-backend-final.log",
+      "checksum": "b8388552f595752a425746013ddcd28488c882c5a8d6ec8372f35453dbb376f6"
     }
   ],
   "documents": {

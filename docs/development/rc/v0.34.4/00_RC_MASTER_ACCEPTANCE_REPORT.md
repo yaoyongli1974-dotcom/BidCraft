@@ -20,7 +20,7 @@
 |---|---|---|
 | ruff / lint | PASS | `ruff check bidcraft tests scripts` 0 错误 |
 | 104 项本地新增测试 / SQLite 集成 | PASS（1 SKIP） | `tests/test_v0344_*.py` JUnit 见 `artifacts/`：103 PASS / 1 SKIP（PG 回归）；另有 5 项 PG 测试 SKIPPED |
-| 全量后端回归 | 见 10 号报告 | 本地完整日志（无云端 JUnit） |
+| 全量后端回归 | PASS | `pytest -q` exit 0：3975 collected / 2908 passed / 1067 skipped（环境 opt-in）/ 0 failed，日志见 `artifacts/full-backend-final.log` |
 | PostgreSQL 真实执行 | SKIPPED | `BIDCRAFT_TEST_PG_URL` 未设置，禁止记为 PASS |
 | 云端 CI Required Jobs / CI Run / Tag SHA | PENDING | 本地无 GITHUB_RUN_ID / 无 v0.34.4 tag |
 | Artifact 校验 / JUnit 门禁 | PENDING | 仅本地 JUnit，云端产物不存在 |

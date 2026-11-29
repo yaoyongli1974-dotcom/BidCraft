@@ -12,7 +12,8 @@
 - `pytest -q tests/test_v0344_reliability_api.py`：6 passed。
 - `pytest -q tests/test_v0344_release_evidence.py`：21 passed。
 - `pytest -q tests/postgres/test_v0344_reliability_pg.py`：5 skipped（缺 `BIDCRAFT_TEST_PG_URL`，不得记 PASS）。
-- `pytest -q`：全量后端回归，计数以最终日志为准（不得从部分运行推断）。
+- `pytest -q`：全量后端回归 **真实通过**（`TMPDIR=/home/yao/project/.pytest-tmp`，exit 0）：3975 collected / 2908 passed / 1067 skipped（opt-in 环境测试，含 PostgreSQL 与云依赖）/ 0 failed / 0 errors。原始输出见 `artifacts/full-backend-final.log`。
+- 3× 重复执行 8 个 v0.34.4 测试套件：每轮 104 collected / 103 passed / 1 skipped（PG），69.0s / 76.7s / 75.5s，JUnit 见 `artifacts/stability/`。
 - `cd web && npm run typecheck && npm run lint && npm run test -- --run && npm run build`：exit 0；68 文件 / 499 测试 PASS，构建成功（ErrorBoundary 故意抛错造成的 console 噪声属预期）。
 - 云端 CI（python-lint/python-tests/docker-image/web/postgres/compat-matrix/docx/security*/reliability/smoke/evidence）：**PENDING**，无 GITHUB_RUN_ID，不计 PASS。
 
