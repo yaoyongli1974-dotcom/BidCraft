@@ -34,7 +34,9 @@ def _pg_bin(name: str) -> str:
 
 
 def _db_url(base: str, database: str) -> str:
-    return str(make_url(base).set(database=database))
+    # SQLAlchemy URL 的 str() 会把密码渲染为 ***，必须显式保留真实凭据，
+    # 否则 CI 的 scram 认证服务会报 password authentication failed。
+    return make_url(base).set(database=database).render_as_string(hide_password=False)
 
 
 @pytest.fixture()
