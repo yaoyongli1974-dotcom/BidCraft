@@ -5,7 +5,15 @@ import sys
 from fastapi import APIRouter
 
 from ...clock import utc_now
-from ...models import AlertEventRow, AlertStateRow, KbDocument  # 未纳入 api.shared 导出面
+from ...models import (  # 未纳入 api.shared 导出面
+    AlertArchive,
+    AlertEventRow,
+    AlertOutbox,
+    AlertStateRow,
+    KbDocument,
+    ReconciliationCursor,
+    ReconciliationScheduleState,
+)
 
 _core = sys.modules['bidcraft.api.app']  # 运行期查找，保持 monkeypatch 生效
 
@@ -1777,6 +1785,70 @@ def admin_metrics(request: Request) -> Response:
     )
 
 
+@router.get("/admin/reconciliation/health")
+def admin_reconciliation_health(request: Request) -> dict[str, Any]:
+    """对账调度/租约只读诊断；租约 Token 永不返回。"""
+
+    require_super(request)
+    with session_scope() as db:
+        cursors = [
+            {
+                "scope": row.scope,
+                "last_created_at": _iso(row.last_created_at),
+                "last_order_id": row.last_order_id,
+                "cycle": int(row.cycle or 0),
+                "lease_owner": row.lease_owner,
+                "lease_expires_at": _iso(row.lease_expires_at),
+                "lease_generation": int(row.lease_generation or 0),
+            }
+            for row in db.scalars(select(ReconciliationCursor).order_by(
+                ReconciliationCursor.scope
+            ).limit(200))
+        ]
+        schedule = {
+            "total": int(db.scalar(select(func.count()).select_from(
+                ReconciliationScheduleState)) or 0),
+            "backoff": int(db.scalar(select(func.count()).select_from(
+                ReconciliationScheduleState).where(
+                ReconciliationScheduleState.next_retry_at.is_not(None)
+            )) or 0),
+        }
+    return {"cursors": cursors, "schedule": schedule}
+
+
+@router.get("/admin/reliability/summary")
+def admin_reliability_summary(request: Request) -> dict[str, Any]:
+    """运行时可靠性汇总：迁移版本、Outbox/调度状态与受限指标名。"""
+
+    require_super(request)
+    from ...observability import snapshot
+
+    revision = ""
+    with session_scope() as db:
+        try:
+            from sqlalchemy import text
+
+            revision = str(db.execute(text("select version_num from alembic_version")).scalar()
+                           or "")
+        except Exception:  # noqa: BLE001 - 未迁移环境也必须能查看诊断
+            revision = ""
+        outbox_total = int(db.scalar(select(func.count()).select_from(AlertOutbox)) or 0)
+        archive_total = int(db.scalar(select(func.count()).select_from(AlertArchive)) or 0)
+    metrics = snapshot()
+    counters = metrics.get("counters") or metrics.get("metrics") or {}
+    reliability = {
+        key: value for key, value in counters.items()
+        if key.startswith(("bidcraft_reconciliation_", "bidcraft_alert_outbox_",
+                           "bidcraft_db_"))
+    }
+    return {
+        "migration_current_revision": revision,
+        "outbox_total": outbox_total,
+        "archive_total": archive_total,
+        "reliability_metrics": reliability,
+    }
+
+
 # ---------------------------------------------------------------------------
 # v0.34.3 Phase 4：告警状态/事件只读视图 + 人工确认（沿用超级管理员 RBAC）。
 # ---------------------------------------------------------------------------
@@ -1843,6 +1915,88 @@ def admin_alerts(
             "limit": page_size,
             "offset": page_offset,
         }
+
+
+def _outbox_item(row: AlertOutbox) -> dict[str, Any]:
+    """只暴露投递诊断字段；payload / claim_token / secret 均不外泄。"""
+
+    return {
+        "id": int(row.id),
+        "event_id": row.event_id,
+        "fingerprint": row.fingerprint,
+        "event_type": row.event_type,
+        "status": row.status,
+        "attempt_count": int(row.attempt_count or 0),
+        "next_retry_at": _iso(row.next_retry_at),
+        "last_http_status": row.last_http_status,
+        "last_error_class": row.last_error_class,
+        "last_error_summary": row.last_error_summary,
+        "delivered_at": _iso(row.delivered_at),
+        "created_at": _iso(row.created_at),
+        "updated_at": _iso(row.updated_at),
+    }
+
+
+@router.get("/admin/alerts/outbox")
+def admin_alert_outbox(
+    request: Request, limit: int = 50, offset: int = 0, status: str = ""
+) -> dict[str, Any]:
+    """分页查看告警投递状态（超级管理员只读）。"""
+
+    require_super(request)
+    page_size, page_offset = _page_bounds(limit, offset)
+    with session_scope() as db:
+        base = select(AlertOutbox)
+        count_statement = select(func.count()).select_from(AlertOutbox)
+        if status:
+            base = base.where(AlertOutbox.status == status)
+            count_statement = count_statement.where(AlertOutbox.status == status)
+        total = db.scalar(count_statement) or 0
+        rows = list(db.scalars(
+            base.order_by(AlertOutbox.id.desc()).limit(page_size).offset(page_offset)
+        ))
+        return {
+            "items": [_outbox_item(row) for row in rows],
+            "total": total, "limit": page_size, "offset": page_offset,
+        }
+
+
+@router.get("/admin/alerts/outbox/health")
+def admin_alert_outbox_health(request: Request) -> dict[str, Any]:
+    """Outbox 各状态计数与积压概览（只读，不含事件内容）。"""
+
+    require_super(request)
+    with session_scope() as db:
+        counts = {
+            str(row[0] or "UNKNOWN"): int(row[1])
+            for row in db.execute(
+                select(AlertOutbox.status, func.count()).group_by(AlertOutbox.status)
+            )
+        }
+    return {
+        "counts": counts,
+        "pending": counts.get("PENDING", 0),
+        "claimed": counts.get("CLAIMED", 0),
+        "retry_wait": counts.get("RETRY_WAIT", 0),
+        "dead_letter": counts.get("DEAD_LETTER", 0),
+        "delivered": counts.get("DELIVERED", 0),
+    }
+
+
+@router.post("/admin/alerts/outbox/{event_id}/replay")
+def admin_alert_outbox_replay(request: Request, event_id: str) -> dict[str, Any]:
+    """人工重放 Dead Letter：RBAC + 审计 + 保留原 Event ID。"""
+
+    require_super(request)
+    if not current_user():
+        raise HTTPException(status_code=403, detail="无权重放告警事件")
+    with session_scope() as db:
+        from ...services.alert_delivery import replay_dead_letter
+
+        if not replay_dead_letter(db, event_id=event_id, actor=current_user() or {}):
+            raise HTTPException(status_code=409, detail="事件不存在或不在 DEAD_LETTER 状态")
+        _admin_audit(db, "alert.outbox_replay_admin", {"event_id": event_id})
+    return {"event_id": event_id, "status": "PENDING"}
 
 
 @router.get("/admin/alerts/{fingerprint}")
