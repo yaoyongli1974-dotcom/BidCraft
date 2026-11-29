@@ -1,0 +1,46 @@
+# v0.34.3 剩余风险清单
+
+以下风险均为**已明确限定范围**的非阻断事项；每条记录现状、影响与后续计划。
+
+## R-01 Webhook 投递为 at-least-once（非 exactly-once）
+
+- 现状：告警事件持久化 + 数据库租约抢占 + 稳定事件 ID；Worker 在“已发送、尚未回写”阶段崩溃时，另一 Worker 可在租约过期后重发。
+- 影响：接收端可能收到重复通知；不会造成资金数据错误。
+- 保护：接收端应依据事件 ID 做幂等；重复事件有 `REPEAT` 类型标识。
+- 计划：v0.34.4 评估接收端幂等键强制校验与投递状态回执。
+
+## R-02 扫描租约在 PG 上依赖 `SKIP LOCKED`，SQLite 无行锁语义
+
+- 现状：游标持久化于 `reconciliation_scan_cursors`；PG 采用 `FOR UPDATE SKIP LOCKED`，SQLite 用短事务推进。
+- 影响：SQLite 多 Worker 可能偶发重复扫描同一页；dry-run/幂等入账保证不会重复入账。
+- 计划：如需 SQLite 严格单扫，v0.34.4 增加条件更新租约列（需新迁移）。
+
+## R-03 支付重试状态仍部分保存在进程内
+
+- 现状：`_SCHEDULE_STATE` 仅用于退避/近期扫描降权；游标与统计已持久化。
+- 影响：Worker 重启后退避记忆丢失，可能立即重试一次失败订单；不会造成重复入账。
+- 计划：v0.34.4 评估将失败次数与下次可扫时间并入 `0020` 表（兼容迁移）。
+
+## R-04 PostgreSQL 16 相关兼容组合依赖云端 CI
+
+- 现状：本地仅有 PG 17.12 与 pg_dump 17.12；PG16 涉及的三组由 CI matrix 覆盖。
+- 影响：云端未运行前不得声称四组兼容已验证。
+- 计划：以 CI_REPORT.md 中四组 JUnit 为唯一证据；若云 CI 不可用则维持 CONDITIONAL PASS。
+
+## R-05 告警事件裁剪可能丢失极早期历史事件
+
+- 现状：每 fingerprint 最多 50 条、全局 2000 条；状态最多 1000 条。
+- 影响：超量后旧事件被清理，审计需依赖既有 `AuditLog`。
+- 计划：如需长期审计，v0.34.4 接入独立归档存储。
+
+## R-06 全量回归受 /tmp tmpfs 容量影响
+
+- 现状：曾因 `/tmp/pytest-of-yao` 累积 2.5G 导致 `database or disk is full`；已重定向 `PYTEST_DEBUG_TEMPROOT` 至 `/home/yao/.cache/pytest-tmp`。
+- 影响：仅影响本地测试环境，不影响生产。
+- 计划：CI 使用独立 runner 临时目录，无需额外处理。
+
+## R-07 容器运行时本地不可验证
+
+- 现状：本机无系统 Docker；rootless podman/buildah 受 cgroup/devpts/libsubid 命名空间限制。v0.34.2 云 CI 已验证 Docker build + compose hardening；v0.34.3 以云 CI 为准。
+- 影响：本地不能替代云端容器证据。
+- 计划：不把本地未验证写成通过；云端 CI 全绿后方可作为放行依据。

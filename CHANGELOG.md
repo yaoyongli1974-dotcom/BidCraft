@@ -2,6 +2,10 @@
 
 按版本倒序。对外口径以 `docs/release-notes/` 下对应文件为准；本文件是仓库内的简明索引。
 
+## v0.34.3 (2026-11-29)
+
+第四轮资金统计真实性、数据库异常精确分类、无饥饿扫描、告警分布式状态与 PostgreSQL 16/17 恢复矩阵专项整改：对账统计严格来自已提交账变（dry-run 只计 would_reconcile）；IntegrityError 仅在交易号归属证据确凿时分类为冲突；持久化 keyset 扫描游标替代固定候选池；告警状态与通知租约落库并支持多 Worker；新增 PG16/17 四组兼容矩阵与 CI 必需 Job。验证结果见 `docs/development/rc/v0.34.3/`。
+
 ## v0.34.2 (2026-11-29)
 
 第三轮可靠性边界专项整改：CI 质量门禁改为 fail-closed（PASS/FAIL/INCOMPLETE，required Job 与 JUnit 数据完整性参与最终判定）；备份恢复 ZIP 安全解压（路径穿越/符号链接/特殊文件/重复与冲突/资源限制/Manifest 与 SHA256 双重校验）；支付主动对账交易号冲突隔离与单笔 SAVEPOINT 异常隔离；Metrics 固定内存 Histogram 与动态标签基数防护；告警指纹、去重、恢复通知与 Webhook 故障隔离；对账公平扫描与退避；真实 PostgreSQL 恢复演练。验证结果见 `docs/development/rc/v0.34.2/`。

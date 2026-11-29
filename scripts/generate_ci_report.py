@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate docs/development/rc/v0.34.2/CI_REPORT.md from JUnit artifacts.
+"""Generate docs/development/rc/v0.34.3/CI_REPORT.md from JUnit artifacts.
 
 v0.34.2 Phase 1 (GAP-01/GAP-02): 严格、fail-closed 的质量门禁汇总器。
 
@@ -10,7 +10,7 @@ Usage (CI final job downloads *-junit artifacts into ./artifacts first)::
       --suite "PostgreSQL=artifacts/postgres-junit/pg-results.xml" \
       --suite "docx render=artifacts/docx-junit/docx-results.xml" \
       --job "python-lint=success" --job "postgres=success" \
-      --output docs/development/rc/v0.34.2/CI_REPORT.md
+      --output docs/development/rc/v0.34.3/CI_REPORT.md
 
 退出码（FAIL 与 INCOMPLETE 均为非零）：
 
@@ -499,7 +499,7 @@ def build_report(
         (
             "说明：本报告 FAIL 与 INCOMPLETE 均返回非零退出码。迁移兼容性、恢复演练、"
             "安全扫描与 Docker 镜像的细项以对应 CI 作业日志与 "
-            "`docs/development/rc/v0.34.2/` 各阶段报告为准。"
+            "`docs/development/rc/v0.34.3/` 各阶段报告为准。"
         ),
         "",
     ]
