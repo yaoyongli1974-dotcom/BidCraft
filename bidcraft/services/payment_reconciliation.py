@@ -37,14 +37,15 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any
 
-from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import Column, DateTime, Integer, String, and_, case, func, or_, select
+from sqlalchemy.exc import IntegrityError, OperationalError, PendingRollbackError, SQLAlchemyError
 
-from .. import billing, wechatpay
+from .. import billing, observability, wechatpay
 from ..audit import record_audit
+from ..billing import BillingError
 from ..clock import iso_utc, utc_now
 from ..db import session_scope
-from ..models import RechargeOrder
+from ..models import Base, CreditTransaction, RechargeOrder
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +55,19 @@ _UNPAID_STATES = frozenset(
     {"NOTPAY", "CLOSED", "REVOKED", "PAYERROR", "FAIL", "REFUND"}
 )
 _PAYING_STATES = frozenset({"USERPAYING", "ACCEPTPAY"})
+
+# v0.34.3：扫描游标持久化（跨 Worker / 重启仍可继续推进，消除固定候选池饥饿）。
+# 模型放在本模块避免与 v0.34.3 Phase 4 的告警模型改动冲突；迁移见
+# 0020_reconciliation_scan_cursor（同时 create_all 幂等建表）。
+class ReconciliationCursor(Base):
+    __tablename__ = "reconciliation_scan_cursors"
+
+    scope = Column(String(120), primary_key=True)
+    last_created_at = Column(DateTime, nullable=True)
+    last_order_id = Column(String(64), nullable=True)
+    cycle = Column(Integer, nullable=False, default=0)
+    updated_at = Column(DateTime, nullable=False, default=utc_now, onupdate=utc_now)
+
 
 # 有界调度游标：进程内记录上次扫描时间与连续失败次数，避免旧/异常订单长期
 # 霸占批次。上限防止长期运行内存增长；超出后淘汰最早条目。
@@ -103,6 +117,11 @@ class OrderReconciliation:
     error_class: str | None = None
     retryable: bool = False
     order_id: str = ""
+    # v0.34.3 资金结果语义：三布尔互斥，reconciled 保留为旧字段别名。
+    reconciled_now: bool = False
+    already_reconciled: bool = False
+    would_reconcile: bool = False
+    commit_verified: bool = False
 
     def __post_init__(self) -> None:
         if not self.result:
@@ -117,6 +136,33 @@ class OrderReconciliation:
             self.error_class = str(self.detail.get("error_class") or self.result)
         if not self.retryable:
             self.retryable = self.action == "retry" or bool(self.detail.get("retryable"))
+        self._normalize_outcome()
+
+    def _normalize_outcome(self) -> None:
+        """三布尔互斥；旧 reconciled 字段保持与 reconciled_now 一致。"""
+
+        flags = (self.reconciled_now, self.already_reconciled, self.would_reconcile)
+        if sum(bool(flag) for flag in flags) > 1:
+            # 防御性兜底：调用方传错时绝不报告“本次真实入账”。
+            self.reconciled_now = False
+            self.already_reconciled = False
+            self.would_reconcile = False
+        self.reconciled = bool(self.reconciled_now)
+
+    def set_outcome(self, *, now: bool = False, already: bool = False,
+                    would: bool = False, result: str | None = None,
+                    reason: str | None = None) -> OrderReconciliation:
+        """统一设置资金结果语义，保证三个布尔字段不会同时为真。"""
+
+        self.reconciled_now = bool(now)
+        self.already_reconciled = bool(already)
+        self.would_reconcile = bool(would)
+        if result is not None:
+            self.result = result
+        if reason is not None:
+            self.reason_code = reason
+        self._normalize_outcome()
+        return self
 
     def _derive_result(self) -> str:
         reason = str(self.detail.get("reason") or "")
@@ -125,6 +171,10 @@ class OrderReconciliation:
                 return "TRANSACTION_ID_CONFLICT"
             if reason in {"amount_mismatch", "missing_transaction_id"}:
                 return "VALIDATION_ERROR"
+            if self.would_reconcile:
+                return "WOULD_RECONCILE"
+            if self.already_reconciled:
+                return "ALREADY_RECONCILED"
             return "SUCCESS"
         if self.state == "B":
             return "VALIDATION_ERROR" if self.action == "alert" else "ALREADY_RECONCILED"
@@ -156,6 +206,10 @@ class OrderReconciliation:
             "error_class": self.error_class,
             "retryable": bool(self.retryable),
             "order_id": self.order_id,
+            "reconciled_now": bool(self.reconciled_now),
+            "already_reconciled": bool(self.already_reconciled),
+            "would_reconcile": bool(self.would_reconcile),
+            "commit_verified": bool(self.commit_verified),
         }
 
 
@@ -199,6 +253,63 @@ def _transaction_owner(db, transaction_id: str, *, exclude_order_id: str) -> str
     )
 
 
+def _safe_error_summary(exc: BaseException) -> str:
+    """受控错误摘要：去除 URL/凭据样式内容，避免日志泄漏。"""
+
+    import re
+
+    text = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
+    text = re.sub(r"[a-zA-Z][a-zA-Z0-9+.-]*://\S+", "<url>", text)
+    text = re.sub(r"(?i)bearer\s+\S+", "Bearer <redacted>", text)
+    text = re.sub(r"(?i)(password|token|secret|authorization)\s*[:=]\s*\S+", r"\1=<redacted>", text)
+    return text[:160]
+
+
+def classify_reconciliation_exception(
+    db, order: RechargeOrder, exc: BaseException, *, txn: str = "",
+    batch_id: str = "",
+) -> OrderReconciliation:
+    """精确分类异常：只有查询证明交易号归属其他订单才判交易号冲突。
+
+    SQLite / PostgreSQL 均使用同一证据查询；数据库会话已失效时查询失败，
+    此时绝不猜测为交易号冲突，而是归类为 DATABASE_ERROR。
+    """
+
+    error_class = type(exc).__name__
+    owner = None
+    if isinstance(exc, IntegrityError) and txn:
+        try:
+            owner = _transaction_owner(db, txn, exclude_order_id=str(order.id))
+        except Exception:  # noqa: BLE001 - 会话失效时不能认定冲突
+            owner = None
+    if owner:
+        result, reason, retryable = "TRANSACTION_ID_CONFLICT", "transaction_id_conflict", False
+    elif isinstance(exc, IntegrityError):
+        result, reason, retryable = "DATABASE_ERROR", "database_integrity_error", True
+    elif isinstance(exc, (wechatpay.PaymentError, TimeoutError)) or "Timeout" in error_class:
+        result, reason, retryable = "PROVIDER_ERROR", "provider_error", True
+    elif isinstance(exc, (BillingError, SQLAlchemyError, PendingRollbackError)):
+        result, reason, retryable = "DATABASE_ERROR", "database_error", True
+    elif isinstance(exc, (ValueError, TypeError, KeyError)):
+        result, reason, retryable = "VALIDATION_ERROR", "invalid_data", False
+    else:
+        result, reason, retryable = "UNKNOWN_ERROR", "unexpected_error", True
+    detail = {
+        "reason": reason,
+        "error_class": error_class,
+        "error_summary": _safe_error_summary(exc),
+        "batch_id": batch_id,
+        "retryable": retryable,
+    }
+    if owner:
+        detail["conflict_order_id"] = str(owner)
+    return OrderReconciliation(
+        "F", str(order.out_trade_no), str(order.status or ""), "ISOLATED", "isolated",
+        detail, result=result, reason_code=result, error_class=error_class,
+        retryable=retryable, order_id=str(order.id),
+    )
+
+
 def _finish_db_error(db, order, exc: IntegrityError, *, txn: str, order_id: str,
                      fresh) -> OrderReconciliation:
     """IntegrityError 后安全重读，区分幂等成功/交易号冲突/其他数据库错误。"""
@@ -224,7 +335,7 @@ def _finish_db_error(db, order, exc: IntegrityError, *, txn: str, order_id: str,
             {"reason": "idempotent_paid_after_conflict", "error_class": "IntegrityError"},
             result="ALREADY_RECONCILED", reason_code="IDEMPOTENT_SUCCESS",
             error_class="IntegrityError", reconciled=False, order_id=order_id,
-        )
+        ).set_outcome(already=True, result="ALREADY_RECONCILED", reason="IDEMPOTENT_SUCCESS")
     return OrderReconciliation(
         "F", str(order.out_trade_no), "pending", "SUCCESS", "isolated",
         {"reason": "database_error", "error_class": "IntegrityError",
@@ -291,39 +402,86 @@ def reconcile_one(
                     "A", out_trade_no, local_status, remote_state, "isolated",
                     {"reason": "transaction_id_conflict", "conflict_order_id": str(owner),
                      "transaction_id": txn},
-                    result="TRANSACTION_ID_CONFLICT", retryable=False,
+                    result="TRANSACTION_ID_CONFLICT",
+                    reason_code="TRANSACTION_ID_CONFLICT", retryable=False,
                 )
             marked = False
-            if not dry_run:
+            if dry_run:
+                # 模拟入账绝不改变订单/余额/流水，也绝不统计为真实入账。
+                return make(
+                    "A", out_trade_no, local_status, remote_state, "would_mark_paid",
+                    {"transaction_id": txn, "amount_cents": int(order.amount_cents),
+                     "simulation": True},
+                    result="WOULD_RECONCILE", reason_code="WOULD_RECONCILE",
+                ).set_outcome(would=True)
+            try:
+                # mark_paid 内部条件 UPDATE 是唯一裁决：并发下只有一个实例入账。
+                marked = billing.mark_paid(db, order, transaction_id=txn, provider="wechat")
+            except IntegrityError as exc:
+                # 嵌套事务（批次）中交由 reconcile_all 的 SAVEPOINT 回滚；
+                # 独立调用则回滚当前事务并安全重读订单。
+                if db.in_nested_transaction():
+                    raise
+                db.rollback()
+                fresh = db.get(RechargeOrder, order_id)
+                return _finish_db_error(
+                    db, order, exc, txn=txn, order_id=order_id, fresh=fresh
+                )
+            except BillingError:
+                # 状态被其他 Worker 改变：按库内最终状态判定，绝不猜测支付成功。
                 try:
-                    # mark_paid 内部条件 UPDATE 是唯一裁决：并发下只有一个实例入账。
-                    marked = billing.mark_paid(db, order, transaction_id=txn, provider="wechat")
-                except IntegrityError as exc:
-                    # 嵌套事务（批次）中交由 reconcile_all 的 SAVEPOINT 回滚；
-                    # 独立调用则回滚当前事务并安全重读订单。
-                    if db.in_nested_transaction():
-                        raise
-                    db.rollback()
                     fresh = db.get(RechargeOrder, order_id)
-                    return _finish_db_error(
-                        db, order, exc, txn=txn, order_id=order_id, fresh=fresh
-                    )
-                if marked:
-                    record_audit(
-                        db, None, "billing.payment.reconcile_marked_paid",
-                        {
-                            "order_id": order_id,
-                            "out_trade_no": out_trade_no,
-                            "transaction_id": txn,
-                            "amount_cents": int(order.amount_cents),
-                        },
-                        actor=actor,
-                    )
+                except Exception:  # noqa: BLE001
+                    fresh = None
+                if fresh is not None and str(fresh.status) == "paid" and (
+                    not str(fresh.transaction_id or "") or str(fresh.transaction_id) == txn
+                ):
+                    return make(
+                        "B", out_trade_no, "paid", "SUCCESS", "already_reconciled",
+                        {"reason": "concurrent_mark_paid", "transaction_id": txn},
+                        result="ALREADY_RECONCILED", reason_code="IDEMPOTENT_SUCCESS",
+                    ).set_outcome(already=True)
+                return make(
+                    "F", out_trade_no, local_status, remote_state, "isolated",
+                    {"reason": "billing_rejected", "error_class": "BillingError"},
+                    result="DATABASE_ERROR", reason_code="BILLING_REJECTED",
+                    error_class="BillingError", retryable=True,
+                )
+            if marked:
+                record_audit(
+                    db, None, "billing.payment.reconcile_marked_paid",
+                    {
+                        "order_id": order_id,
+                        "out_trade_no": out_trade_no,
+                        "transaction_id": txn,
+                        "amount_cents": int(order.amount_cents),
+                    },
+                    actor=actor,
+                )
+                return make(
+                    "A", out_trade_no, local_status, remote_state, "marked_paid",
+                    {"transaction_id": txn, "amount_cents": int(order.amount_cents)},
+                    result="SUCCESS", reason_code="MARKED_PAID",
+                ).set_outcome(now=True)
+            # mark_paid 返回 False 只能是同交易号幂等；仍以库内最终状态为准。
+            try:
+                fresh = db.get(RechargeOrder, order_id)
+            except Exception:  # noqa: BLE001
+                fresh = None
+            if fresh is not None and str(fresh.status) == "paid" and (
+                not str(fresh.transaction_id or "") or str(fresh.transaction_id) == txn
+            ):
+                return make(
+                    "B", out_trade_no, "paid", "SUCCESS", "already_reconciled",
+                    {"reason": "idempotent_paid", "transaction_id": txn},
+                    result="ALREADY_RECONCILED", reason_code="IDEMPOTENT_SUCCESS",
+                ).set_outcome(already=True)
             return make(
-                "A", out_trade_no, local_status, remote_state,
-                "marked_paid" if marked else ("would_mark_paid" if dry_run else "noop"),
-                {"transaction_id": txn, "amount_cents": int(order.amount_cents)},
-                reconciled=bool(marked),
+                "F", out_trade_no, local_status, remote_state, "isolated",
+                {"reason": "mark_paid_returned_false_without_paid_state",
+                 "error_class": "BillingError"},
+                result="DATABASE_ERROR", reason_code="UNCONFIRMED_MARK_PAID",
+                error_class="BillingError", retryable=True,
             )
         if remote_state in _PAYING_STATES:
             return make("D", out_trade_no, local_status, remote_state, "noop")
@@ -351,7 +509,10 @@ def reconcile_one(
                     {"reason": ",".join(mismatch), "remote_transaction_id": txn,
                      "local_transaction_id": stored},
                 )
-            return make("B", out_trade_no, local_status, remote_state, "noop")
+            return make(
+                "B", out_trade_no, local_status, remote_state, "noop",
+                result="ALREADY_RECONCILED", reason_code="ALREADY_PAID",
+            ).set_outcome(already=True)
         return make(
             "C", out_trade_no, local_status, remote_state, "alert",
             {"reason": "local_paid_remote_unpaid",
@@ -364,26 +525,18 @@ def reconcile_one(
     return make("D", out_trade_no, local_status, remote_state, "noop")
 
 
-def _isolated_error_result(order: RechargeOrder, exc: BaseException,
-                           *, batch_id: str) -> OrderReconciliation:
+def _isolated_error_result(order: RechargeOrder, exc: BaseException, *,
+                           batch_id: str, db=None, txn: str = "") -> OrderReconciliation:
     """单笔异常分类：绝不把异常当成功，也不向普通用户泄漏原始错误。"""
 
-    error_class = type(exc).__name__
-    if isinstance(exc, IntegrityError):
-        result, reason, retryable = "TRANSACTION_ID_CONFLICT", "database_conflict", False
-    elif isinstance(exc, (wechatpay.PaymentError, TimeoutError)) or "Timeout" in error_class:
-        result, reason, retryable = "PROVIDER_ERROR", "provider_error", True
-    elif isinstance(exc, (ValueError, TypeError, KeyError)):
-        result, reason, retryable = "VALIDATION_ERROR", "invalid_data", False
-    else:
-        result, reason, retryable = "UNKNOWN_ERROR", "unexpected_error", True
-    summary = str(exc).splitlines()[0][:200] if str(exc) else error_class
-    return OrderReconciliation(
-        "F", str(order.out_trade_no), str(order.status or ""), "ISOLATED", "isolated",
-        {"reason": reason, "error_class": error_class, "error_summary": summary,
-         "batch_id": batch_id, "retryable": retryable},
-        result=result, reason_code=result, error_class=error_class, retryable=retryable,
-        order_id=str(order.id),
+    if db is None:
+        # 兼容旧调用点；无会话时没有冲突证据，一律按数据库错误/普通分类。
+        class _NoDb:
+            def scalar(self, *_args, **_kwargs):
+                return None
+        db = _NoDb()
+    return classify_reconciliation_exception(
+        db, order, exc, txn=txn, batch_id=batch_id
     )
 
 
@@ -408,8 +561,26 @@ def _log_item(result: OrderReconciliation, *, batch_id: str, duration_ms: float)
     )
 
 
-def _candidate_orders(db, *, older_than_seconds: int | None, limit: int) -> list[RechargeOrder]:
-    """公平扫描候选集：older_than_seconds 真实生效（按 created_at UTC 截断）。"""
+def _cursor_scope(older_than_seconds: int | None) -> str:
+    """不同过滤条件使用独立游标，避免参数切换时漏扫（如 v0.34.2 测试场景）。"""
+
+    value = max(0, int(older_than_seconds)) if older_than_seconds is not None else 0
+    return f"wechat:{value}"
+
+
+def _cursor_row(db, scope: str) -> ReconciliationCursor | None:
+    """读取持久化游标；PostgreSQL 使用 SKIP LOCKED 避免多 Worker 重复领取。"""
+
+    bind = db.get_bind()
+    stmt = select(ReconciliationCursor).where(ReconciliationCursor.scope == scope)
+    if bind.dialect.name == "postgresql":
+        stmt = stmt.with_for_update(skip_locked=True)
+    return db.scalar(stmt)
+
+
+def _scan_page(db, *, older_than_seconds: int | None, limit: int,
+               cursor: ReconciliationCursor | None) -> list[RechargeOrder]:
+    """复合 keyset 分页：created_at ASC, id ASC；created_at 为空的历史订单排最前。"""
 
     query = (
         select(RechargeOrder)
@@ -419,25 +590,182 @@ def _candidate_orders(db, *, older_than_seconds: int | None, limit: int) -> list
     if older_than_seconds is not None:
         cutoff = utc_now() - timedelta(seconds=max(0, int(older_than_seconds)))
         query = query.where(RechargeOrder.created_at <= cutoff)
-    # 有界池：在 SQL 层限制最大候选数，进程内按优先级/公平性排序后再截断。
-    pool_size = min(5000, max(limit * 5, limit))
-    pool = list(db.scalars(query.order_by(RechargeOrder.created_at.asc()).limit(pool_size)))
+    if cursor is not None:
+        if cursor.last_created_at is None:
+            after = and_(
+                RechargeOrder.created_at.is_(None),
+                RechargeOrder.id > str(cursor.last_order_id or ""),
+            )
+        else:
+            after = or_(
+                RechargeOrder.created_at > cursor.last_created_at,
+                and_(
+                    RechargeOrder.created_at == cursor.last_created_at,
+                    RechargeOrder.id > str(cursor.last_order_id or ""),
+                ),
+            )
+        query = query.where(after)
+    nulls_first = case((RechargeOrder.created_at.is_(None), 0), else_=1)
+    return list(
+        db.scalars(
+            query.order_by(nulls_first, RechargeOrder.created_at, RechargeOrder.id).limit(limit)
+        )
+    )
+
+
+def _advance_cursor(db, scope: str, orders: list[RechargeOrder], *, wrapped: bool) -> None:
+    """批次结束推进游标；无处理订单时不写入，避免高频无意义更新。"""
+
+    if not orders:
+        return
+    row = _cursor_row(db, scope)
+    if row is None:
+        row = ReconciliationCursor(scope=scope)
+        db.add(row)
+    last = orders[-1]
+    row.last_created_at = last.created_at
+    row.last_order_id = str(last.id)
+    if wrapped:
+        row.cycle = int(row.cycle or 0) + 1
+        observability.increment("bidcraft_reconciliation_scan_cursor_resets_total")
+    observability.increment("bidcraft_reconciliation_scan_total")
+
+
+def _candidate_orders(db, *, older_than_seconds: int | None, limit: int) -> list[RechargeOrder]:
+    """无饥饿扫描：持久化 keyset 游标逐页推进，末尾回卷并保留有界退避。
+
+    旧实现固定取创建时间最早的 5000 条，超过池子的订单可能永远扫不到；
+    本实现每批只取有界一页，游标跨 Worker/重启持久保存，逐轮覆盖全部订单。
+    """
+
+    scope = _cursor_scope(older_than_seconds)
+    # 兼容尚未执行 Alembic 的历史库：幂等补齐本模块定义的表。
+    Base.metadata.create_all(
+        db.get_bind(), tables=[ReconciliationCursor.__table__], checkfirst=True
+    )
+    cursor = _cursor_row(db, scope)
+    page = _scan_page(
+        db, older_than_seconds=older_than_seconds, limit=limit, cursor=cursor
+    )
+    wrapped = False
+    if not page and cursor is not None:
+        # 到达末尾：下一批从起点重新开始新一轮。
+        wrapped = True
+        row = _cursor_row(db, scope)
+        if row is not None:
+            row.last_created_at = None
+            row.last_order_id = None
+        page = _scan_page(
+            db, older_than_seconds=older_than_seconds, limit=limit, cursor=None
+        )
 
     now = time.monotonic()
-    ranked: list[tuple[int, float, Any, RechargeOrder]] = []
-    for order in pool:
+    selected: list[tuple[int, Any, RechargeOrder]] = []
+    for order in page:
         last, failures = _schedule_info(str(order.id))
         priority = 0 if order.status == "pending" else 3
         if failures > 0:
             backoff = min(300.0, 30.0 * (2 ** min(failures - 1, 4)))
             if last is not None and now - last < backoff:
-                continue  # 退避期内不重复查询 provider
-            priority += 1  # 到期重试优先于普通 pending
+                observability.increment("bidcraft_reconciliation_scan_skipped_total")
+                continue  # 退避期内不查询 provider，但游标仍推进
+            priority += 1
         elif last is not None and now - last < 60.0:
-            priority += 2  # 刚扫过的订单让位给其他订单，防饥饿
-        ranked.append((priority, last or 0.0, str(order.created_at or ""), order))
-    ranked.sort(key=lambda row: (row[0], row[1], row[2], str(row[3].id)))
-    return [row[3] for row in ranked[:limit]]
+            priority += 2
+        selected.append((priority, str(order.id), order))
+    selected.sort(key=lambda row: (row[0], row[1]))
+    _advance_cursor(db, scope, page, wrapped=wrapped)
+    return [row[2] for row in selected[:limit]]
+
+
+def _recompute_report_stats(report: dict[str, Any]) -> None:
+    """由逐笔结果重新计算统计，确保守恒与互斥语义。"""
+
+    items = report.get("results") or []
+    result_counts = Counter(str(item.get("result")) for item in items)
+    report["scanned"] = len(items)
+    report["processed"] = len(items)
+    report["reconciled"] = sum(1 for item in items if item.get("reconciled_now"))
+    report["already_reconciled"] = sum(
+        1 for item in items if item.get("already_reconciled")
+    )
+    report["would_reconcile"] = sum(1 for item in items if item.get("would_reconcile"))
+    report["not_paid"] = result_counts["NOT_PAYABLE"] + result_counts["PAYMENT_NOT_FOUND"]
+    report["pending"] = result_counts["PAYMENT_PENDING"]
+    report["failed"] = sum(
+        1 for item in items
+        if item.get("result") in {
+            "PROVIDER_ERROR", "UNKNOWN_ERROR", "DATABASE_ERROR", "VALIDATION_ERROR"
+        }
+    )
+    report["conflict"] = result_counts["TRANSACTION_ID_CONFLICT"]
+    report["retryable"] = sum(1 for item in items if item.get("retryable"))
+    report["outcome_counts"] = {
+        key: value for key, value in result_counts.items() if value
+    }
+
+
+def _finalize_report_after_commit(report: dict[str, Any], *, committed: bool) -> dict[str, Any]:
+    """提交后定稿：用数据库真实流水数替换 mark_paid 的意图计数。"""
+
+    if not report.get("results"):
+        report["commit_verified"] = bool(committed)
+        return report
+    if not committed:
+        # 提交失败：所有意图入账都必须下调为数据库错误，绝不虚报成功。
+        for item in report["results"]:
+            if item.get("reconciled_now"):
+                item["reconciled_now"] = False
+                item["reconciled"] = False
+                item["already_reconciled"] = False
+                item["would_reconcile"] = False
+                item["result"] = "DATABASE_ERROR"
+                item["reason_code"] = "COMMIT_FAILED"
+                item["retryable"] = True
+        report["commit_verified"] = False
+        report["commit_error"] = "database_transaction_not_committed"
+        _recompute_report_stats(report)
+        return report
+    try:
+        with session_scope() as verify_db:
+            order_ids = [
+                str(item["order_id"]) for item in report["results"] if item.get("order_id")
+            ]
+            credited = 0
+            if order_ids:
+                credited = int(
+                    verify_db.scalar(
+                        select(func.count())
+                        .select_from(CreditTransaction)
+                        .where(CreditTransaction.ref_type == "order")
+                        .where(CreditTransaction.ref_id.in_(order_ids))
+                    )
+                    or 0
+                )
+            reported = sum(1 for item in report["results"] if item.get("reconciled_now"))
+            if reported > credited:
+                for item in report["results"]:
+                    if item.get("reconciled_now"):
+                        item["reconciled_now"] = False
+                        item["reconciled"] = False
+                        item["result"] = "DATABASE_ERROR"
+                        item["reason_code"] = "LEDGER_VERIFICATION_FAILED"
+                        item["retryable"] = True
+                        break
+                _recompute_report_stats(report)
+        report["commit_verified"] = True
+    except Exception as exc:  # noqa: BLE001 - 验证失败时保守下调，绝不虚报
+        report["commit_verified"] = False
+        report["verification_error_class"] = type(exc).__name__
+        for item in report["results"]:
+            if item.get("reconciled_now"):
+                item["reconciled_now"] = False
+                item["reconciled"] = False
+                item["result"] = "DATABASE_ERROR"
+                item["reason_code"] = "COMMIT_VERIFICATION_FAILED"
+                item["retryable"] = True
+        _recompute_report_stats(report)
+    return report
 
 
 def reconcile_all(
@@ -452,11 +780,52 @@ def reconcile_all(
     """批量对账：单笔异常隔离 + 结构化统计；保留 v0.34.1 返回字段。"""
 
     if db is None:
-        with session_scope() as own_db:
-            return reconcile_all(
-                own_db, dry_run=dry_run, query_fn=query_fn,
-                older_than_seconds=older_than_seconds, limit=limit, actor=actor,
-            )
+        # 自管理事务：批次报告必须等外层提交完成后再定稿，提交失败时不得虚报入账。
+        # SQLite 并发 Worker 写入扫描游标时可能短暂 locked，使用有界重试；
+        # 重试前事务已回滚，不会保留上一轮的入账意图。
+        report: dict[str, Any] | None = None
+        committed = False
+        commit_error_class = ""
+        for attempt in range(5):
+            try:
+                with session_scope() as own_db:
+                    report = reconcile_all(
+                        own_db, dry_run=dry_run, query_fn=query_fn,
+                        older_than_seconds=older_than_seconds, limit=limit, actor=actor,
+                    )
+                committed = True
+                break
+            except Exception as exc:  # noqa: BLE001 - 提交失败也要给出真实结果
+                commit_error_class = type(exc).__name__
+                summary = _safe_error_summary(exc)
+                is_lock = isinstance(exc, OperationalError) and (
+                    "locked" in summary.lower() or "busy" in summary.lower()
+                )
+                if is_lock and attempt < 4:
+                    logger.warning(
+                        "payment.reconcile commit_locked retry=%s error_class=%s",
+                        attempt + 1, commit_error_class,
+                    )
+                    time.sleep(0.05 * (attempt + 1))
+                    continue
+                logger.error(
+                    "payment.reconcile commit_failed error_class=%s summary=%s",
+                    commit_error_class, summary,
+                )
+                break
+        if report is None:
+            return {
+                "dry_run": bool(dry_run), "scanned": 0, "processed": 0,
+                "counts": {state: 0 for state in "ABCDEF"}, "results": [],
+                "batch_id": "", "total": 0, "reconciled": 0,
+                "already_reconciled": 0, "would_reconcile": 0, "not_paid": 0,
+                "pending": 0, "failed": 1, "conflict": 0, "retryable": 1,
+                "outcome_counts": {"DATABASE_ERROR": 1},
+                "started_at": iso_utc(failed_at := utc_now()),
+                "finished_at": iso_utc(failed_at), "duration_ms": 0.0,
+                "commit_verified": True, "commit_error_class": commit_error_class,
+            }
+        return _finalize_report_after_commit(report, committed=committed)
 
     batch_id = uuid.uuid4().hex[:12]
     started_at = utc_now()
@@ -467,8 +836,18 @@ def reconcile_all(
     )
 
     results: list[OrderReconciliation] = []
+    session_broken = False
     for order in orders:
         item_started = time.monotonic()
+        if session_broken:
+            result = classify_reconciliation_exception(
+                db, order, SQLAlchemyError("批次事务已失效，停止后续入账"),
+                batch_id=batch_id,
+            ).set_outcome()
+            result.detail["reason"] = "batch_aborted_database_unavailable"
+            result.reason_code = "DATABASE_ERROR"
+            results.append(result)
+            continue
         remote: dict[str, object] | None = None
         try:
             # Provider 查询在事务外执行，避免持有数据库锁等待外部网络。
@@ -481,13 +860,24 @@ def reconcile_all(
                 )
                 nested.commit()
             except Exception:
-                nested.rollback()
+                try:
+                    nested.rollback()
+                except Exception:  # noqa: BLE001 - 外层事务失效，后续不能再执行 SQL
+                    session_broken = True
+                    raise
                 raise
         except Exception as exc:  # noqa: BLE001 - 单笔异常必须隔离
-            result = _isolated_error_result(order, exc, batch_id=batch_id)
+            txn = str((remote or {}).get("transaction_id") or "")
+            result = classify_reconciliation_exception(
+                db, order, exc, txn=txn, batch_id=batch_id
+            )
+            if isinstance(exc, PendingRollbackError) or not db.is_active:
+                session_broken = True
             logger.warning(
-                "payment.reconcile isolated batch_id=%s order_id=%s error_class=%s",
+                "payment.reconcile isolated batch_id=%s order_id=%s error_class=%s "
+                "reason_code=%s retryable=%s",
                 batch_id, result.order_id, result.error_class,
+                result.reason_code, result.retryable,
             )
         _remember_scan(
             str(order.id), retryable=result.retryable, timestamp=time.monotonic()
@@ -498,27 +888,47 @@ def reconcile_all(
     finished_at = utc_now()
     counts = Counter(r.state for r in results)
     result_counts = Counter(r.result for r in results)
+    # v0.34.3：统计严格来自互斥的入账语义字段，不再用 result_counts["SUCCESS"]。
     report = {
         "dry_run": bool(dry_run),
         "scanned": len(results),
         "counts": {state: counts.get(state, 0) for state in "ABCDEF"},
         "results": [r.as_dict() for r in results],
-        # v0.34.2 新增可选统计字段（兼容旧 API/UI）。
         "batch_id": batch_id,
         "total": len(orders),
         "processed": len(results),
-        "reconciled": result_counts["SUCCESS"],
-        "already_reconciled": result_counts["ALREADY_RECONCILED"],
+        "reconciled": sum(1 for r in results if r.reconciled_now),
+        "already_reconciled": sum(1 for r in results if r.already_reconciled),
+        "would_reconcile": sum(1 for r in results if r.would_reconcile),
         "not_paid": result_counts["NOT_PAYABLE"] + result_counts["PAYMENT_NOT_FOUND"],
         "pending": result_counts["PAYMENT_PENDING"],
-        "failed": result_counts["PROVIDER_ERROR"] + result_counts["UNKNOWN_ERROR"]
-        + result_counts["DATABASE_ERROR"] + result_counts["VALIDATION_ERROR"],
+        "failed": sum(
+            1 for r in results
+            if r.result in {"PROVIDER_ERROR", "UNKNOWN_ERROR", "DATABASE_ERROR",
+                            "VALIDATION_ERROR"}
+        ),
         "conflict": result_counts["TRANSACTION_ID_CONFLICT"],
         "retryable": sum(1 for r in results if r.retryable),
+        "outcome_counts": {
+            result: result_counts[result] for result in (
+                "SUCCESS", "WOULD_RECONCILE", "ALREADY_RECONCILED", "NOT_PAYABLE",
+                "PAYMENT_NOT_FOUND", "PAYMENT_PENDING", "PAYMENT_FAILED",
+                "TRANSACTION_ID_CONFLICT", "DATABASE_ERROR", "PROVIDER_ERROR",
+                "VALIDATION_ERROR", "UNKNOWN_ERROR",
+            ) if result_counts[result]
+        },
+        "batch_aborted": session_broken,
+        "commit_verified": False,  # 外部 session：事务所有权归调用方
         "started_at": iso_utc(started_at),
         "finished_at": iso_utc(finished_at),
         "duration_ms": round((time.monotonic() - started) * 1000, 3),
     }
+    if report["processed"] != len(results):
+        raise RuntimeError("批次守恒失败：processed 必须等于结果数")
+    if (sum(1 for r in results if r.reconciled_now) != report["reconciled"]
+            or sum(1 for r in results if r.already_reconciled) != report["already_reconciled"]
+            or sum(1 for r in results if r.would_reconcile) != report["would_reconcile"]):
+        raise RuntimeError("批次守恒失败：入账语义统计与逐笔结果不一致")
     logger.info(
         "payment.reconcile batch batch_id=%s processed=%s reconciled=%s conflict=%s "
         "retryable=%s duration_ms=%.1f",
