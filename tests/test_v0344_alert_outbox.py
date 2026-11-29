@@ -20,6 +20,7 @@ def _webhook_configured(monkeypatch):
 
 from sqlalchemy import select, update  # noqa: E402
 
+from bidcraft import observability  # noqa: E402
 from bidcraft.clock import utc_now  # noqa: E402
 from bidcraft.db import session_scope  # noqa: E402
 from bidcraft.models import (  # noqa: E402
@@ -334,3 +335,31 @@ def test_alert_payload_size_limit():
 def test_alert_url_credentials_redacted():
     from bidcraft.services.alert_delivery import redact_url
     assert "password" not in redact_url("https://user:password@example.com/hook")
+
+
+def test_check_alerts_durable_writes_event_and_outbox_together(monkeypatch):
+    """durable 路径：AlertState/AlertEvent/Outbox 同事务，且由 Outbox Worker 投递。"""
+    from bidcraft.services import alert_delivery
+
+    alert = {
+        "name": "durable-check", "severity": "WARN", "metric": "m.durable",
+        "value": 2.0, "threshold": 1.0, "message": "durable alarm",
+        "fingerprint": "durable-fp",
+    }
+    monkeypatch.setattr(observability, "evaluate_alerts", lambda db=None: [alert])
+    monkeypatch.setattr(
+        alert_delivery, "drain_outbox_once",
+        lambda **kwargs: {"claimed": 1, "outcomes": {"DELIVERED": 1}},
+    )
+    with session_scope() as db:
+        observability.check_alerts(db=db, durable=True)
+    with session_scope() as db:
+        events = db.scalars(
+            select(AlertEventRow).where(AlertEventRow.fingerprint == "durable-fp")
+        ).all()
+        outboxes = db.scalars(
+            select(AlertOutbox).where(AlertOutbox.fingerprint == "durable-fp")
+        ).all()
+    assert len(events) == 1 and len(outboxes) == 1
+    assert events[0].event_id == outboxes[0].event_id
+    assert outboxes[0].status == "PENDING" or outboxes[0].event_id

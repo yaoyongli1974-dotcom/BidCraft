@@ -38,6 +38,15 @@ def _event() -> str:
         )
 
 
+def test_admin_outbox_dispatch_super_only():
+    assert TestClient(create_app()).post(
+        "/admin/alerts/outbox/dispatch"
+    ).status_code in (401, 403)
+    response = _admin_client().post("/admin/alerts/outbox/dispatch")
+    assert response.status_code == 200
+    assert "active_alerts" in response.json()
+
+
 def test_admin_outbox_readonly_and_paginated():
     _event()
     anonymous = TestClient(create_app())

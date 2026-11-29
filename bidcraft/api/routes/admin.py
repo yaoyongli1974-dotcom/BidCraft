@@ -1983,6 +1983,18 @@ def admin_alert_outbox_health(request: Request) -> dict[str, Any]:
     }
 
 
+@router.post("/admin/alerts/outbox/dispatch")
+def admin_alert_outbox_dispatch(request: Request) -> dict[str, Any]:
+    """评估告警并以 durable Outbox 路径投递；仅超级管理员可触发。"""
+
+    require_super(request)
+    with session_scope() as db:
+        from ...observability import check_alerts
+
+        active = check_alerts(db=db, durable=True)
+    return {"dispatched": bool(active), "active_alerts": len(active)}
+
+
 @router.post("/admin/alerts/outbox/{event_id}/replay")
 def admin_alert_outbox_replay(request: Request, event_id: str) -> dict[str, Any]:
     """人工重放 Dead Letter：RBAC + 审计 + 保留原 Event ID。"""

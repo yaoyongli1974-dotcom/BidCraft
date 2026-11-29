@@ -514,14 +514,21 @@ def _resolved_alert(row: Any, fingerprint: str) -> dict[str, Any]:
 
 
 def _check_alerts_db(
-    db: Any, active: list[dict[str, Any]], repeat: float
+    db: Any, active: list[dict[str, Any]], repeat: float, *, durable: bool = False
 ) -> list[dict[str, Any]]:
-    """真实 DB 事务 + 条件 UPDATE 租约；通知只在事务外执行。"""
+    """真实 DB 事务 + 条件 UPDATE 租约；通知只在事务外执行。
+
+    durable=True 时，AlertState 变更、AlertEvent 与 Outbox 在同一事务写入，
+    通知改由 Outbox Worker 抢占投递；默认 False 保持 v0.34.3 兼容行为。
+    """
 
     from sqlalchemy import select as sa_select
     from sqlalchemy import update as sa_update
 
     from .models import AlertEventRow, AlertStateRow
+
+    if durable:
+        from .services.alert_delivery import create_durable_event, drain_outbox_once
 
     state = AlertStateRow.__table__
     events = AlertEventRow.__table__
@@ -621,19 +628,32 @@ def _check_alerts_db(
                     notification_status="PENDING",
                 )
             )
-            claims.append(
-                {
+            claim = {
+                "fingerprint": fingerprint,
+                "event": event,
+                "at": now_dt,
+                "alert": {
+                    **alert,
                     "fingerprint": fingerprint,
-                    "event": event,
-                    "at": now_dt,
-                    "alert": {
-                        **alert,
-                        "fingerprint": fingerprint,
-                        "status": "FIRING",
-                        "event": _WEBHOOK_EVENT_BY_TYPE[event],
-                    },
-                }
-            )
+                    "status": "FIRING",
+                    "event": _WEBHOOK_EVENT_BY_TYPE[event],
+                },
+            }
+            if durable:
+                claim["event_id"] = create_durable_event(
+                    db,
+                    fingerprint=fingerprint,
+                    name=claim["alert"].get("name") or "",
+                    severity=severity,
+                    event_type=event,
+                    message=claim["alert"].get("message") or "",
+                    metric=claim["alert"].get("metric") or "",
+                    value=_safe_float(alert.get("value")),
+                    threshold=_safe_float(alert.get("threshold")),
+                    worker_id=worker,
+                    labels=labels,
+                )
+            claims.append(claim)
 
         existing = db.execute(
             sa_select(state).where(state.c.status == "FIRING")
@@ -657,22 +677,56 @@ def _check_alerts_db(
                 )
             ).rowcount == 1
             if won:
-                claims.append(
-                    {
-                        "fingerprint": fingerprint,
-                        "event": "RESOLVED",
-                        "at": now_dt,
-                        "alert": _resolved_alert(row, fingerprint),
-                    }
-                )
+                claim = {
+                    "fingerprint": fingerprint,
+                    "event": "RESOLVED",
+                    "at": now_dt,
+                    "alert": _resolved_alert(row, fingerprint),
+                }
+                if durable:
+                    resolved = claim["alert"]
+                    claim["event_id"] = create_durable_event(
+                        db,
+                        fingerprint=fingerprint,
+                        name=resolved.get("name") or "",
+                        severity=resolved.get("severity") or "WARN",
+                        event_type="RESOLVED",
+                        message=resolved.get("message") or "",
+                        metric=resolved.get("metric") or "",
+                        value=_safe_float(resolved.get("value")),
+                        threshold=_safe_float(resolved.get("threshold")),
+                        worker_id=worker,
+                        labels=_alert_labels(resolved.get("labels")),
+                    )
+                claims.append(claim)
 
     # 通知（可能等待 webhook 2 秒）绝不在任何事务内。
     outcomes: list[tuple[dict[str, Any], bool]] = []
     configured = bool(os.getenv("BIDCRAFT_ALERT_WEBHOOK", "").strip())
-    for claim in claims:
-        delivered = bool(emit_alert(claim["alert"]))
-        # 未配置 webhook 时，结构化日志就是通知通道，不算失败。
-        outcomes.append((claim, delivered or not configured))
+    if durable:
+        # Outbox 已在事务 1 落库；这里只做短事务抢占 + 事务外投递。
+        # 按 event_id 核对投递结果，避免其他事件的投递数被误算到本次 claim。
+        drain_outbox_once(worker_id=f"durable-{worker}", limit=max(4, len(claims) * 2))
+        delivered_ids: set[str] = set()
+        if claims:
+            from .services.alert_delivery import AlertOutbox
+
+            with _alert_tx(db):
+                rows = db.execute(
+                    sa_select(AlertOutbox.event_id).where(
+                        AlertOutbox.status == "DELIVERED"
+                    )
+                ).scalars()
+                delivered_ids = {str(value) for value in rows}
+        outcomes = [
+            (claim, bool(claim.get("event_id")) and claim["event_id"] in delivered_ids)
+            for claim in claims
+        ]
+    else:
+        for claim in claims:
+            delivered = bool(emit_alert(claim["alert"]))
+            # 未配置 webhook 时，结构化日志就是通知通道，不算失败。
+            outcomes.append((claim, delivered or not configured))
 
     # 事务 2：写回通知结果 / 事件流水，再裁剪。
     if outcomes:
@@ -702,6 +756,9 @@ def _check_alerts_db(
                         updated_at=finished_at,
                     )
                 )
+                if durable:
+                    # 事件与 Outbox 已在事务 1 同事务写入，避免重复事件流水。
+                    continue
                 db.execute(
                     events.insert().values(
                         fingerprint=fingerprint,
@@ -724,6 +781,7 @@ def check_alerts(
     db: Any = None,
     *,
     repeat_interval_seconds: float | None = None,
+    durable: bool = False,
 ) -> list[dict[str, Any]]:
     """评估、去重并通知；恢复时发恢复通知。返回当前触发中的告警。"""
 
@@ -736,7 +794,7 @@ def check_alerts(
     )
     # db=None 保持 v0.34.1/v0.34.2 的纯内存行为；传 db 才走持久化租约路径。
     if db is not None:
-        return _check_alerts_db(db, active, repeat)
+        return _check_alerts_db(db, active, repeat, durable=durable)
     to_emit: list[dict[str, Any]] = []
     active_fingerprints: set[str] = set()
 
