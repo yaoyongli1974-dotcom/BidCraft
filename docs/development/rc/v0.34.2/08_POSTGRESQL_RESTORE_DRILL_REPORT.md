@@ -17,6 +17,8 @@
 → 切换 settings 后验证 secret 加解密往返 → API /health/live smoke → ORM 读回真实数据 → 清理
 ```
 
+兼容性：pg_dump 17 输出的 `SET transaction_timeout` 由 `_compat_dump_for_server()` 在临时目录流式剔除（PG16 服务可识别）；原始 dump SHA256 在转换前已校验。
+
 显式拒绝目标库等于当前运行库、拒绝非 PG 目标、拒绝非测试命名库。
 
 ## 证据

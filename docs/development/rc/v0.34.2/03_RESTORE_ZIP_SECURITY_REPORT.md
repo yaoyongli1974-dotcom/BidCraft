@@ -17,11 +17,12 @@
 
 ```
 .venv/bin/pytest -q tests/test_v0342_restore_zip_security.py
-41 passed
+43 passed（含 2 项 pg_dump 兼容 shim 用例）
 .venv/bin/pytest -q tests/test_v0341_restore_drill.py tests/test_fix3_backup_drill.py
 全部通过
 ```
 
+另含 PG17→PG16 dump 兼容处理（流式剔除 SET transaction_timeout，SHA256 先行校验）。
 覆盖 10 类路径攻击、symlink、4 类特殊文件、重复/大小写/Unicode 冲突、7 类 Manifest 攻击、7 类资源限制、损坏 ZIP、非空目标目录、恶意 ZIP 不改变源库。
 
 结论：ZIP Slip / 路径穿越 / 符号链接 / 文件覆盖 / 资源耗尽 / 恶意 Manifest 均已封堵。
