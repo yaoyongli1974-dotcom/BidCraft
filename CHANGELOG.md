@@ -2,6 +2,10 @@
 
 按版本倒序。对外口径以 `docs/release-notes/` 下对应文件为准；本文件是仓库内的简明索引。
 
+## v0.34.2 (2026-11-29)
+
+第三轮可靠性边界专项整改：CI 质量门禁改为 fail-closed（PASS/FAIL/INCOMPLETE，required Job 与 JUnit 数据完整性参与最终判定）；备份恢复 ZIP 安全解压（路径穿越/符号链接/特殊文件/重复与冲突/资源限制/Manifest 与 SHA256 双重校验）；支付主动对账交易号冲突隔离与单笔 SAVEPOINT 异常隔离；Metrics 固定内存 Histogram 与动态标签基数防护；告警指纹、去重、恢复通知与 Webhook 故障隔离；对账公平扫描与退避；真实 PostgreSQL 恢复演练。验证结果见 `docs/development/rc/v0.34.2/`。
+
 ## v0.34.1 (2026-11-29)
 
 第二轮生产商业化最终质量门禁专项收口，对外说明见 [docs/release-notes/v0.34.1.md](docs/release-notes/v0.34.1.md)。

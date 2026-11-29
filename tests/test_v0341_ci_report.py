@@ -58,7 +58,8 @@ def test_generate_ci_report_aggregates_junit_and_job_status(tmp_path):
         text=True,
         check=False,
     )
-    assert result.returncode == 0, result.stderr
+    # v0.34.2：FAIL 必须返回非零退出码（原断言允许假 PASS，已收紧）。
+    assert result.returncode != 0, result.stderr
     text = output.read_text(encoding="utf-8")
     assert "| backend pytest | 5 | 4 | 1 | 0 |" in text
     assert "| PostgreSQL | 4 | 3 | 0 | 1 |" in text

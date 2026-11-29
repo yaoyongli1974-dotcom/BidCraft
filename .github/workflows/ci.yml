@@ -322,7 +322,7 @@ jobs:
         with:
           name: pytest-junit
           path: /tmp/pytest-results.xml
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 7
 
       - name: Failure summary
@@ -629,7 +629,7 @@ jobs:
         with:
           name: postgres-junit
           path: /tmp/pg-results.xml
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 7
 
       - name: PostgreSQL failure summary
@@ -740,7 +740,7 @@ jobs:
         with:
           name: docx-junit
           path: /tmp/docx-results.xml
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 7
 
       - name: DOCX failure summary
@@ -881,13 +881,38 @@ jobs:
             --job "security-dependency-audit=$J_DEP_AUDIT" \
             --job "security-sast=$J_SAST" \
             --job "security-secret-scan=$J_SECRET_SCAN" \
-            --output docs/development/rc/v0.34.1/CI_REPORT.md
-          cat docs/development/rc/v0.34.1/CI_REPORT.md >> "$GITHUB_STEP_SUMMARY"
+            --output docs/development/rc/v0.34.2/CI_REPORT.md
+          cat docs/development/rc/v0.34.2/CI_REPORT.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Verify CI report covers all required jobs
+        # v0.34.2 Phase 1：报告必须真实覆盖全部 required job / suite，且结论明确。
+        if: always()
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          report = Path("docs/development/rc/v0.34.2/CI_REPORT.md")
+          assert report.is_file(), "CI_REPORT.md 缺失，门禁不得放行"
+          text = report.read_text(encoding="utf-8")
+          assert any(f"**{status}**" in text for status in ("PASS", "FAIL", "INCOMPLETE")), (
+              "报告缺少明确 Overall Status"
+          )
+          required_jobs = [
+              "python-lint", "python-tests (pytest + restore drill)", "docker-image",
+              "web", "postgres", "docx-render", "security-dependency-audit",
+              "security-sast", "security-secret-scan",
+          ]
+          for name in required_jobs:
+              assert name in text, f"required job 未进入报告：{name}"
+          for section in ("## Required Jobs", "## JUnit Suites", "## 门禁结论",
+                          "- Failed Jobs：", "- Missing Reports：", "- Invalid Reports：",
+                          "- Incomplete Items："):
+              assert section in text, f"报告缺少字段：{section}"
+          print("CI report verified: 9 required jobs + mandatory sections present")
+          PY
       - name: Upload CI report
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: ci-report
-          path: docs/development/rc/v0.34.1/CI_REPORT.md
-          if-no-files-found: ignore
+          path: docs/development/rc/v0.34.2/CI_REPORT.md
+          if-no-files-found: error
           retention-days: 7
