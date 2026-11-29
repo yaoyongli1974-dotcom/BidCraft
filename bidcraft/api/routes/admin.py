@@ -4,7 +4,8 @@ import sys
 
 from fastapi import APIRouter
 
-from ...models import KbDocument  # 文档实体未纳入 api.shared 导出面
+from ...clock import utc_now
+from ...models import AlertEventRow, AlertStateRow, KbDocument  # 未纳入 api.shared 导出面
 
 _core = sys.modules['bidcraft.api.app']  # 运行期查找，保持 monkeypatch 生效
 
@@ -1774,6 +1775,142 @@ def admin_metrics(request: Request) -> Response:
         content=render_prometheus(),
         media_type="text/plain; version=0.0.4; charset=utf-8",
     )
+
+
+# ---------------------------------------------------------------------------
+# v0.34.3 Phase 4：告警状态/事件只读视图 + 人工确认（沿用超级管理员 RBAC）。
+# ---------------------------------------------------------------------------
+
+
+def _alert_state_item(row: AlertStateRow) -> dict[str, Any]:
+    return {
+        "fingerprint": row.fingerprint,
+        "name": row.name,
+        "severity": row.severity,
+        "metric": row.metric,
+        "status": row.status,
+        "message": row.message,
+        "value": row.value,
+        "threshold": row.threshold,
+        "labels": row.labels or {},
+        "first_seen": _iso(row.first_seen),
+        "last_seen": _iso(row.last_seen),
+        "last_notified_at": _iso(row.last_notified_at),
+        "ack_by": row.ack_by,
+        "ack_at": _iso(row.ack_at),
+        "notification_status": row.notification_status,
+        "notification_owner": row.notification_owner,
+    }
+
+
+def _alert_event_item(row: AlertEventRow) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "fingerprint": row.fingerprint,
+        "name": row.name,
+        "severity": row.severity,
+        "event_type": row.event_type,
+        "message": row.message,
+        "metric": row.metric,
+        "value": row.value,
+        "threshold": row.threshold,
+        "notification_owner": row.notification_owner,
+        "created_at": _iso(row.created_at),
+    }
+
+
+@router.get("/admin/alerts")
+def admin_alerts(
+    request: Request, limit: int = 50, offset: int = 0, status: str = ""
+) -> dict[str, Any]:
+    """分页列出持久化告警状态（仅超级管理员）。"""
+
+    require_super(request)
+    page_size, page_offset = _page_bounds(limit, offset)
+    with session_scope() as db:
+        statement = select(AlertStateRow).order_by(
+            AlertStateRow.last_seen.desc(), AlertStateRow.fingerprint
+        )
+        count_statement = select(func.count()).select_from(AlertStateRow)
+        if status:
+            statement = statement.where(AlertStateRow.status == status)
+            count_statement = count_statement.where(AlertStateRow.status == status)
+        total = db.scalar(count_statement) or 0
+        rows = list(db.scalars(statement.limit(page_size).offset(page_offset)))
+        return {
+            "items": [_alert_state_item(row) for row in rows],
+            "total": total,
+            "limit": page_size,
+            "offset": page_offset,
+        }
+
+
+@router.get("/admin/alerts/{fingerprint}")
+def admin_alert_detail(request: Request, fingerprint: str) -> dict[str, Any]:
+    require_super(request)
+    with session_scope() as db:
+        row = db.get(AlertStateRow, fingerprint[:32])
+        if row is None:
+            raise HTTPException(status_code=404, detail="告警不存在")
+        return _alert_state_item(row)
+
+
+@router.get("/admin/alerts/{fingerprint}/events")
+def admin_alert_events(
+    request: Request, fingerprint: str, limit: int = 50, offset: int = 0
+) -> dict[str, Any]:
+    """告警事件流水按 id 倒序分页；上限由写入端裁剪，不会无限增长。"""
+
+    require_super(request)
+    page_size, page_offset = _page_bounds(limit, offset)
+    target = fingerprint[:32]
+    with session_scope() as db:
+        base = select(AlertEventRow).where(AlertEventRow.fingerprint == target)
+        total = db.scalar(
+            select(func.count()).select_from(AlertEventRow).where(
+                AlertEventRow.fingerprint == target
+            )
+        ) or 0
+        rows = list(
+            db.scalars(base.order_by(AlertEventRow.id.desc()).limit(page_size).offset(page_offset))
+        )
+        return {
+            "items": [_alert_event_item(row) for row in rows],
+            "total": total,
+            "limit": page_size,
+            "offset": page_offset,
+        }
+
+
+@router.post("/admin/alerts/{fingerprint}/acknowledge")
+def admin_alert_acknowledge(request: Request, fingerprint: str) -> dict[str, Any]:
+    """人工确认：记录操作者与审计日志，不动告警生命周期状态。"""
+
+    require_super(request)
+    with session_scope() as db:
+        row = db.get(AlertStateRow, fingerprint[:32])
+        if row is None:
+            raise HTTPException(status_code=404, detail="告警不存在")
+        actor = current_user() or {}
+        actor_name = str(actor.get("username") or "system")[:80]
+        row.ack_by = actor_name
+        row.ack_at = utc_now()
+        db.add(
+            AlertEventRow(
+                fingerprint=row.fingerprint,
+                name=row.name,
+                severity=row.severity,
+                event_type="ACKNOWLEDGED",
+                message=f"告警已确认: {row.name}"[:512],
+                metric=row.metric,
+                value=row.value,
+                threshold=row.threshold,
+                notification_owner=actor_name,
+                created_at=utc_now(),
+            )
+        )
+        _admin_audit(db, "alert.acknowledge", {"fingerprint": row.fingerprint})
+        return _alert_state_item(row)
 
 
 @router.get("/admin/audit")

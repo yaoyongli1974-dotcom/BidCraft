@@ -20,6 +20,8 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
+from .clock import utc_now
+
 
 def utcnow() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
@@ -1409,3 +1411,82 @@ class QualityFinding(Base):
     evidence: Mapped[dict] = mapped_column(JSON, default=dict)
     recommendation: Mapped[str] = mapped_column(Text, default="")
     status: Mapped[str] = mapped_column(String(20), default="open")
+
+
+# ---------------------------------------------------------------------------
+# v0.34.3 Phase 4：告警分布式状态。字段一律有界；租约用于跨进程通知去重。
+# ---------------------------------------------------------------------------
+
+#: 告警事件类型（落库为字符串，兼容 SQLite / PostgreSQL，避免 Enum DDL 方言差异）。
+ALERT_EVENT_TYPES: tuple[str, ...] = (
+    "FIRING",
+    "REPEAT",
+    "RESOLVED",
+    "NOTIFICATION_FAILED",
+    "ACKNOWLEDGED",
+)
+
+
+class AlertStateRow(Base):
+    """告警生命周期状态，fingerprint 唯一；通知租约保证多 Worker 只有一个发送。"""
+
+    __tablename__ = "alert_states"
+    __table_args__ = (
+        Index("ix_alert_states_lease", "notification_owner", "notification_lease_until"),
+        Index("ix_alert_states_last_notified_at", "last_notified_at"),
+    )
+
+    fingerprint: Mapped[str] = mapped_column(String(32), primary_key=True)
+    name: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    severity: Mapped[str] = mapped_column(String(24), nullable=False, default="WARN")
+    metric: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="FIRING", index=True)
+    message: Mapped[str] = mapped_column(String(512), nullable=False, default="")
+    value: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    threshold: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    labels: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    first_seen: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utc_now)
+    last_seen: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, default=utc_now, index=True
+    )
+    last_notified_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    ack_by: Mapped[str] = mapped_column(String(80), nullable=False, default="")
+    ack_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    notification_owner: Mapped[str] = mapped_column(String(80), nullable=False, default="")
+    notification_lease_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    notification_status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="PENDING"
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, default=utc_now, onupdate=utc_now
+    )
+
+
+class AlertEventRow(Base):
+    """告警事件流水（FIRING/REPEAT/RESOLVED/NOTIFICATION_FAILED/ACKNOWLEDGED）。"""
+
+    __tablename__ = "alert_events"
+    __table_args__ = (
+        Index("ix_alert_events_fp_id", "fingerprint", "id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    fingerprint: Mapped[str] = mapped_column(
+        String(32), nullable=False, index=True
+    )
+    name: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    severity: Mapped[str] = mapped_column(String(24), nullable=False, default="")
+    event_type: Mapped[str] = mapped_column(
+        String(32), nullable=False, index=True
+    )
+    message: Mapped[str] = mapped_column(String(512), nullable=False, default="")
+    metric: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    value: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    threshold: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    notification_owner: Mapped[str] = mapped_column(
+        String(80), nullable=False, default=""
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, default=utc_now, index=True
+    )

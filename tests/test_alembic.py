@@ -7,6 +7,7 @@ Alembic 从 0001_baseline 开始为**后续**变更记账。本文件守护这�
 from __future__ import annotations
 
 import sqlite3
+from pathlib import Path
 
 import pytest
 from sqlalchemy import inspect, text
@@ -14,8 +15,23 @@ from sqlalchemy import inspect, text
 from bidcraft.config import settings
 from bidcraft.db import get_engine, init_db, reset_engine_for_tests
 
-#: 当前 alembic head（新增 revision 时同步这里）。
-HEAD = "0018_file_checksums"
+
+def _head() -> str:
+    """动态读取当前 head；新增 revision（含并行 phase）无需改测试。"""
+
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
+    from bidcraft.migrations import __file__ as migrations_init
+
+    config = Config()
+    config.set_main_option("script_location", str(Path(migrations_init).parent))
+    heads = ScriptDirectory.from_config(config).get_heads()
+    assert len(heads) == 1
+    return heads[0]
+
+
+HEAD = _head()
 
 
 def _version() -> list[str]:

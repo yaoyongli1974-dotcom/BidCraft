@@ -6,8 +6,11 @@
   百万次 observe 不会保存百万个 float。
 - Metric Name/Label 合法化 + 基数上限，防止动态 label 造成 Cardinality 爆炸。
 - 告警具备稳定 fingerprint、去重、恢复通知与重复通知间隔；webhook 故障隔离，
-  不阻塞业务或 Worker。告警状态有界保存在内存中（无数据库表，避免无谓 Migration）。
+  不阻塞业务或 Worker。未传 db 时状态有界保存在进程内（v0.34.1/v0.34.2 行为不变）；
+  传入 db 时走 v0.34.3 持久化路径：fingerprint 唯一状态 + 条件 UPDATE 租约，
+  多个 Worker 只有一个发送通知，崩溃/租约过期后可由其他 Worker 接管。
 - 告警通道默认只写结构化日志，配置 ``BIDCRAFT_ALERT_WEBHOOK`` 才发 HTTP POST。
+  HTTP 调用永远发生在 DB 事务之外；日志不含 webhook/DB URL 或密钥。
 
 跨进程一致的队列/用户指标继续由 ``health.global_metrics`` 提供；本模块只补充
 事件型计数器与告警规则。
@@ -21,8 +24,11 @@ import os
 import re
 import threading
 import time
+import uuid
 from collections import defaultdict
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import timedelta
 from typing import Any
 
 from .clock import iso_utc, utc_now
@@ -44,6 +50,24 @@ _MAX_LABEL_VALUE_LENGTH = 128
 _MAX_METRIC_SERIES = 2000
 _MAX_ALERT_STATES = 1000
 _DEFAULT_ALERT_REPEAT_SECONDS = 900.0
+# v0.34.3 持久化路径：租约与事件都有硬上限，时间/空间不随通知次数增长。
+_DEFAULT_ALERT_LEASE_SECONDS = 30.0
+_MAX_ALERT_EVENTS_PER_FINGERPRINT = 50
+_MAX_ALERT_EVENTS_TOTAL = 2000
+_MAX_ALERT_LABEL_KEYS = 8
+# DB 内部用大写 event_type；webhook 载荷沿用 v0.34.2 的事件名，消费端无需改。
+_WEBHOOK_EVENT_BY_TYPE = {
+    "FIRING": "alert.firing",
+    "REPEAT": "alert.repeat",
+    "RESOLVED": "alert.resolved",
+}
+_PROCESS_ID = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
+
+
+def _worker_id() -> str:
+    """租约持有者身份：进程唯一 + 线程唯一（同进程多线程也算不同 Worker）。"""
+
+    return f"{_PROCESS_ID}-{threading.get_ident()}"[:80]
 # 无限基数 label（用户/订单/UUID/密钥）一律拒绝，杜绝伪造维度。
 _FORBIDDEN_LABEL_KEYS = frozenset(
     {
@@ -368,6 +392,334 @@ def emit_alert(alert: dict[str, Any]) -> bool:
         return False
 
 
+# ---------------------------------------------------------------------------
+# v0.34.3 Phase 4：DB 持久化路径。SQL 只在短事务内执行，webhook 只在事务外调用。
+# ---------------------------------------------------------------------------
+
+
+def _alert_lease_seconds() -> float:
+    try:
+        raw = os.getenv("BIDCRAFT_ALERT_LEASE_SECONDS", "").strip()
+        return max(0.0, float(raw or _DEFAULT_ALERT_LEASE_SECONDS))
+    except (TypeError, ValueError):
+        return _DEFAULT_ALERT_LEASE_SECONDS
+
+
+@contextmanager
+def _alert_tx(db: Any):
+    """调用方已有事务时用 SAVEPOINT，否则开独立短事务（自动提交/回滚）。"""
+
+    if db.in_transaction():
+        with db.begin_nested():
+            yield db
+    else:
+        with db.begin():
+            yield db
+
+
+def _bounded_text(value: Any, limit: int) -> str:
+    return str(value if value is not None else "")[:limit]
+
+
+def _safe_float(value: Any) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _alert_labels(value: Any) -> dict[str, str]:
+    raw = value if isinstance(value, dict) else {}
+    return {
+        _bounded_text(key, 64): _bounded_text(raw[key], 128)
+        for key in sorted(raw, key=str)[:_MAX_ALERT_LABEL_KEYS]
+    }
+
+
+def _lease_is_free(table: Any, worker: str, now_dt: Any) -> Any:
+    from sqlalchemy import or_
+
+    return or_(
+        table.c.notification_owner == "",
+        table.c.notification_owner == worker,
+        table.c.notification_lease_until.is_(None),
+        table.c.notification_lease_until <= now_dt,
+    )
+
+
+def _insert_state_if_missing(db: Any, table: Any, values: dict[str, Any]) -> None:
+    """INSERT ... ON CONFLICT DO NOTHING：并发新建同一个 fingerprint 不报错。"""
+
+    from sqlalchemy.dialects.postgresql import insert as pg_insert
+    from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
+    insert_fn = pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
+    db.execute(
+        insert_fn(table)
+        .values(**values)
+        .on_conflict_do_nothing(index_elements=["fingerprint"])
+    )
+
+
+def _delete_in_chunks(db: Any, table: Any, column: Any, values: list[Any]) -> None:
+    from sqlalchemy import delete as sa_delete
+
+    for start in range(0, len(values), 500):
+        db.execute(sa_delete(table).where(column.in_(values[start : start + 500])))
+
+
+def _prune_alerts(db: Any, state: Any, events: Any) -> None:
+    """事件按 fingerprint + 全局上限裁剪；状态按最久未见裁剪（含其事件）。"""
+
+    from sqlalchemy import select as sa_select
+
+    fingerprints = db.execute(sa_select(events.c.fingerprint).distinct()).scalars().all()
+    for fingerprint in fingerprints:
+        stale = db.execute(
+            sa_select(events.c.id)
+            .where(events.c.fingerprint == fingerprint)
+            .order_by(events.c.id.desc())
+            .offset(_MAX_ALERT_EVENTS_PER_FINGERPRINT)
+        ).scalars().all()
+        _delete_in_chunks(db, events, events.c.id, list(stale))
+    stale_all = db.execute(
+        sa_select(events.c.id).order_by(events.c.id.desc()).offset(_MAX_ALERT_EVENTS_TOTAL)
+    ).scalars().all()
+    _delete_in_chunks(db, events, events.c.id, list(stale_all))
+    stale_states = db.execute(
+        sa_select(state.c.fingerprint)
+        .order_by(state.c.last_seen.asc())
+        .offset(_MAX_ALERT_STATES)
+    ).scalars().all()
+    if stale_states:
+        _delete_in_chunks(db, state, state.c.fingerprint, list(stale_states))
+        _delete_in_chunks(db, events, events.c.fingerprint, list(stale_states))
+
+
+def _resolved_alert(row: Any, fingerprint: str) -> dict[str, Any]:
+    """与内存路径保持相同的恢复通知字段（不暴露库 URL / 密钥）。"""
+
+    return {
+        "name": row["name"],
+        "severity": "INFO",
+        "message": f"告警已恢复: {row['name']}",
+        "metric": row["metric"],
+        "value": row["value"],
+        "threshold": row["threshold"],
+        "labels": {"rule": row["name"]},
+        "status": "RESOLVED",
+        "event": "alert.resolved",
+        "fingerprint": fingerprint,
+    }
+
+
+def _check_alerts_db(
+    db: Any, active: list[dict[str, Any]], repeat: float
+) -> list[dict[str, Any]]:
+    """真实 DB 事务 + 条件 UPDATE 租约；通知只在事务外执行。"""
+
+    from sqlalchemy import select as sa_select
+    from sqlalchemy import update as sa_update
+
+    from .models import AlertEventRow, AlertStateRow
+
+    state = AlertStateRow.__table__
+    events = AlertEventRow.__table__
+    now_dt = utc_now()
+    worker = _worker_id()
+    lease_until = now_dt + timedelta(seconds=_alert_lease_seconds())
+    active_fingerprints = {
+        str(alert.get("fingerprint") or alert_fingerprint(alert)) for alert in active
+    }
+    claims: list[dict[str, Any]] = []
+
+    # 事务 1：确保行存在 -> 争抢租约 -> 判定 FIRING/REPEAT/无需发送 -> 写恢复。
+    with _alert_tx(db):
+        for alert in active:
+            fingerprint = str(alert.get("fingerprint") or alert_fingerprint(alert))
+            labels = _alert_labels(alert.get("labels"))
+            severity = _bounded_text(alert.get("severity"), 24) or "WARN"
+            _insert_state_if_missing(
+                db,
+                state,
+                {
+                    "fingerprint": fingerprint,
+                    "name": _bounded_text(alert.get("name"), 128),
+                    "severity": severity,
+                    "metric": _bounded_text(alert.get("metric"), 128),
+                    "status": "FIRING",
+                    "message": _bounded_text(alert.get("message"), 512),
+                    "value": _safe_float(alert.get("value")),
+                    "threshold": _safe_float(alert.get("threshold")),
+                    "labels": labels,
+                    "first_seen": now_dt,
+                    "last_seen": now_dt,
+                    "last_notified_at": None,
+                    "ack_by": "",
+                    "ack_at": None,
+                    "notification_owner": worker,
+                    "notification_lease_until": lease_until,
+                    "notification_status": "PENDING",
+                    "created_at": now_dt,
+                    "updated_at": now_dt,
+                },
+            )
+            claimed = db.execute(
+                sa_update(state)
+                .where(state.c.fingerprint == fingerprint)
+                .where(_lease_is_free(state, worker, now_dt))
+                .values(
+                    notification_owner=worker,
+                    notification_lease_until=lease_until,
+                    updated_at=now_dt,
+                )
+            ).rowcount == 1
+            if not claimed:
+                continue
+            row = db.execute(
+                sa_select(state).where(state.c.fingerprint == fingerprint)
+            ).mappings().one()
+            last_notified = row["last_notified_at"]
+            if row["status"] != "FIRING":
+                # 恢复后再次触发 = 新生命周期；first_seen 重置。
+                event, first_seen = "FIRING", now_dt
+            elif last_notified is None:
+                event, first_seen = "FIRING", row["first_seen"]
+            elif (now_dt - last_notified).total_seconds() >= repeat:
+                event, first_seen = "REPEAT", row["first_seen"]
+            else:
+                event, first_seen = None, row["first_seen"]
+            common = {
+                "last_seen": now_dt,
+                "value": _safe_float(alert.get("value")),
+                "threshold": _safe_float(alert.get("threshold")),
+                "severity": severity,
+                "metric": _bounded_text(alert.get("metric"), 128),
+                "message": _bounded_text(alert.get("message"), 512),
+                "labels": labels,
+                "updated_at": now_dt,
+            }
+            if event is None:
+                # 拿到租约但没有到期：立即释放，避免无谓地长期占用。
+                db.execute(
+                    sa_update(state)
+                    .where(state.c.fingerprint == fingerprint)
+                    .values(
+                        **common,
+                        notification_owner="",
+                        notification_lease_until=None,
+                    )
+                )
+                continue
+            db.execute(
+                sa_update(state)
+                .where(state.c.fingerprint == fingerprint)
+                .values(
+                    **common,
+                    status="FIRING",
+                    first_seen=first_seen,
+                    notification_status="PENDING",
+                )
+            )
+            claims.append(
+                {
+                    "fingerprint": fingerprint,
+                    "event": event,
+                    "at": now_dt,
+                    "alert": {
+                        **alert,
+                        "fingerprint": fingerprint,
+                        "status": "FIRING",
+                        "event": _WEBHOOK_EVENT_BY_TYPE[event],
+                    },
+                }
+            )
+
+        existing = db.execute(
+            sa_select(state).where(state.c.status == "FIRING")
+        ).mappings().all()
+        for row in existing:
+            fingerprint = row["fingerprint"]
+            if fingerprint in active_fingerprints:
+                continue
+            won = db.execute(
+                sa_update(state)
+                .where(state.c.fingerprint == fingerprint)
+                .where(state.c.status == "FIRING")
+                .where(_lease_is_free(state, worker, now_dt))
+                .values(
+                    status="RESOLVED",
+                    last_notified_at=now_dt,
+                    notification_owner=worker,
+                    notification_lease_until=lease_until,
+                    notification_status="PENDING",
+                    updated_at=now_dt,
+                )
+            ).rowcount == 1
+            if won:
+                claims.append(
+                    {
+                        "fingerprint": fingerprint,
+                        "event": "RESOLVED",
+                        "at": now_dt,
+                        "alert": _resolved_alert(row, fingerprint),
+                    }
+                )
+
+    # 通知（可能等待 webhook 2 秒）绝不在任何事务内。
+    outcomes: list[tuple[dict[str, Any], bool]] = []
+    configured = bool(os.getenv("BIDCRAFT_ALERT_WEBHOOK", "").strip())
+    for claim in claims:
+        delivered = bool(emit_alert(claim["alert"]))
+        # 未配置 webhook 时，结构化日志就是通知通道，不算失败。
+        outcomes.append((claim, delivered or not configured))
+
+    # 事务 2：写回通知结果 / 事件流水，再裁剪。
+    if outcomes:
+        with _alert_tx(db):
+            finished_at = utc_now()
+            for claim, ok in outcomes:
+                fingerprint = claim["fingerprint"]
+                if ok:
+                    event_type = claim["event"]
+                    result = {
+                        "notification_status": "SUCCESS",
+                        "last_notified_at": claim["at"],
+                    }
+                else:
+                    event_type = "NOTIFICATION_FAILED"
+                    # 失败不推进 last_notified_at，下一次检查可立即重试。
+                    result = {"notification_status": "NOTIFICATION_FAILED"}
+                # 只有租约持有者能释放租约：过期接管后旧 Worker 不能误删新租约。
+                db.execute(
+                    sa_update(state)
+                    .where(state.c.fingerprint == fingerprint)
+                    .where(state.c.notification_owner == worker)
+                    .values(
+                        **result,
+                        notification_owner="",
+                        notification_lease_until=None,
+                        updated_at=finished_at,
+                    )
+                )
+                db.execute(
+                    events.insert().values(
+                        fingerprint=fingerprint,
+                        name=_bounded_text(claim["alert"].get("name"), 128),
+                        severity=_bounded_text(claim["alert"].get("severity"), 24),
+                        event_type=event_type,
+                        message=_bounded_text(claim["alert"].get("message"), 512),
+                        metric=_bounded_text(claim["alert"].get("metric"), 128),
+                        value=_safe_float(claim["alert"].get("value")),
+                        threshold=_safe_float(claim["alert"].get("threshold")),
+                        notification_owner=worker,
+                        created_at=finished_at,
+                    )
+                )
+            _prune_alerts(db, state, events)
+    return active
+
+
 def check_alerts(
     db: Any = None,
     *,
@@ -382,6 +734,9 @@ def check_alerts(
         if repeat_interval_seconds is None
         else max(0.0, float(repeat_interval_seconds))
     )
+    # db=None 保持 v0.34.1/v0.34.2 的纯内存行为；传 db 才走持久化租约路径。
+    if db is not None:
+        return _check_alerts_db(db, active, repeat)
     to_emit: list[dict[str, Any]] = []
     active_fingerprints: set[str] = set()
 

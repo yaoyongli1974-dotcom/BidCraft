@@ -15,7 +15,20 @@ from bidcraft.db import get_engine, init_db, reset_engine_for_tests
 
 pytestmark = pytest.mark.usefixtures("db")
 
-HEAD = "0018_file_checksums"
+def _head() -> str:
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
+    from bidcraft.migrations import __file__ as migrations_init
+
+    config = Config()
+    config.set_main_option("script_location", str(Path(migrations_init).parent))
+    heads = ScriptDirectory.from_config(config).get_heads()
+    assert len(heads) == 1
+    return heads[0]
+
+
+HEAD = _head()
 V033_HEAD = "0016_fact_provenance"
 
 
