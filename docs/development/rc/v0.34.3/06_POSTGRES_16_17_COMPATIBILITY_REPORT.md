@@ -48,7 +48,7 @@ Commit：以本 RC 最终提交为准（代码提交见 `01_BASELINE_AND_CHANGEL
 | PG17→PG17 真实恢复 | `pytest -rs tests/postgres/test_v0343_pg17_pg17_restore.py` | 1 passed（本地 PG 17.12 / pg_dump 17.12） |
 | CI 门禁仿真 | 四组合齐全 / 去掉一个组合 | PASS exit 0 / INCOMPLETE exit 2 |
 
-涉及 PG16 的三组在本地**被跳过**（本机无 PG16 服务端与客户端二进制），已由 CI matrix job 覆盖；云 CI 结果以最终 CI report 为准，未运行前不得写为通过。
+涉及 PG16 的三组在本地**被跳过**（本机无 PG16 服务端与客户端二进制）；已在云端 `postgres-compat-matrix` 四个 leg 真实执行并通过。
 
 ## 4. 安全约束
 
@@ -58,4 +58,4 @@ Commit：以本 RC 最终提交为准（代码提交见 `01_BASELINE_AND_CHANGEL
 
 ## 5. 结论
 
-本地可执行部分（规则引擎 + PG17→PG17 真实恢复 + CI 门禁仿真）**PASS**；PG16 相关组合以云端 CI 为唯一真实证据来源，详见 `11_CI_AND_TEST_MATRIX_REPORT.md`。
+全部四组 **PASS**：本地部分为规则引擎 + PG17→PG17 真实恢复 + CI 门禁仿真；云端 main run `46290147168`（commit `77188ad`）四个 leg（16→16、17→17、17→16、16→17）各 1 测试、0 跳过、0 失败，CI_REPORT（artifact `15321943597`）总体 PASS。此前 run `46288499747` 因云端 pg_dump 18 客户端生成的 `SET transaction_timeout` 对 PG16 目标不兼容而失败，已由兼容规则修复（该 GUC 由客户端生成，目标 ≤16 一律过滤；未知 SET 仍 fail-closed）并重跑通过。详见 `11_CI_AND_TEST_MATRIX_REPORT.md`。

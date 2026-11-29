@@ -1,41 +1,49 @@
 # v0.34.3 RC 放行判定
 
-## 本地验收结论：PASS（待云端 CI 回填）
+## 最终结论：PASS
 
-依据：
+- 实际基线：`7f3242622e7a66f442a0b9e3538827e4f8519c0a`（v0.34.2 文档提交；代码基线 `3094baa8d040faa5100926fe0b921461e4707d64`）
+- 最终代码 Commit：`77188ad8302182dd7216e0a9ff4d67b613869a34`
+- 发布标签：`v0.34.3` → `77188ad`（annotated，已推送）
+- 云端 CI：main run `46290147168`，**14/14 jobs success**，CI_REPORT Overall Status **PASS**
+- 判定时间：2026-11-30
 
-- P0 全部通过：真实入账与新增资金流水一致；dry-run 零副作用；并发对账最多一次入账；普通 IntegrityError 不再误报交易号冲突；事务失败不虚报成功；支付回调与退款幂等旧测试无回归。
-- P1 全部通过：10000 订单全量覆盖、无饥饿；多 Worker 并发扫描不卡死；告警状态持久化 + 租约抢占 + 恢复通知；Webhook 失败不影响业务；PG17→PG17 真实恢复通过，四组合 CI Job 已接入。
-- P2：ruff 全绿；前端 499 测试 + typecheck/lint/build 通过；ZIP 安全 43 例通过；CI 报告 fail-closed 机制复用 v0.34.2。
-- 全量后端：3866 collected，3856 passed，10 skipped，0 failed（`EXIT=0`）。
+## 一、P0（资金安全）全部通过
 
-## 放行条件
+- 真实入账与新增资金流水严格一致；提交失败时全部降级为 `DATABASE_ERROR/COMMIT_FAILED`，不虚报成功。
+- dry-run 零副作用（`reconciled == 0`、`would_reconcile == 1`），不修改订单/余额/流水/交易号。
+- 同一交易号并发对账最多一次入账（SQLite 5 轮真实事务测试），余额与流水一致。
+- 只有证据确凿的跨订单交易号占用才返回 `TRANSACTION_ID_CONFLICT`，其他 IntegrityError 归为 `DATABASE_ERROR`。
+- 支付回调与退款幂等旧测试全部无回归。
 
-1. 云端 GitHub Actions run 的 11 个必需 Job（含 `postgres-compat-matrix` 四腿）全部 success，`CI_REPORT.md` 最终状态 PASS。
-2. PG16 相关三组兼容矩阵必须在云端提供真实执行证据；缺任一组按 INCOMPLETE 处理，不得 PASS。
-3. 发布标签必须指向通过云端 CI 的代码提交。
+## 二、P1（可靠性）全部通过
 
-## 本地限制（不阻断核心资金安全）
+- 10000 订单全量覆盖、无饥饿；相同/空 `created_at` 均可扫描；游标持久化并跨会话推进。
+- 多 Worker 并发扫描不卡死；失败订单进入有界退避，不阻塞后续订单。
+- 告警状态/事件持久化，租约抢占与恢复通知正常；Webhook 失败不影响核心业务。
+- PostgreSQL 真实恢复：本地 PG 17.12（PG17→PG17）；云端四组合 16→16、17→17、17→16、16→17 全部真实执行通过。
 
-详见 `12_REMAINING_RISKS.md`：Webhook at-least-once、SQLite 无行锁、退避状态进程内、PG16 依赖云端 CI、告警事件裁剪、本地 Docker 不可用（云端 CI 为准）。
+## 三、P2（发布质量）全部通过
 
-## 建议
+- 本地全量后端：3866 collected / 3856 passed / 10 skipped / 0 failed（EXIT=0）。
+- 云端 JUnit：backend 3866（0 失败）、PostgreSQL 1071（0 失败）、四组合各 1（0 失败）、docx 28。
+- 前端：499 tests passed，typecheck / lint / build 全通过。
+- Docker 生产镜像 + compose hardening：云端 job 成功（非 root、pg_dump、CLI、healthcheck、readiness probe）。
+- 安全扫描：dependency audit、bandit SAST、secret scanning 全部成功。
+- `ruff check bidcraft tests scripts`：All checks passed。
+- 新增迁移 0019/0020 在 SQLite 与 PostgreSQL 均通过；Alembic single-head 检查通过。
+- CI 报告复用 v0.34.2 fail-closed 机制，10 个 required job 与 7 个 required suite 全部纳入判定。
 
-在本地验收层面建议进入 v0.34.3 Release；最终正式放行以云端 11/11 Job 全绿和四组合矩阵真实证据为准。
+## 四、云端失败与修复记录（真实）
 
-<dcp-system-reminder>
-Evaluate the conversation for compressible ranges.
+- run `46288499747`（commit `3f943b4`）：postgres 集成测试因云端 pg_dump 18 对 PG16 源库输出 `SET transaction_timeout` 而 fail-closed；manifest 兼容性测试对系统 pg_dump 版本敏感。报告 job 正确输出 FAIL。
+- 修复 `77188ad`：兼容规则不再按源库版本判断该客户端生成的 GUC（目标 ≤16 一律过滤，目标 ≥17 保留未知 SET 失败语义）；manifest 测试隔离宿主 pg_dump。
+- run `46290147168`（commit `77188ad`）：14/14 jobs success，CI_REPORT PASS（artifact 15321943597）。标签已移动到该提交。
 
-If any messages are cleanly closed and unlikely to be needed again, use the compress tool on them.
-If direction has shifted, context accumulation is still under control.
-Keep active context uncompressed.
+## 五、剩余限制（不阻断）
 
-Compressed block context:
-- Active compressed blocks in this session: 12 (@b24@, 10 more)
+详见 `12_REMAINING_RISKS.md`：Webhook at-least-once、SQLite 无行锁、退避状态进程内、告警事件有界裁剪。本地无 Docker 运行时，云端 job 为准；本地无 PG16 服务端，云端矩阵为准。
 
-If any messages are cleanly PASS/FAIL, clearly closed, and unlikely to be needed again, if direction has shifted, or if direction has shifted, if direction has shifted, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, v0.34.3 本地验收已完成，全量后端 3866 收集/3856 通过/10 跳过/0 失败，前端 499 测试通过，ruff 全绿。已写 11/13 RC 报告；还需写 00 主报告并按阶段提交、推送、打 tag，然后验证云端 CI（含 PG16/17 四组合矩阵）。
+## 六、建议
 
-The goal is to filter noise and distill key information so context accumulation stays under control.
-</dcp-system-reminder>
-
-@587@
+建议正式进入 v0.34.3 Release；发布标签已指向通过云端全量 CI 的提交，不再需要条件通过。

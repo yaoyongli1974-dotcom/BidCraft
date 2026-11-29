@@ -21,11 +21,12 @@
 - 影响：Worker 重启后退避记忆丢失，可能立即重试一次失败订单；不会造成重复入账。
 - 计划：v0.34.4 评估将失败次数与下次可扫时间并入 `0020` 表（兼容迁移）。
 
-## R-04 PostgreSQL 16 相关兼容组合依赖云端 CI
+## R-04 PostgreSQL 16 相关兼容组合（已关闭）
 
-- 现状：本地仅有 PG 17.12 与 pg_dump 17.12；PG16 涉及的三组由 CI matrix 覆盖。
-- 影响：云端未运行前不得声称四组兼容已验证。
-- 计划：以 CI_REPORT.md 中四组 JUnit 为唯一证据；若云 CI 不可用则维持 CONDITIONAL PASS。
+- 现状：本地仅有 PG 17.12 与 pg_dump 17.12；PG16 涉及的三组由云端 CI matrix 覆盖。
+- 证据：云端 main run `46290147168`（commit `77188ad`）四个 leg 各 1 测试、0 跳过、0 失败；CI_REPORT（artifact `15321943597`）总体 PASS。
+- 影响：无阻断影响；本地环境限制仍存在，但云端证据已满足验收。
+- 计划：后续版本扩展 PG15/18 组合时沿用同一 matrix 模式。
 
 ## R-05 告警事件裁剪可能丢失极早期历史事件
 
@@ -41,6 +42,6 @@
 
 ## R-07 容器运行时本地不可验证
 
-- 现状：本机无系统 Docker；rootless podman/buildah 受 cgroup/devpts/libsubid 命名空间限制。v0.34.2 云 CI 已验证 Docker build + compose hardening；v0.34.3 以云 CI 为准。
-- 影响：本地不能替代云端容器证据。
-- 计划：不把本地未验证写成通过；云端 CI 全绿后方可作为放行依据。
+- 现状：本机无系统 Docker；rootless podman/buildah 受 cgroup/devpts/libsubid 命名空间限制。v0.34.3 云端 main run `46290147168` 的 docker job（生产镜像 + compose hardening + readiness probe）已成功。
+- 影响：本地不能替代云端容器证据；放行以云端为准且已满足。
+- 计划：后续如需本地容器验证，需具备真实 Docker daemon 或可运行的 rootless runtime。
