@@ -283,3 +283,26 @@ def test_restore_drill_rejects_malicious_zip_without_touching_source_db(tmp_path
         run_restore_drill(archive, check_api=False)
     assert not (tmp_path.parent / "escaped.txt").exists()
     assert (tmp_path / "evil.zip").is_file()
+
+
+def test_pg_dump_compat_shim_strips_unsupported_set(tmp_path):
+    """pg_dump 17 的 PG17-only SET 行不得让 PG16 服务恢复失败。"""
+
+    from bidcraft.services.restore_drill import _compat_dump_for_server
+
+    dump = tmp_path / "dump.sql"
+    dump.write_text("SET transaction_timeout = 0;\nSELECT 1;\n", encoding="utf-8")
+    compat = _compat_dump_for_server(dump)
+    assert compat != dump
+    content = compat.read_text(encoding="utf-8")
+    assert "SET transaction_timeout" not in content
+    assert "SELECT 1;" in content
+    assert dump.read_text(encoding="utf-8").startswith("SET transaction_timeout")
+
+
+def test_pg_dump_compat_shim_noop_when_not_needed(tmp_path):
+    from bidcraft.services.restore_drill import _compat_dump_for_server
+
+    dump = tmp_path / "dump.sql"
+    dump.write_text("SELECT 1;\n", encoding="utf-8")
+    assert _compat_dump_for_server(dump) == dump

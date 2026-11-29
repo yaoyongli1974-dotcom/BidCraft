@@ -29,6 +29,30 @@ from .restore_zip import UnsafeBackupError, safe_extract_backup
 EXPECTED_HEAD = "0018_file_checksums"
 _PG_OBJECTS = ("users", "projects", "recharge_orders", "credit_transactions",
                "job_events", "image_assets")
+#: pg_dump 17 新增、旧版 PostgreSQL 服务不认识的参数。
+_PG_INCOMPATIBLE_SETS = ("set transaction_timeout",)
+_MAX_COMPAT_DUMP_BYTES = 2 * 1024 ** 3
+
+
+def _compat_dump_for_server(dump_file: Path) -> Path:
+    """在临时恢复目录内流式剔除旧服务不认识的 SET 行（SHA256 已先行校验）。"""
+
+    compat = dump_file.with_name("dump.compat.sql")
+    changed = False
+    written = 0
+    with dump_file.open("r", encoding="utf-8", errors="replace") as src, \
+            compat.open("w", encoding="utf-8") as dst:
+        for line in src:
+            written += len(line.encode("utf-8"))
+            if written > _MAX_COMPAT_DUMP_BYTES:
+                raise DrillError("PG dump 超过兼容处理上限，拒绝恢复")
+            stripped = line.strip().lower()
+            if any(stripped.startswith(prefix) for prefix in _PG_INCOMPATIBLE_SETS):
+                changed = True
+                dst.write("-- removed: unsupported by target PostgreSQL server\n")
+            else:
+                dst.write(line)
+    return compat if changed else dump_file
 
 
 class DrillError(RuntimeError):
@@ -194,6 +218,10 @@ def run_postgres_restore_drill(
                 raise DrillError("secret.key 实际 SHA256 与 manifest 声明不一致")
 
             dump_file = restore_home / "dump.sql"
+            # 兼容性：pg_dump 17 会输出 PG17 新增的 SET transaction_timeout，
+            # PG16 及更早服务无法识别。先保留 SHA256 校验结果，再在临时恢复目录
+            # 内流式剔除该参数行；dump 业务数据一字不改。
+            dump_for_restore = _compat_dump_for_server(dump_file)
             user = f"{target.username}@" if target.username else ""
             port = f":{target.port}" if target.port else ""
             libpq_uri = f"postgresql://{user}{target.host}{port}/{target.database or ''}"
@@ -203,7 +231,7 @@ def run_postgres_restore_drill(
             env["PATH"] = str(Path(psql_bin).resolve().parent) + os.pathsep + env.get("PATH", "")
             result = subprocess.run(
                 [psql_bin, "-v", "ON_ERROR_STOP=1", "-q", "-d", libpq_uri,
-                 "-f", str(dump_file)],
+                 "-f", str(dump_for_restore)],
                 env=env, capture_output=True, text=True, check=False, timeout=300,
             )
             if result.returncode != 0:
@@ -221,12 +249,18 @@ def run_postgres_restore_drill(
                     ).scalar()
                 if head != EXPECTED_HEAD:
                     raise DrillError(f"恢复库迁移 head 不匹配：期望 {EXPECTED_HEAD}，实际 {head}")
+                count_statements = {
+                    "users": text("SELECT COUNT(*) FROM users"),
+                    "projects": text("SELECT COUNT(*) FROM projects"),
+                    "recharge_orders": text("SELECT COUNT(*) FROM recharge_orders"),
+                    "credit_transactions": text("SELECT COUNT(*) FROM credit_transactions"),
+                    "job_events": text("SELECT COUNT(*) FROM job_events"),
+                    "image_assets": text("SELECT COUNT(*) FROM image_assets"),
+                }
                 with engine.connect() as connection:
                     counts = {
-                        name: connection.execute(
-                            text(f"SELECT COUNT(*) FROM {name}")
-                        ).scalar_one()
-                        for name in _PG_OBJECTS
+                        name: connection.execute(stmt).scalar_one()
+                        for name, stmt in count_statements.items()
                     }
                     # 数据关联：已支付订单必须存在对应用户与入账流水。
                     linked = connection.execute(
