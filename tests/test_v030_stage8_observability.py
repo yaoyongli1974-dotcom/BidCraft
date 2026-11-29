@@ -264,7 +264,8 @@ def test_health_routes_and_total_route_count():
     # v0.34.1 Phase 3：admin.py 新增 2 条对账路由（payment/billing reconcile）；
     # Phase 8：admin.py 新增 1 条 Prometheus 指标路由。
     # v0.34.3 新增 4 个管理员告警生命周期路由（列表/详情/事件/确认）。
-    assert sum(len(mod.router.routes) for mod in modules) == 283
+    # v0.34.4 新增 6 个管理员可靠性路由（Outbox 列表/健康/派发/重放、对账健康、可靠性摘要）。
+    assert sum(len(mod.router.routes) for mod in modules) == 289
 
 
 def test_serve_passes_json_access_log_config_with_request_id_filter(db, monkeypatch):

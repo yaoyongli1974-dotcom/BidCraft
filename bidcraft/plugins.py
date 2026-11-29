@@ -575,8 +575,16 @@ class _StdioSession:
         except (BrokenPipeError, OSError, ValueError) as exc:
             raise PluginError(f"插件 {self.plugin.name} 连接中断：{exc}") from exc
 
-    def _exit_code(self) -> int | None:
-        return self.proc.poll() if self.proc is not None else None
+    def _exit_code(self, *, wait: float = 0.0) -> int | None:
+        if self.proc is None:
+            return None
+        if wait > 0:
+            # EOF 可能先于 poll() 可见的退出码到达；有界等待让错误信息保留真实退出码。
+            try:
+                return self.proc.wait(timeout=wait)
+            except subprocess.TimeoutExpired:
+                return self.proc.poll()
+        return self.proc.poll()
 
     def _read(self) -> dict[str, Any]:
         limit = timeout_seconds()
@@ -599,7 +607,7 @@ class _StdioSession:
                     f"插件 {self.plugin.name} 响应超时（超过 {limit:.0f} 秒）"
                 ) from None
             if line is None:
-                code = self._exit_code()
+                code = self._exit_code(wait=0.5)
                 raise PluginError(f"插件 {self.plugin.name} 连接已关闭（退出码 {code}）")
             text = line.strip()
             if not text:
