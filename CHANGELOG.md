@@ -2,6 +2,17 @@
 
 按版本倒序。对外口径以 `docs/release-notes/` 下对应文件为准；本文件是仓库内的简明索引。
 
+## v0.34.1 (2026-11-29)
+
+第二轮生产商业化最终质量门禁专项收口，对外说明见 [docs/release-notes/v0.34.1.md](docs/release-notes/v0.34.1.md)。
+
+- 支付回调重复交易号返回业务 409，资金故障注入覆盖入账/退款失败回滚。
+- 新增微信支付主动对账（A–F 状态、dry-run、admin RBAC、CLI）与只读账务对账报告（JSON + Markdown）。
+- 补迁移兼容矩阵（SQLite/PG、空库/历史数据/往返/重复交易号 fail-closed）。
+- 真实恢复演练纳入 CI 强制门禁；安全审计完整性加固；AI 用量以 append-only JobEvent 持久化且失败隔离。
+- 新增 Prometheus 文本指标端点与可配置告警通道；CI 自动生成 `CI_REPORT.md`。
+- 验证结果以 `docs/development/rc/v0.34.1/` 各阶段报告与最终验收报告为准。
+
 ## v0.34.0 (2026-11-28)
 
 商业化安全、账务一致性与生产可靠性专项收口，对外说明见 [docs/release-notes/v0.34.0.md](docs/release-notes/v0.34.0.md)。

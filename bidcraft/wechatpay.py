@@ -7,6 +7,7 @@ import json
 import secrets
 import time
 from pathlib import Path
+from urllib.parse import quote
 
 import httpx
 from cryptography.exceptions import InvalidTag
@@ -118,6 +119,67 @@ def create_native(order: RechargeOrder) -> str:
         raise PaymentError(f"微信支付接口连接失败：{exc}") from exc
     except ValueError as exc:
         raise PaymentError("微信支付返回了无法解析的数据") from exc
+
+
+def query_order(out_trade_no: str) -> dict[str, object]:
+    """主动查询微信支付订单（APIv3 ``out-trade-no``），返回归一化字段。
+
+    供主动对账使用。返回字典含 ``trade_state``/``transaction_id``/``amount``/
+    ``currency``/``trade_type``；网络或业务错误统一抛 :class:`PaymentError`，
+    由对账服务映射为「待重试」状态，绝不吞错。
+    """
+    if not configured():
+        raise PaymentError("微信支付尚未配置")
+    if not isinstance(out_trade_no, str) or not out_trade_no.strip():
+        raise PaymentError("商户订单号无效")
+    # 微信签名要求 URL（含查询串）与请求体参与签名；GET 请求体为空串。
+    path = (
+        f"/v3/pay/transactions/out-trade-no/{quote(out_trade_no, safe='')}"
+        f"?mchid={quote(settings.wechat_pay_mch_id, safe='')}"
+    )
+    headers = {
+        "Authorization": _authorization("GET", path, ""),
+        "Accept": "application/json",
+        "User-Agent": "BidCraft/0.1",
+    }
+    try:
+        response = httpx.get(f"{API}{path}", headers=headers, timeout=TIMEOUT)
+        data = response.json() if response.content else {}
+        if response.status_code == 404:
+            # 微信侧查无此单，明确返回而不是当成网络错误。
+            return {"trade_state": "NOTFOUND"}
+        if response.status_code >= 400:
+            raise PaymentError(
+                str(data.get("message") or f"微信支付查单失败：HTTP {response.status_code}")
+            )
+    except httpx.HTTPError as exc:
+        raise PaymentError(f"微信支付查单连接失败：{exc}") from exc
+    except ValueError as exc:
+        raise PaymentError("微信支付查单返回了无法解析的数据") from exc
+    if not isinstance(data, dict):
+        raise PaymentError("微信支付查单返回格式异常")
+    trade_state = data.get("trade_state")
+    if not isinstance(trade_state, str) or trade_state not in KNOWN_TRADE_STATES:
+        raise PaymentError("微信支付查单返回未知交易状态")
+    amount = data.get("amount")
+    total = amount.get("total") if isinstance(amount, dict) else None
+    if type(total) is not int or total < 0:
+        raise PaymentError("微信支付查单返回金额无效")
+    currency = amount.get("currency") if isinstance(amount, dict) else None
+    if currency != "CNY":
+        raise PaymentError("微信支付查单返回币种无效")
+    transaction_id = data.get("transaction_id")
+    if trade_state == "SUCCESS" and (
+        not isinstance(transaction_id, str) or not transaction_id.strip()
+    ):
+        raise PaymentError("微信支付查单成功但缺少交易号")
+    return {
+        "trade_state": trade_state,
+        "transaction_id": str(transaction_id or ""),
+        "amount": total,
+        "currency": str(currency),
+        "trade_type": str(data.get("trade_type") or ""),
+    }
 
 
 def _verify_signature(headers: dict[str, str], body: bytes) -> None:

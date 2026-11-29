@@ -14,7 +14,7 @@ from datetime import timedelta
 
 from sqlalchemy import func, or_, select, update
 
-from . import clock
+from . import clock, observability
 from .config import settings, validate_billing_config
 from .models import AppSetting, CreditTransaction, RechargeOrder, RedeemCode, User, utcnow
 
@@ -451,6 +451,9 @@ def mark_paid(db, order: RechargeOrder, *, transaction_id: str = "", provider: s
             )
         )
         db.flush()
+        observability.increment(
+            "bidcraft_payments_marked_paid_total", labels={"kind": "vip"}
+        )
         return True
     add_credits(
         db,
@@ -462,6 +465,9 @@ def mark_paid(db, order: RechargeOrder, *, transaction_id: str = "", provider: s
         ref_id=order.id,
     )
     db.flush()
+    observability.increment(
+        "bidcraft_payments_marked_paid_total", labels={"kind": "recharge"}
+    )
     return True
 
 

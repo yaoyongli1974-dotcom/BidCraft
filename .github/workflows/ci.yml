@@ -307,20 +307,13 @@ jobs:
       - name: Verdict regression (FAR / confusion matrix / ★ strict)
         run: uv run --frozen pytest -q tests/test_calibration.py
 
-      # 恢复演练是 opt-in：未设置开关/凭据时只报告 NOT VERIFIED，不伪造通过，
-      # 也不会因为缺少外部备份凭据让整条 CI 失败。显式开启后才跑真实临时目录演练。
-      - name: Restore drill (opt-in, NOT VERIFIED without credentials)
-        env:
-          BIDCRAFT_RESTORE_DRILL: ${{ vars.BIDCRAFT_RESTORE_DRILL || '' }}
-          BIDCRAFT_RESTORE_DRILL_CREDENTIAL: ${{ secrets.BIDCRAFT_RESTORE_DRILL_CREDENTIAL || '' }}
+      # 恢复演练是强制门禁：在临时目录做真实 SQLite 恢复，校验业务数据、
+      # 迁移 head、完整性、文件 SHA256、密钥与 API smoke。演练未执行或失败即 CI 红；
+      # 不再允许「NOT VERIFIED 但 exit 0」的假绿色。
+      - name: Restore drill (forced, real temporary-home restore)
         run: |
           set -euo pipefail
-          if [ "${BIDCRAFT_RESTORE_DRILL:-}" != "1" ] || [ -z "${BIDCRAFT_RESTORE_DRILL_CREDENTIAL:-}" ]; then
-            echo "RESTORE DRILL: NOT VERIFIED (opt-in var/credential not configured; no drill executed)"
-            exit 0
-          fi
-          echo "RESTORE DRILL: running opt-in temporary-home drill (no production data)"
-          BIDCRAFT_RESTORE_DRILL=1 uv run --frozen pytest -q -o addopts="" tests/test_fix3_backup_drill.py
+          uv run --frozen pytest -q -o addopts="" tests/test_v0341_restore_drill.py
           echo "RESTORE DRILL: VERIFIED"
 
       - name: Upload pytest report
@@ -838,3 +831,63 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
+
+  ci-report:
+    # v0.34.1 Phase 8 (GAP-08): 汇总 JUnit 产物与各作业结果，生成 CI_REPORT.md。
+    name: report (CI_REPORT.md)
+    if: always()
+    needs:
+      - python-lint
+      - python-tests
+      - docker-image
+      - web
+      - postgres
+      - docx-render
+      - security-dependency-audit
+      - security-sast
+      - security-secret-scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - name: Download JUnit artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: '*-junit'
+          path: artifacts
+          merge-multiple: false
+      - name: Generate CI_REPORT.md
+        env:
+          J_PYTHON_LINT: ${{ needs.python-lint.result }}
+          J_PYTHON_TESTS: ${{ needs.python-tests.result }}
+          J_DOCKER: ${{ needs.docker-image.result }}
+          J_WEB: ${{ needs.web.result }}
+          J_POSTGRES: ${{ needs.postgres.result }}
+          J_DOCX: ${{ needs.docx-render.result }}
+          J_DEP_AUDIT: ${{ needs.security-dependency-audit.result }}
+          J_SAST: ${{ needs.security-sast.result }}
+          J_SECRET_SCAN: ${{ needs.security-secret-scan.result }}
+        run: |
+          python3 scripts/generate_ci_report.py \
+            --suite "backend pytest=artifacts/pytest-junit/pytest-results.xml" \
+            --suite "PostgreSQL=artifacts/postgres-junit/pg-results.xml" \
+            --suite "docx render=artifacts/docx-junit/docx-results.xml" \
+            --job "python-lint=$J_PYTHON_LINT" \
+            --job "python-tests (pytest + restore drill)=$J_PYTHON_TESTS" \
+            --job "docker-image=$J_DOCKER" \
+            --job "web=$J_WEB" \
+            --job "postgres=$J_POSTGRES" \
+            --job "docx-render=$J_DOCX" \
+            --job "security-dependency-audit=$J_DEP_AUDIT" \
+            --job "security-sast=$J_SAST" \
+            --job "security-secret-scan=$J_SECRET_SCAN" \
+            --output docs/development/rc/v0.34.1/CI_REPORT.md
+          cat docs/development/rc/v0.34.1/CI_REPORT.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload CI report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-report
+          path: docs/development/rc/v0.34.1/CI_REPORT.md
+          if-no-files-found: ignore
+          retention-days: 7

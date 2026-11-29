@@ -7,13 +7,14 @@
 from __future__ import annotations
 
 import logging
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from typing import Any, Self
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from .. import jobs, knowledge, material_policy, model_config, user_docs
+from .. import jobs, knowledge, material_policy, model_config, observability, user_docs
 from ..config import settings
 from ..db import session_scope
 from ..generation.agent import ModelClient
@@ -66,6 +67,7 @@ def _fail_job(db: Session, job: Job, message: str, error: str | None = None) -> 
         )
         if fresh is None:
             return False
+        observability.increment("bidcraft_jobs_failed_total")
     # 终态但退款尚未领取时（例如旧 worker 死在转换与退款之间），只补领退款；
     # 没有新的状态转换赢家，因此不能再发 failed / refund_failed 事件。
     refund_target = fresh if fresh is not None else job
@@ -202,6 +204,123 @@ def _report_payload(report) -> dict[str, Any]:
         "verification": getattr(report, "verification", {}),
         "usage": report.usage,
     }
+
+
+# ---------------------------------------------------------------------------
+# AI 用量追踪（GAP-05）
+# ---------------------------------------------------------------------------
+# 可覆盖的定价表（美元 / 百万 token）：{"provider:model": (prompt, completion)}
+# 未配置时 cost_estimate 为 None —— 没有可信价格时绝不凭空估算。
+TOKEN_PRICING_PER_MILLION: dict[str, tuple[float, float]] = {}
+AI_USAGE_EVENT = "ai_usage"
+
+
+def estimate_ai_cost(
+    provider: str | None,
+    model: str | None,
+    prompt_tokens: int,
+    completion_tokens: int,
+) -> float | None:
+    """返回可配置定价下的估算成本；无定价配置时返回 None。"""
+
+    prices = None
+    for key in (f"{provider or ''}:{model or ''}", str(provider or "")):
+        prices = TOKEN_PRICING_PER_MILLION.get(key)
+        if prices:
+            break
+    if not prices:
+        return None
+    return round(
+        prompt_tokens / 1_000_000 * prices[0]
+        + completion_tokens / 1_000_000 * prices[1],
+        6,
+    )
+
+
+def ai_usage_payload(
+    report,
+    *,
+    job_id: str,
+    provider: str | None = None,
+    model: str | None = None,
+    project_id: str | None = None,
+    duration_seconds: float | None = None,
+    retries: int | None = None,
+) -> dict[str, Any] | None:
+    """把 GenerationReport.usage 变为可查询的结构化记录；无用量时返回 None。"""
+
+    usage = getattr(report, "usage", None) or {}
+    try:
+        prompt = max(0, int(usage.get("prompt_tokens") or 0))
+        completion = max(0, int(usage.get("completion_tokens") or 0))
+    except (TypeError, ValueError):
+        return None
+    if not prompt and not completion:
+        return None
+    return {
+        "job_id": str(job_id or ""),
+        "project_id": str(project_id or ""),
+        "provider": str(provider or ""),
+        "model": str(model or ""),
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "total_tokens": prompt + completion,
+        "duration_seconds": duration_seconds,
+        "retries": retries,
+        "cost_estimate": estimate_ai_cost(provider, model, prompt, completion),
+    }
+
+
+def record_ai_usage(
+    job_id: str,
+    report,
+    *,
+    db: Session | None = None,
+    provider: str | None = None,
+    model: str | None = None,
+    project_id: str | None = None,
+    duration_seconds: float | None = None,
+    retries: int | None = None,
+) -> int | None:
+    """追加一条 ``ai_usage`` JobEvent，失败时只记日志、绝不影响任务成功/计费。
+
+    调用方已持有事务时用 SAVEPOINT 隔离写入失败，避免污染外层事务导致
+    任务回滚或重复扣费/退款。
+    """
+
+    payload = ai_usage_payload(
+        report,
+        job_id=job_id,
+        provider=provider,
+        model=model,
+        project_id=project_id,
+        duration_seconds=duration_seconds,
+        retries=retries,
+    )
+    if payload is None:
+        return None
+    if duration_seconds is not None:
+        observability.observe(
+            "bidcraft_generation_duration_seconds", float(duration_seconds)
+        )
+    try:
+        with db.begin_nested() if db is not None else nullcontext():
+            return jobs.publish_event(job_id, AI_USAGE_EVENT, payload, db=db)
+    except Exception:  # pragma: no cover - 失败隔离路径由测试覆盖
+        logger.warning("AI 用量持久化失败：job=%s", job_id, exc_info=True)
+        return None
+
+
+def ai_usage_events(
+    job_id: str, *, after_id: int = 0, limit: int = 200
+) -> list[dict[str, Any]]:
+    """查询某任务已持久化的结构化 AI 用量记录（append-only）。"""
+
+    return [
+        dict(event.data)
+        for event in jobs.events_since(job_id, after_id=after_id, limit=limit)
+        if event.kind == AI_USAGE_EVENT
+    ]
 
 
 def _generation_client(db) -> ModelClient:

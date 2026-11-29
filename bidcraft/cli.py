@@ -1845,6 +1845,30 @@ def backup_verify(
     )
 
 
+@app.command("restore-check")
+def restore_check(
+    archive: str = typer.Argument(..., help="备份 zip 文件路径"),
+    no_api: bool = typer.Option(False, "--no-api", help="跳过 API smoke（非 Web 进程可用）"),
+) -> None:
+    """真实恢复演练：把备份解压到临时目录，校验密钥/迁移/业务数据/API。
+
+    不触碰生产 BIDCRAFT_HOME，临时目录自动清理。默认包含 API smoke。
+    任一项失败以非零退出，绝不打印假绿色。
+    """
+    from .services.restore_drill import DrillError, run_restore_drill
+
+    try:
+        report = run_restore_drill(archive, check_api=not no_api)
+    except DrillError as exc:
+        typer.echo(f"[red]恢复演练失败：{exc}[/red]", err=True)
+        raise typer.Exit(1) from exc
+    typer.echo(
+        f"恢复演练通过：迁移 {report['migration_head']}，"
+        f"数据文件 {report['data_files_verified']} 个，"
+        f"API smoke {'OK' if report.get('api_live_ok') else 'SKIP'}"
+    )
+
+
 @app.command("purge-accounts")
 def purge_accounts(
     dry_run: bool = typer.Option(False, "--dry-run", help="只列出到期账号，不删除"),
@@ -1891,3 +1915,56 @@ def db_orphans(
             typer.echo(f"[green]已清理 {sum(removed.values())} 条孤儿引用[/green]")
         else:
             typer.echo("[dim]只报告模式；加 --apply 才会删除[/dim]")
+
+
+@app.command("reconcile-payments")
+def reconcile_payments(
+    dry_run: bool = typer.Option(True, "--dry-run/--apply", help="默认只读；--apply 才真正补单"),
+    limit: int = typer.Option(200, "--limit", help="最多核查订单数（1-1000）"),
+) -> None:
+    """主动对账微信支付订单（对照本地订单与微信查单结果）。
+
+    默认只读输出状态 A-F 统计；--apply 时对状态 A（远端已支付、本地待支付）
+    通过 mark_paid 的条件 UPDATE 补单，并发下不会重复入账。
+    """
+    from .services import payment_reconciliation
+
+    init_db()
+    with session_scope() as db:
+        report = payment_reconciliation.reconcile_all(db, dry_run=dry_run, limit=limit)
+    typer.echo(
+        f"支付对账完成（{'dry-run' if dry_run else 'apply'}）：扫描 {report['scanned']} 单，"
+        + " ".join(f"{k}={v}" for k, v in report["counts"].items())
+    )
+
+
+@app.command("billing-reconcile")
+def billing_reconcile(
+    json_out: str = typer.Option("", "--json", help="JSON 报告落盘路径"),
+    markdown_out: str = typer.Option("", "--markdown", help="Markdown 报告落盘路径"),
+    fail_on: str = typer.Option("", "--fail-on", help="达到该严重级别时退出码非 0（INFO/WARN/ERROR/CRITICAL）"),
+) -> None:
+    """只读账务对账：检查余额/流水/订单/退款/滞留标记，输出 JSON+Markdown。"""
+    from .services import billing_reconciliation
+
+    init_db()
+    with session_scope() as db:
+        report = billing_reconciliation.reconcile_billing(db)
+    if json_out:
+        Path(json_out).write_text(
+            json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+    markdown = billing_reconciliation.render_markdown(report)
+    if markdown_out:
+        Path(markdown_out).write_text(markdown, encoding="utf-8")
+    else:
+        typer.echo(markdown)
+    if fail_on:
+        levels = billing_reconciliation.SEVERITIES
+        if fail_on not in levels:
+            typer.echo(f"[red]未知严重级别：{fail_on}[/red]")
+            raise typer.Exit(2)
+        threshold = levels.index(fail_on)
+        counts = report["summary"]["severity_counts"]
+        if any(counts[level] > 0 for level in levels[threshold:]):
+            raise typer.Exit(1)

@@ -261,7 +261,9 @@ def test_health_routes_and_total_route_count():
         enterprise, evaluation, health, jobs, legal, my, packages, projects, similarity,
         orchestration, collaboration,
     ]
-    assert sum(len(mod.router.routes) for mod in modules) == 276
+    # v0.34.1 Phase 3：admin.py 新增 2 条对账路由（payment/billing reconcile）；
+    # Phase 8：admin.py 新增 1 条 Prometheus 指标路由。
+    assert sum(len(mod.router.routes) for mod in modules) == 279
 
 
 def test_serve_passes_json_access_log_config_with_request_id_filter(db, monkeypatch):

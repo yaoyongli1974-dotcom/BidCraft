@@ -1763,6 +1763,19 @@ def admin_health(request: Request) -> dict[str, Any]:
     }
 
 
+@router.get("/admin/metrics")
+def admin_metrics(request: Request) -> Response:
+    """Prometheus 文本指标（仅超级管理员可见）；不暴露业务数据。"""
+
+    require_super(request)
+    from ...observability import render_prometheus
+
+    return Response(
+        content=render_prometheus(),
+        media_type="text/plain; version=0.0.4; charset=utf-8",
+    )
+
+
 @router.get("/admin/audit")
 def admin_audit(
     request: Request,
@@ -1867,3 +1880,40 @@ def admin_purge_accounts(request: Request, dry_run: bool = False) -> dict[str, A
         return result
 
 
+
+
+@router.post("/admin/payment/reconcile")
+def admin_payment_reconcile(request: Request, dry_run: bool = True, limit: int = 200) -> dict[str, Any]:
+    """主动支付对账（admin-only）。默认 dry-run 只读，传 dry_run=false 才补单。"""
+    require_super(request)
+    from ...services import payment_reconciliation
+
+    actor = None
+    try:
+        from ...context import current_user
+
+        actor = current_user()
+    except Exception:  # noqa: BLE001 - 请求上下文缺失时退回 system 审计
+        actor = None
+    with session_scope() as db:
+        result = payment_reconciliation.reconcile_all(
+            db, dry_run=dry_run, limit=limit, actor=actor
+        )
+        audit(
+            db,
+            None,
+            "admin.payment.reconcile",
+            {"dry_run": dry_run, "limit": limit, "scanned": result["scanned"],
+             "counts": result["counts"]},
+        )
+        return result
+
+
+@router.get("/admin/billing/reconcile")
+def admin_billing_reconcile(request: Request) -> dict[str, Any]:
+    """只读账务对账报告（admin-only），返回 JSON。"""
+    require_super(request)
+    from ...services import billing_reconciliation
+
+    with session_scope() as db:
+        return billing_reconciliation.reconcile_billing(db)

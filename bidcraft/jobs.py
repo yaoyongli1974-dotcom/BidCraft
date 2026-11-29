@@ -16,7 +16,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from . import jobqueue
+from . import jobqueue, observability
 from .db import session_scope
 from .models import Job, JobEvent
 
@@ -71,11 +71,13 @@ def publish_event(
         event = JobEvent(job_id=job_id, kind=kind, data=payload)
         db.add(event)
         db.flush()
+        observability.increment("bidcraft_job_events_total", labels={"kind": kind})
         return int(event.id)
     with session_scope() as session:
         event = JobEvent(job_id=job_id, kind=kind, data=payload)
         session.add(event)
         session.flush()
+        observability.increment("bidcraft_job_events_total", labels={"kind": kind})
         return int(event.id)
 
 

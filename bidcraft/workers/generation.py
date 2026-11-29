@@ -51,6 +51,7 @@ from ..services.job_support import (
     _job_refund,
     _knowledge_provider,
     _report_payload,
+    record_ai_usage,
 )
 
 logger = logging.getLogger("bidcraft.workers")
@@ -199,6 +200,7 @@ def _run_generation_job(job_id: str, project_id: str, force: bool) -> None:
     marker_id = ""
     recorded_plans: dict[str, Any] = {}
     planning_mode = "review"
+    started_at = time.monotonic()
     try:
         raise_if_aborted()
         with session_scope() as db:
@@ -414,10 +416,11 @@ def _run_generation_job(job_id: str, project_id: str, force: bool) -> None:
                         section.status = "failed"
                         fail_db.flush()
 
+            client = _generation_client(work_db)
             report = generate_document(
                 work_db,
                 project_id,
-                _generation_client(work_db),
+                client,
                 ledger,
                 package,
                 stream=True,
@@ -444,6 +447,18 @@ def _run_generation_job(job_id: str, project_id: str, force: bool) -> None:
             row.message = f"正文完成：{len(report.written)} 章"
             result = _report_payload(report)
             row.result = result
+            # AI 用量以 append-only JobEvent 留痕；写入失败被隔离，绝不影响
+            # 任务完成与计费结算（不产生重复扣费/退款）。
+            record_ai_usage(
+                job_id,
+                report,
+                db=done_db,
+                provider=getattr(client, "provider", None),
+                model=getattr(getattr(client, "settings", None), "model_name", None),
+                project_id=project_id,
+                duration_seconds=round(time.monotonic() - started_at, 3),
+                retries=max(0, int(getattr(row, "attempts", 0) or 0) - 1),
+            )
             # Use the idempotency ledger (done_steps), not this attempt's
             # report — on resume, earlier chapters were skipped but remain
             # earned, so their credits must not be refunded again.

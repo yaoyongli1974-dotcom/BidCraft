@@ -3,6 +3,7 @@
 import sys
 
 from fastapi import APIRouter
+from sqlalchemy.exc import IntegrityError
 
 _core = sys.modules['bidcraft.api.app']  # 运行期查找，保持 monkeypatch 生效
 
@@ -214,41 +215,59 @@ async def wechat_notify(request: Request):
     if trade_state == "SUCCESS" and not transaction_id.strip():
         return _notify_fail("回调交易号无效")
 
-    with session_scope() as db:
-        order = db.scalar(
-            select(RechargeOrder).where(RechargeOrder.out_trade_no == out_trade_no)
-        )
-        if order is None:
-            return _notify_fail("订单不存在", 404)
-        if order.provider != "wechat":
-            return _notify_fail("订单渠道不匹配")
-        if amount != order.amount_cents:
-            return _notify_fail("金额不一致")
-        # 非 SUCCESS 状态只确认收到，绝不入账；closed/payerror 也不能让回调 500。
-        if trade_state != "SUCCESS":
-            return {"code": "SUCCESS", "message": "成功"}
-        paid = billing.mark_paid(
-            db,
-            order,
-            transaction_id=transaction_id,
-            provider="wechat",
-        )
-        # mark_paid 对已支付订单幂等返回 False：重复回调不再写重复审计行。
-        if paid:
-            audit(
-                db,
-                None,
-                "billing.payment.notify",
-                {
-                    "order_id": order.id,
-                    "out_trade_no": order.out_trade_no,
-                    "amount_cents": order.amount_cents,
-                    "transaction_id": transaction_id,
-                    "provider": "wechat",
-                },
+    try:
+        with session_scope() as db:
+            order = db.scalar(
+                select(RechargeOrder).where(RechargeOrder.out_trade_no == out_trade_no)
             )
-        else:
-            logger.info("微信支付重复通知，忽略审计：%s", order.out_trade_no)
+            if order is None:
+                return _notify_fail("订单不存在", 404)
+            if order.provider != "wechat":
+                return _notify_fail("订单渠道不匹配")
+            if amount != order.amount_cents:
+                return _notify_fail("金额不一致")
+            # 非 SUCCESS 状态只确认收到，绝不入账；closed/payerror 也不能让回调 500。
+            if trade_state != "SUCCESS":
+                return {"code": "SUCCESS", "message": "成功"}
+            # 交易号复用是无法入账的业务错误，不能让唯一索引异常冒泡成 HTTP 500
+            # （微信支付会因 5xx 持续重试；4xx 才会停止重投）。
+            duplicate = db.scalar(
+                select(RechargeOrder.id).where(
+                    RechargeOrder.transaction_id == transaction_id,
+                    RechargeOrder.id != order.id,
+                )
+            )
+            if duplicate is not None:
+                logger.warning(
+                    "微信回调交易号被其他订单占用：%s -> %s", transaction_id, order.out_trade_no
+                )
+                return _notify_fail("交易号已被其他订单使用", 409)
+            paid = billing.mark_paid(
+                db,
+                order,
+                transaction_id=transaction_id,
+                provider="wechat",
+            )
+            # mark_paid 对已支付订单幂等返回 False：重复回调不再写重复审计行。
+            if paid:
+                audit(
+                    db,
+                    None,
+                    "billing.payment.notify",
+                    {
+                        "order_id": order.id,
+                        "out_trade_no": order.out_trade_no,
+                        "amount_cents": order.amount_cents,
+                        "transaction_id": transaction_id,
+                        "provider": "wechat",
+                    },
+                )
+            else:
+                logger.info("微信支付重复通知，忽略审计：%s", order.out_trade_no)
+    except IntegrityError:
+        # 并发下唯一索引兜底：事务已回滚，安全返回业务错误而非 500。
+        logger.warning("微信回调交易号唯一约束冲突：%s", transaction_id)
+        return _notify_fail("交易号已被其他订单使用", 409)
     return {"code": "SUCCESS", "message": "成功"}
 
 

@@ -51,7 +51,10 @@ def test_domain_routers_are_importable_and_populated():
     # 质量只读路由（evaluation.py：报告 Markdown 导出、单/跨项目质量摘要），
     # v0.33.0 RC-08 新增 1 条 owner-only 撤销路由（projects.py：
     # PATCH /projects/{ref}/lessons/{lesson_id}）。
-    assert sum(len(mod.router.routes) for mod in modules) == 276
+    # v0.34.1 Phase 3 新增 2 条只读对账路由
+    # （admin.py: POST /admin/payment/reconcile、GET /admin/billing/reconcile）；
+    # Phase 8 新增 1 条 Prometheus 指标路由（admin.py: GET /admin/metrics）。
+    assert sum(len(mod.router.routes) for mod in modules) == 279
 
 
 def test_route_modules_do_not_import_api_module_through_package():
