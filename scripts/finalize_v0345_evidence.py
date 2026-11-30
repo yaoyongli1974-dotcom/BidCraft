@@ -277,6 +277,10 @@ def _finalize(args, *, docs_root: Path, repo: Path, junit_dir: Path) -> int:
     manifest: dict[str, Any] = {}
     final = "FAIL"
     staged: dict[Path, Path] = {}
+    report_errors: list[str] = []
+    report_incomplete: list[str] = []
+    derived_report = "FAIL"
+    checks = ve.ARTIFACT_CHECKS
     try:
         cloud = _cloud_get() if args.mode == "cloud" else None
         if cloud is not None and cloud.head_sha.lower() != (
@@ -364,11 +368,20 @@ def _finalize(args, *, docs_root: Path, repo: Path, junit_dir: Path) -> int:
         fail_manifest["decision"] = "FAIL"
         fail_manifest["finalization_errors"] = report_errors + [
             f"atomic commit aborted: {type(exc).__name__}: {exc}"]
-        try:
-            atomic_io.atomic_write_text(
-                args.output, json.dumps(fail_manifest, ensure_ascii=False, indent=2) + "\n")
-        except BaseException as cleanup_exc:  # noqa: BLE001 - 尽力写入 FAIL，失败仅记录
-            print(f"FAIL: cannot write fail-closed manifest: {cleanup_exc}", file=sys.stderr)
+        fail_targets = {
+            args.output: json.dumps(fail_manifest, ensure_ascii=False, indent=2) + "\n",
+            args.validation_output: _validation_text(
+                fail_manifest, report_errors, report_incomplete, "FAIL", checks),
+        }
+        for path, text in _doc_texts(docs_root, fail_manifest, "FAIL",
+                                     mode=args.mode).items():
+            fail_targets[path] = text
+        for path, text in fail_targets.items():
+            try:
+                atomic_io.atomic_write_text(path, text)
+            except BaseException as cleanup_exc:  # noqa: BLE001 - 尽力写入 FAIL，失败仅记录
+                print(f"FAIL: cannot write fail-closed file {path}: {cleanup_exc}",
+                      file=sys.stderr)
         print(f"FAIL: atomic commit aborted: {type(exc).__name__}: {exc}", file=sys.stderr)
         final = "FAIL"
         derived_report = "FAIL"

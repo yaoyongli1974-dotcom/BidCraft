@@ -320,6 +320,18 @@ def test_atomic_commit_write_failure_fails_closed(tmp_path, monkeypatch):
     _assert_no_pass(output, docs)
 
 
+def test_termination_during_commit_leaves_no_pass(tmp_path, monkeypatch):
+    """提交阶段被中断（KeyboardInterrupt/SystemExit）也必须清除旧 PASS。"""
+
+    def interrupted_commit(staged, *, manifest_target, manifest_first):
+        raise KeyboardInterrupt("simulated process termination during commit")
+
+    monkeypatch.setattr(finalize, "_commit_all", interrupted_commit)
+    rc, docs, output, _ = _run(tmp_path, monkeypatch, get=_fake_github(), old_pass=True)
+    assert rc != 0
+    _assert_no_pass(output, docs)
+
+
 def test_fsync_failure_fails_closed(tmp_path, monkeypatch):
     def fail_fsync(fd):
         raise OSError("injected fsync failure")
