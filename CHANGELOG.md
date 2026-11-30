@@ -2,6 +2,10 @@
 
 按版本倒序。对外口径以 `docs/release-notes/` 下对应文件为准；本文件是仓库内的简明索引。
 
+## v0.34.5 (2026-11-30)
+
+发布门禁专项加固：发布决策改为两阶段原子提交（临时文件 + fsync + `os.replace`），二次校验或提交失败一律 FAIL / INCOMPLETE，绝不遗留旧 PASS；新增 GitHub Actions Run / Job / Artifact / Commit 真实身份校验，API 不可用或证据缺失时 fail-closed；新增故障注入测试证明失败不误放行。验证结果见 `docs/development/rc/v0.34.5/`。本版本发布门禁已通过真实云端 CI 验证。
+
 ## v0.34.4 (2026-11-30)
 
 第五轮持久化可靠性专项改造：对账失败退避状态落库并支持重启/多 Worker 恢复；SQLite 扫描租约原子抢占、Token/Generation fencing 与过期回收；告警 durable Outbox、稳定 Event ID、HMAC 签名与人工重放审计；告警历史安全归档；发布证据自动一致性校验（fail-closed）；长时运行故障注入与管理员诊断 API。验证结果见 `docs/development/rc/v0.34.4/`。本版本发布门禁未通过（PG/云端 CI 证据缺失），不得打 tag 或部署。

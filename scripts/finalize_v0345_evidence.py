@@ -366,6 +366,8 @@ def _finalize(args, *, docs_root: Path, repo: Path, junit_dir: Path) -> int:
     manifest["evidence_mode"] = args.mode
     manifest["evidence_id"] = _evidence_id(manifest)
     manifest["evidence_schema"] = EVIDENCE_SCHEMA_VERSION
+    # 本地预检 PASS 只能用于开发，不允许作为生产发布依据（即使决策为 PASS）。
+    manifest["production_release_allowed"] = args.mode == "cloud" and final == "PASS"
     if final != "PASS":
         manifest["finalization_errors"] = report_errors[:50]
     targets = {

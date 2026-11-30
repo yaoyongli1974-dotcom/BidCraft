@@ -578,6 +578,15 @@ def validate(manifest: dict[str, Any], *, repo: Path | None = None,
         deferred = [item for item in errors if item.startswith(pending_prefixes)]
         errors = [item for item in errors if item not in deferred]
         incomplete += deferred
+    # v0.34.6：本地预检 PASS 不得被当作生产发布结论；该字段仅在显式声明时参与校验，
+    # 未声明的历史 Manifest 保持原有兼容语义。
+    if "production_release_allowed" in manifest:
+        allowed = bool(manifest["production_release_allowed"])
+        has_cloud = "cloud_evidence" in manifest
+        if allowed and not has_cloud:
+            errors.append("production_release_allowed requires cloud evidence")
+        if has_cloud and declared == "PASS" and not allowed:
+            errors.append("declared PASS without production_release_allowed (cloud evidence required)")
     derived = "FAIL" if errors else ("INCOMPLETE" if incomplete else "PASS")
     if declared in ("PASS", "FAIL") and declared != derived:
         errors.append(f"declared decision {declared} conflicts with derived {derived}")
