@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.11"
 
 [[package]]
@@ -58,7 +58,7 @@ wheels = [
 
 [[package]]
 name = "bidcraft"
-version = "0.34.3"
+version = "0.34.8"
 source = { editable = "." }
 dependencies = [
     { name = "alembic" },

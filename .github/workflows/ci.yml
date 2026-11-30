@@ -164,7 +164,10 @@ jobs:
           import json
           import os
           import re
+          import tomllib
           from pathlib import Path
+
+          import yaml
 
           init_text = Path("bidcraft/__init__.py").read_text(encoding="utf-8")
           pyproject = Path("pyproject.toml").read_text(encoding="utf-8")
@@ -192,6 +195,24 @@ jobs:
               f"Web lock 版本号不一致：{web_lock.get('version')} / {lock_root.get('version')}, backend=v{v_init}"
           )
 
+          # uv.lock：项目自身版本不得落后于源码版本（锁文件是否过期由独立步骤 uv lock --check 验证）。
+          lock_data = tomllib.loads(Path("uv.lock").read_text(encoding="utf-8"))
+          lock_pkg = [p for p in lock_data["package"] if p["name"] == "bidcraft"]
+          assert len(lock_pkg) == 1, "uv.lock 中 bidcraft 包条目不唯一"
+          assert lock_pkg[0]["version"] == v_init, (
+              f"uv.lock 版本号不一致：{lock_pkg[0]['version']}, 应为 {v_init}"
+          )
+
+          # 生产 Compose 镜像标签（含注释中的构建示例）必须与应用版本一致。
+          compose_text = Path("deploy/docker-compose.yml").read_text(encoding="utf-8")
+          compose = yaml.safe_load(compose_text)
+          image = compose["services"]["bidcraft"]["image"]
+          assert image == f"bidcraft:{v_init}", (
+              f"Compose 镜像标签不一致：{image}, 应为 bidcraft:{v_init}"
+          )
+          tags = set(re.findall(r"bidcraft:(\d+\.\d+\.\d+)", compose_text))
+          assert tags <= {v_init}, f"Compose 残留过期镜像标签：{sorted(tags - {v_init})}"
+
           ref = os.environ.get("CI_GIT_REF", "")
           if ref.startswith("refs/tags/"):
               tag = ref[len("refs/tags/"):]
@@ -199,6 +220,10 @@ jobs:
               print(f"release tag OK: {tag}")
           print(f"version consistency OK: v{v_init}")
           PY
+
+      - name: uv.lock freshness (uv lock --check)
+        # uv sync --frozen 只消费锁文件、不校验其是否过期；此处显式 fail-closed。
+        run: uv lock --check
 
   python-tests:
     name: python (pytest + regression)
