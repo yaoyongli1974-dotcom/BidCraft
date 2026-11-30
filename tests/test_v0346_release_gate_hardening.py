@@ -424,7 +424,12 @@ def test_collect_cloud_evidence_accepts_real_github_object_responses(monkeypatch
     """GitHub API 实际返回 {total_count, workflows/jobs/artifacts}，不是裸列表。"""
 
     jobs = _jobs()
-    artifacts = _artifacts()
+    # 真实 API 的 artifact 没有顶层 run_id，Run ID 位于 workflow_run.id。
+    artifacts = []
+    for item in _artifacts():
+        entry = dict(item)
+        entry["workflow_run"] = {"id": entry.pop("run_id"), "head_sha": SHA}
+        artifacts.append(entry)
 
     def get(url, headers, timeout):
         if "/actions/workflows?" in url:
@@ -447,6 +452,7 @@ def test_collect_cloud_evidence_accepts_real_github_object_responses(monkeypatch
     assert len(cloud.jobs) == len({j["name"] for j in jobs})
     assert len(cloud.artifacts) == len(artifacts)
     assert all(j.status == "completed" for j in cloud.jobs.values())
+    assert all(a.run_id == int(RUN_ID) for a in cloud.artifacts.values())
 
 
 def test_early_api_failure_still_writes_diagnosable_fail_manifest(tmp_path, monkeypatch):

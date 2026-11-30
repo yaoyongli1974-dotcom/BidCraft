@@ -296,9 +296,18 @@ def collect_cloud_evidence(
         except ValueError as exc:
             raise GitHubEvidenceError(
                 "malformed", f"artifact {name} has invalid created_at: {created}") from exc
+        # GitHub REST 把 Run ID 放在 workflow_run.id（无顶层 run_id 字段）。
+        workflow_run = item.get("workflow_run") or {}
+        artifact_run_id = int(item.get("run_id") or workflow_run.get("id") or 0)
+        if not artifact_run_id:
+            raise GitHubEvidenceError("malformed", f"artifact {name} has no workflow run id")
+        artifact_sha = str(workflow_run.get("head_sha") or "")
+        if artifact_sha and artifact_sha.lower() != head_sha.lower():
+            raise GitHubEvidenceError(
+                "malformed", f"artifact {name} head_sha {artifact_sha} != run head_sha")
         artifacts[name] = CloudArtifact(
             id=int(item.get("id") or 0), name=name,
-            run_id=int(item.get("run_id") or 0), created_at=created,
+            run_id=artifact_run_id, created_at=created,
             expired=bool(item.get("expired")),
         )
     return CloudEvidence(
