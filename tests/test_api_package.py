@@ -57,7 +57,9 @@ def test_domain_routers_are_importable_and_populated():
     # v0.34.3 新增 4 个管理员告警生命周期路由（列表/详情/事件/确认）。
     # v0.34.4 新增 6 个管理员可靠性路由（Outbox 列表/健康/投递/重放、
     # 对账健康、可靠性摘要），精确计数防止路由被静默移除。
-    assert sum(len(mod.router.routes) for mod in modules) == 289
+    # v0.34.8 新增 1 条重排推理探针路由（admin.py:
+    # POST /admin/models/{model_id}/rerank-probe）。
+    assert sum(len(mod.router.routes) for mod in modules) == 290
 
 
 def test_route_modules_do_not_import_api_module_through_package():

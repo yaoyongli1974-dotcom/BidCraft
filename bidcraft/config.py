@@ -492,6 +492,31 @@ class Settings:
     kb_rerank_top_n: int = field(
         default_factory=lambda: int(os.getenv("BIDCRAFT_KB_RERANK_TOP_N", "0"))
     )
+    #: Reranker 输入预算：单候选最大字符数、单请求总字符数、单批最多候选数。
+    kb_rerank_max_chars_per_doc: int = field(
+        default_factory=lambda: int(os.getenv("BIDCRAFT_KB_RERANK_MAX_CHARS_PER_DOC", "1200"))
+    )
+    kb_rerank_max_total_chars: int = field(
+        default_factory=lambda: int(os.getenv("BIDCRAFT_KB_RERANK_MAX_TOTAL_CHARS", "6000"))
+    )
+    kb_rerank_max_batch_candidates: int = field(
+        default_factory=lambda: int(os.getenv("BIDCRAFT_KB_RERANK_MAX_BATCH_CANDIDATES", "8"))
+    )
+    #: 进程级并发上限，避免多个请求同时压垮模型服务。
+    kb_rerank_max_concurrency: int = field(
+        default_factory=lambda: int(os.getenv("BIDCRAFT_KB_RERANK_MAX_CONCURRENCY", "2"))
+    )
+    #: 连接与读取超时分别限制，整体读取上限仍受模型自身 timeout 约束。
+    kb_rerank_connect_timeout: float = field(
+        default_factory=lambda: float(os.getenv("BIDCRAFT_KB_RERANK_CONNECT_TIMEOUT", "3"))
+    )
+    kb_rerank_read_timeout: float = field(
+        default_factory=lambda: float(os.getenv("BIDCRAFT_KB_RERANK_READ_TIMEOUT", "10"))
+    )
+    #: 单次请求的 JSON 体积上限（按 UTF-8 字节计）。
+    kb_rerank_max_request_bytes: int = field(
+        default_factory=lambda: int(os.getenv("BIDCRAFT_KB_RERANK_MAX_REQUEST_BYTES", "1048576"))
+    )
     #: 上传包解压后允许的最大体积（按 ZIP 目录里的 file_size 求和）。
     max_uncompressed_upload_bytes: int = field(
         default_factory=lambda: int(
@@ -532,6 +557,16 @@ class Settings:
         self.kb_vector_batch = max(1, min(64, self.kb_vector_batch))
         self.kb_rerank_candidates = max(1, min(200, self.kb_rerank_candidates))
         self.kb_rerank_top_n = max(0, min(100, self.kb_rerank_top_n))
+        self.kb_rerank_max_chars_per_doc = max(1, min(20000, self.kb_rerank_max_chars_per_doc))
+        self.kb_rerank_max_total_chars = max(
+            self.kb_rerank_max_chars_per_doc,
+            min(200000, self.kb_rerank_max_total_chars),
+        )
+        self.kb_rerank_max_batch_candidates = max(1, min(200, self.kb_rerank_max_batch_candidates))
+        self.kb_rerank_max_concurrency = max(1, min(16, self.kb_rerank_max_concurrency))
+        self.kb_rerank_connect_timeout = max(0.1, min(60.0, self.kb_rerank_connect_timeout))
+        self.kb_rerank_read_timeout = max(0.1, min(120.0, self.kb_rerank_read_timeout))
+        self.kb_rerank_max_request_bytes = max(1024, min(16 * 1024 * 1024, self.kb_rerank_max_request_bytes))
         # 解析/解压保护一律至少为 1：非法或 0 值不能变成「无限制」。
         self.max_uncompressed_upload_bytes = max(1, int(self.max_uncompressed_upload_bytes))
         self.max_parsed_chars = max(1, int(self.max_parsed_chars))

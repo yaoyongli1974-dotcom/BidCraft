@@ -272,6 +272,19 @@ def test_model(model_id: str, request: Request) -> dict[str, Any]:
         return {"ok": ok, "message": message, "latency_ms": latency}
 
 
+@router.post("/admin/models/{model_id}/rerank-probe")
+def rerank_probe(model_id: str, request: Request) -> dict[str, Any]:
+    """重排模型专用推理探针：真实 query + documents，验证响应结构与排序方向。"""
+    require_super(request)
+    with session_scope() as db:
+        row = db.get(ModelConfig, model_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="模型不存在")
+        if row.kind != "rerank":
+            raise HTTPException(status_code=400, detail="仅重排模型支持推理探针")
+        return knowledge.probe_rerank_inference(db, model_id=row.id)
+
+
 @router.get("/admin/kbs")
 def list_kbs(request: Request, limit: int = 500, offset: int = 0) -> list[dict[str, Any]]:
     require_super(request)

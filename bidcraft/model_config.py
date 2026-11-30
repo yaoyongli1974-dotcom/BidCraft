@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import httpx
 from sqlalchemy import select
@@ -28,6 +28,8 @@ class Endpoint:
     source: str = "env"
     config_id: str = ""
     config_name: str = ""
+    #: rerank 专用输入预算/分数区间覆盖（来自管理端 options）。
+    model_options: dict = field(default_factory=dict)
 
     @property
     def model_configured(self) -> bool:
@@ -64,6 +66,7 @@ def endpoint_from_config(config: ModelConfig) -> Endpoint:
         source="database",
         config_id=config.id,
         config_name=config.name,
+        model_options=dict(config.options) if isinstance(config.options, dict) else {},
     )
 
 

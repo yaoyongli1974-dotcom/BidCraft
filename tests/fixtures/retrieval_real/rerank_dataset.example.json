@@ -1,0 +1,66 @@
+{
+  "schema": 1,
+  "label": "真实脱敏招投标检索对比集（请将本示例替换为人工标注数据）",
+  "version": "1.0.0",
+  "source": "user-provided",
+  "synthetic": true,
+  "_notice": "示例数据：替换真实数据后删除 synthetic 字段与 _notice； documents[].sha256 必须按 text 重算。",
+  "documents": [
+    {
+      "id": "ZB-REAL-0",
+      "text": "招标公告 真实脱敏招标文件片段 0：阻燃线缆、投标截止、评分办法",
+      "category": "招标公告",
+      "sha256": "a48d73c445f28266c6c3fda2b2bea614a564c0e90fba7a29afd48fa0abeee7c4"
+    },
+    {
+      "id": "ZB-REAL-1",
+      "text": "资格要求 真实脱敏招标文件片段 1：阻燃线缆、投标截止、评分办法",
+      "category": "资格要求",
+      "sha256": "c7765aaa1dd4f39ac52e9cb289247780a60fdb269909cdd43a845ed27f7d5131"
+    },
+    {
+      "id": "ZB-REAL-2",
+      "text": "技术规格 真实脱敏招标文件片段 2：阻燃线缆、投标截止、评分办法",
+      "category": "技术规格",
+      "sha256": "db8a498f1341b88fb8cb561a75d81b99eb9b60b1acceac7c159d4459182def15"
+    },
+    {
+      "id": "ZB-REAL-3",
+      "text": "商务条款 真实脱敏招标文件片段 3：阻燃线缆、投标截止、评分办法",
+      "category": "商务条款",
+      "sha256": "ce24278912ddb77c41df29934400c6ac3dfde105f1c9eabfd0c1529768ad9d3c"
+    },
+    {
+      "id": "ZB-REAL-4",
+      "text": "评标办法 真实脱敏招标文件片段 4：阻燃线缆、投标截止、评分办法",
+      "category": "评标办法",
+      "sha256": "96ddbe013dc9a5175f12fb3a41f73d231e8555e2ba2817cd43c7201be044b5e7"
+    },
+    {
+      "id": "ZB-REAL-5",
+      "text": "工程量清单 真实脱敏招标文件片段 5：阻燃线缆、投标截止、评分办法",
+      "category": "工程量清单",
+      "sha256": "d1740e75e5ef0a599f3f7dcd1befef27604d01054c7e8cd2ef2a64f6733a30e9"
+    }
+  ],
+  "queries": [
+    {
+      "id": "q-technical-001",
+      "text": "阻燃线缆技术指标",
+      "category": "技术规格",
+      "qrels": [
+        "ZB-REAL-2"
+      ],
+      "annotated_by": "人工标注责任人"
+    },
+    {
+      "id": "q-scoring-001",
+      "text": "综合评分法分值",
+      "category": "评标办法",
+      "qrels": [
+        "ZB-REAL-4"
+      ],
+      "annotated_by": "人工标注责任人"
+    }
+  ]
+}

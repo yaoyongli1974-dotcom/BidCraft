@@ -12,10 +12,12 @@ Retrieved passages are advisory context only; ledger facts always win.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import math
 import mimetypes
 import re
+import threading
 import time
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
@@ -26,13 +28,19 @@ from sqlalchemy import and_, delete, func, or_, select
 
 from . import clock
 from .config import settings
-from .model_config import api_base, resolve_embedding_endpoint, resolve_rerank_endpoint
+from .model_config import (
+    api_base,
+    endpoint_from_config,
+    resolve_embedding_endpoint,
+    resolve_rerank_endpoint,
+)
 from .models import (
     KbAssetDuplicateGroup,
     KbAssetDuplicateMember,
     KbChunk,
     KbDocument,
     KnowledgeBase,
+    ModelConfig,
     utcnow,
 )
 from .security import decrypt_secret
@@ -52,6 +60,25 @@ MAX_QUERY_TOKENS = 32
 # RRF 常数与“库内归一化分”的权重：跨库 score 不可直接比较，只比较名次。
 RRF_K = 60
 RRF_NORMALIZED_WEIGHT = 0.25
+
+# Reranker 的稳定回退分类：只进诊断，不带异常堆栈/凭据/文档内容。
+RERANK_REASONS = (
+    "disabled",
+    "offline",
+    "not_configured",
+    "no_candidates",
+    "budget_exceeded",
+    "timeout",
+    "connection_error",
+    "http_error",
+    "invalid_response",
+    "duplicate_index",
+    "out_of_range_index",
+    "invalid_score",
+    "missing_candidates",
+    "unexpected_ordering",
+    "internal_error",
+)
 
 _CJK = re.compile(r"[\u3400-\u9fff]+")
 _WORD = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.+-]*")
@@ -763,6 +790,253 @@ def rerank_hybrid(
     return ranked[: max(0, int(limit))]
 
 
+class _RerankFailure(RuntimeError):
+    """Internal failure carrying a stable, user-safe diagnostic reason."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class _RerankBatch:
+    indices: tuple[int, ...]
+    documents: tuple[str, ...]
+
+
+_rerank_gate: threading.BoundedSemaphore | None = None
+_rerank_gate_limit = 0
+_rerank_gate_lock = threading.Lock()
+
+
+def _bounded_int(value, default: int, low: int, high: int) -> int:
+    try:
+        result = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return max(low, min(high, result))
+
+
+def _bounded_float(value, default: float, low: float, high: float) -> float:
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(result):
+        return default
+    return max(low, min(high, result))
+
+
+def _rerank_semaphore() -> threading.BoundedSemaphore:
+    """Process-wide gate so concurrent requests cannot flood the model service."""
+
+    global _rerank_gate, _rerank_gate_limit
+    limit = _bounded_int(getattr(settings, "kb_rerank_max_concurrency", 2), 2, 1, 16)
+    with _rerank_gate_lock:
+        if _rerank_gate is None or _rerank_gate_limit != limit:
+            _rerank_gate = threading.BoundedSemaphore(limit)
+            _rerank_gate_limit = limit
+        return _rerank_gate
+
+
+def rerank_diagnostics(
+    *,
+    enabled: bool = False,
+    model: str = "",
+    attempted: bool = False,
+    succeeded: bool = False,
+    fallback: bool = True,
+    reason: str = "",
+    candidates: int = 0,
+    latency_ms: int = 0,
+    truncated: int = 0,
+) -> dict:
+    """Reranker-only diagnostics; never contains credentials or document text."""
+
+    reason = reason if reason in RERANK_REASONS else "internal_error"
+    return {
+        "reranker_enabled": bool(enabled),
+        "reranker_model": str(model or ""),
+        "reranker_attempted": bool(attempted),
+        "reranker_succeeded": bool(succeeded),
+        "reranker_fallback": bool(fallback),
+        "reranker_fallback_reason": reason,
+        "candidate_count": int(candidates),
+        "reranker_latency_ms": int(latency_ms),
+        "truncated_candidate_count": int(truncated),
+    }
+
+
+def _utf8_safe(text: str) -> str:
+    """Drop lone surrogates so payloads always encode as clean UTF-8."""
+
+    return text.encode("utf-8", "ignore").decode("utf-8")
+
+
+def _truncate_rerank_text(text: str, heading: str, query: str, limit: int) -> tuple[str, bool]:
+    """Keep title + head + query-relevant window + tail within ``limit`` chars.
+
+    Slicing works on Unicode code points, so multi-byte Chinese/emoji text is
+    never cut mid-codepoint. The heading is always preserved when it fits, and
+    no candidate is dropped merely because it is long.
+    """
+
+    original = _utf8_safe(text or "")
+    safe_limit = max(16, int(limit))
+    prefix = _utf8_safe(heading.strip()) + "\n" if heading and heading.strip() else ""
+    if len(original) + len(prefix) <= safe_limit:
+        return _utf8_safe(prefix + original), False
+    room = safe_limit - len(prefix) - 1
+    if room < 8:
+        return _utf8_safe((prefix + original)[:safe_limit]), True
+    head_size = max(1, min(room // 3, 256))
+    tail_size = max(1, min(room // 5, 128))
+    middle_budget = max(1, room - head_size - tail_size - 1)
+    found = [original.find(token) for token in tokens_for(query) if token]
+    hits = [position for position in found if position >= 0]
+    if hits:
+        start = max(head_size, min(hits) - middle_budget // 2)
+        start = min(start, max(head_size, len(original) - middle_budget))
+    else:
+        start = head_size
+    middle = original[start : start + middle_budget]
+    result = prefix + original[:head_size] + "…" + middle + "…" + original[-tail_size:]
+    if len(result) > safe_limit:
+        result = result[: safe_limit - 1] + "…"
+    return _utf8_safe(result), True
+
+
+def _rerank_payload_size(query: str, documents: tuple[str, ...] | list[str], model: str) -> int:
+    payload = {
+        "model": model,
+        "query": query,
+        "documents": list(documents),
+        "top_n": len(documents),
+    }
+    return len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
+
+def _plan_rerank_batches(items, query: str, model: str, options: dict) -> tuple[list[_RerankBatch], int]:
+    """Greedy batching under count/char/byte budgets; every candidate is kept."""
+
+    default_doc = _bounded_int(getattr(settings, "kb_rerank_max_chars_per_doc", 1200), 1200, 1, 20000)
+    default_total = _bounded_int(getattr(settings, "kb_rerank_max_total_chars", 6000), 6000, 1, 200000)
+    default_count = _bounded_int(getattr(settings, "kb_rerank_max_batch_candidates", 8), 8, 1, 200)
+    default_bytes = _bounded_int(
+        getattr(settings, "kb_rerank_max_request_bytes", 1024 * 1024),
+        1024 * 1024,
+        1024,
+        16 * 1024 * 1024,
+    )
+    max_doc = min(
+        _bounded_int(options.get("max_chars_per_candidate"), default_doc, 1, 20000),
+        default_total,
+    )
+    max_total = _bounded_int(options.get("max_total_chars"), default_total, 1, 200000)
+    max_count = _bounded_int(options.get("max_batch_candidates"), default_count, 1, 200)
+    max_bytes = _bounded_int(options.get("max_request_bytes"), default_bytes, 1024, 16 * 1024 * 1024)
+    batches: list[_RerankBatch] = []
+    indices: list[int] = []
+    documents: list[str] = []
+    chars = 0
+    truncated = 0
+    for index, item in enumerate(items):
+        document, was_truncated = _truncate_rerank_text(item.text, item.heading, query, max_doc)
+        truncated += int(was_truncated)
+        if not indices and _rerank_payload_size(query, [document], model) > max_bytes:
+            raise _RerankFailure("budget_exceeded")
+        if indices and (
+            len(indices) + 1 > max_count
+            or chars + len(document) > max_total
+            or _rerank_payload_size(query, documents + [document], model) > max_bytes
+        ):
+            batches.append(_RerankBatch(tuple(indices), tuple(documents)))
+            indices, documents, chars = [], [], 0
+        indices.append(index)
+        documents.append(document)
+        chars += len(document)
+    if indices:
+        batches.append(_RerankBatch(tuple(indices), tuple(documents)))
+    return batches, truncated
+
+
+def _rerank_timeout(endpoint) -> httpx.Timeout:
+    connect = _bounded_float(getattr(settings, "kb_rerank_connect_timeout", 3.0), 3.0, 0.1, 60.0)
+    default_read = _bounded_float(getattr(settings, "kb_rerank_read_timeout", 10.0), 10.0, 0.1, 120.0)
+    configured = _bounded_float(getattr(endpoint, "model_timeout", 0), default_read, 0.1, 180.0)
+    read = min(default_read, configured)
+    return httpx.Timeout(connect=connect, read=read, write=connect, pool=connect)
+
+
+def _rerank_headers(endpoint) -> dict[str, str]:
+    headers = {"Content-Type": "application/json"}
+    if endpoint.model_api_key:
+        headers["Authorization"] = f"Bearer {endpoint.model_api_key}"
+    return headers
+
+
+def _post_rerank_batch(base, headers, model, query, documents, timeout) -> dict:
+    payload = {
+        "model": model,
+        "query": query,
+        "documents": list(documents),
+        "top_n": len(documents),
+    }
+    with _rerank_semaphore():
+        response = httpx.post(
+            f"{base}/rerank",
+            headers=headers,
+            json=payload,
+            timeout=timeout,
+        )
+    response.raise_for_status()
+    _check_response_size(response, label="重排接口")
+    return response.json()
+
+
+def _parse_rerank_scores(payload, expected: int, *, score_min: float = 0.0, score_max: float = 1.0) -> dict[int, float]:
+    """Strict all-or-nothing validation of a rerank response."""
+
+    if not isinstance(payload, dict):
+        raise _RerankFailure("invalid_response")
+    raw = payload.get("results") if "results" in payload else payload.get("data")
+    if not isinstance(raw, list) or not raw:
+        raise _RerankFailure("invalid_response")
+    scores: dict[int, float] = {}
+    for entry in raw:
+        if not isinstance(entry, dict):
+            raise _RerankFailure("invalid_response")
+        index = entry.get("index")
+        if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < expected:
+            raise _RerankFailure("out_of_range_index")
+        if index in scores:
+            raise _RerankFailure("duplicate_index")
+        value = entry.get("relevance_score", entry.get("score"))
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+            raise _RerankFailure("invalid_score")
+        score = float(value)
+        if not score_min <= score <= score_max:
+            raise _RerankFailure("invalid_score")
+        scores[index] = score
+    if len(scores) != expected:
+        raise _RerankFailure("missing_candidates")
+    return scores
+
+
+def _classify_rerank_error(exc: BaseException) -> str:
+    if isinstance(exc, _RerankFailure):
+        return exc.reason
+    if isinstance(exc, httpx.TimeoutException):
+        return "timeout"
+    if isinstance(exc, httpx.HTTPStatusError):
+        return "http_error"
+    if isinstance(exc, (httpx.HTTPError, OSError)):
+        return "connection_error"
+    if isinstance(exc, (ValueError, KnowledgeError)):
+        return "invalid_response"
+    return "internal_error"
+
+
 def rerank_with_model(
     db,
     query: str,
@@ -770,92 +1044,210 @@ def rerank_with_model(
     *,
     top_n: int,
     endpoint=None,
+    diagnostics: dict | None = None,
 ) -> list[Passage]:
-    """Layer 2: cross-encoder rerank of layer-1 candidates (best-effort).
+    """Layer 2: strict cross-encoder rerank of layer-1 candidates.
 
-    Never raises: an unconfigured/offline/failing/malformed endpoint simply
-    returns the layer-1 order truncated to ``top_n``. Model scores are written
-    to ``rerank_score`` (the final-stage score) while the algorithm score is
-    preserved in ``score_components['algo_rerank']`` for diagnostics.
+    Every failure (unconfigured/offline/timeout/malformed/partial/invalid
+    score) falls back to the untouched layer-1 order — partial model scores
+    never enter the final ranking. ``rerank_score`` holds the model score and
+    ``score_components['algo_rerank']`` preserves the algorithm score.
+    Passing ``diagnostics`` fills the nine field-level reranker diagnostics;
+    it never contains credentials or document text.
     """
 
     items = list(passages)
     final_n = max(0, int(top_n)) or len(items)
+
+    def finish(result: list[Passage], report: dict) -> list[Passage]:
+        if diagnostics is not None:
+            diagnostics.clear()
+            diagnostics.update(report)
+        return result
+
     if not items:
-        return []
+        return finish([], rerank_diagnostics())
     if endpoint is None:
         try:
             endpoint = resolve_rerank_endpoint(db)
         except Exception:  # noqa: BLE001 - 解析失败即回退，不影响召回
             logger.debug("解析重排模型失败，回退算法排序", exc_info=True)
             endpoint = None
-    if endpoint is None or not endpoint.model_configured:
-        return items[:final_n]
-
+    if endpoint is None or not getattr(endpoint, "model_configured", False):
+        return finish(items[:final_n], rerank_diagnostics(reason="not_configured", candidates=len(items)))
+    if settings.offline:
+        return finish(items[:final_n], rerank_diagnostics(reason="offline", candidates=len(items)))
+    if not settings.kb_rerank_enabled:
+        return finish(items[:final_n], rerank_diagnostics(reason="disabled", candidates=len(items)))
     base = api_base(endpoint.model_base_url)
     if not base:
-        return items[:final_n]
-    headers = {"Content-Type": "application/json"}
-    if endpoint.model_api_key:
-        headers["Authorization"] = f"Bearer {endpoint.model_api_key}"
-    payload = {
-        "model": endpoint.model_name,
-        "query": query,
-        "documents": [item.text for item in items],
-        "top_n": len(items),
-    }
+        return finish(items[:final_n], rerank_diagnostics(reason="not_configured", candidates=len(items)))
+
+    report = rerank_diagnostics(enabled=True, model=endpoint.model_name, candidates=len(items))
+    started = time.monotonic()
+    report["reranker_attempted"] = True
     try:
-        response = httpx.post(
-            f"{base}/rerank",
-            headers=headers,
-            json=payload,
-            timeout=endpoint.model_timeout or TIMEOUT,
+        options = getattr(endpoint, "model_options", None)
+        options = options if isinstance(options, dict) else {}
+        batches, truncated = _plan_rerank_batches(items, query, endpoint.model_name, options)
+        report["truncated_candidate_count"] = truncated
+        if not batches:
+            raise _RerankFailure("no_candidates")
+        score_min = _bounded_float(options.get("score_min", 0.0), 0.0, -1e9, 1e9)
+        score_max = _bounded_float(options.get("score_max", 1.0), 1.0, -1e9, 1e9)
+        if score_max <= score_min:
+            score_min, score_max = 0.0, 1.0
+        headers = _rerank_headers(endpoint)
+        scores_by_index: dict[int, float] = {}
+        for batch in batches:
+            payload = _post_rerank_batch(
+                base, headers, endpoint.model_name, query, batch.documents, _rerank_timeout(endpoint)
+            )
+            parsed = _parse_rerank_scores(
+                payload, len(batch.documents), score_min=score_min, score_max=score_max
+            )
+            for local_index, score in parsed.items():
+                global_index = batch.indices[local_index]
+                if global_index in scores_by_index:
+                    raise _RerankFailure("duplicate_index")
+                scores_by_index[global_index] = score
+        ranked = []
+        for index, item in enumerate(items):
+            score = scores_by_index.get(index)
+            if score is None:
+                raise _RerankFailure("missing_candidates")
+            patched = replace(
+                item,
+                rerank_score=round(score, 6),
+                score_components={
+                    **item.score_components,
+                    "algo_rerank": round(float(item.rerank_score or 0.0), 6),
+                },
+            )
+            ranked.append((score, index, patched))
+        ranked.sort(key=lambda triple: (-triple[0], triple[1]))
+        result = [item for _, _, item in ranked][:final_n]
+        report.update(
+            reranker_succeeded=True,
+            reranker_fallback=False,
+            reranker_fallback_reason="",
+            reranker_latency_ms=_elapsed(started),
         )
-        response.raise_for_status()
-        _check_response_size(response, label="重排接口")
-        data = response.json()
-    except (httpx.HTTPError, ValueError, KnowledgeError) as exc:
-        logger.debug("模型重排失败，回退算法排序：%s", exc)
-        return items[:final_n]
-
-    raw = data.get("results", data.get("data")) if isinstance(data, dict) else None
-    if not isinstance(raw, list) or not raw:
-        logger.debug("模型重排返回格式异常，回退算法排序")
-        return items[:final_n]
-    scores: dict[int, float] = {}
-    for entry in raw:
-        if not isinstance(entry, dict):
-            continue
-        index = entry.get("index")
-        value = entry.get("relevance_score", entry.get("score"))
-        if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(items):
-            continue
-        try:
-            scores[index] = float(value)
-        except (TypeError, ValueError):
-            continue
-    if not scores:
-        logger.debug("模型重排未返回有效分数，回退算法排序")
-        return items[:final_n]
-
-    ranked = []
-    for index, item in enumerate(items):
-        if index not in scores:
-            # Unscored candidates are pushed to the tail rather than compared
-            # against model scores on a different scale.
-            ranked.append((float("-inf"), index, item))
-            continue
-        patched = replace(
-            item,
-            rerank_score=round(scores[index], 6),
-            score_components={
-                **item.score_components,
-                "algo_rerank": round(float(item.rerank_score or 0.0), 6),
-            },
+        return finish(result, report)
+    except Exception as exc:  # noqa: BLE001 - 任何异常都安全回退算法排序
+        reason = _classify_rerank_error(exc)
+        if reason == "internal_error":
+            logger.debug("模型重排内部异常，回退算法排序", exc_info=True)
+        else:
+            logger.debug("模型重排失败，回退算法排序：%s", reason)
+        report.update(
+            reranker_succeeded=False,
+            reranker_fallback=True,
+            reranker_fallback_reason=reason,
+            reranker_latency_ms=_elapsed(started),
         )
-        ranked.append((scores[index], index, patched))
-    ranked.sort(key=lambda triple: (-triple[0], triple[1]))
-    return [item for _, _, item in ranked][:final_n]
+        return finish(items[:final_n], report)
+
+
+PROBE_QUERY = "阻燃线缆技术规范"
+PROBE_DOCUMENTS = ("阻燃线缆技术规范与施工要求", "项目会议安排与人员分工")
+
+
+def probe_rerank_inference(
+    db,
+    *,
+    model_id: str | None = None,
+    query: str = PROBE_QUERY,
+    documents: list[str] | None = None,
+) -> dict:
+    """Dedicated real-inference health probe for a rerank model.
+
+    Unlike ``test_model``'s connectivity check, this posts a query with two
+    documents, validates index/score structure and confirms the score direction
+    (the document containing the query must score higher). The report contains
+    no credentials, no document text and no exception stack traces.
+    """
+
+    report = {
+        "ok": False,
+        "mode": "real_inference",
+        "model": "",
+        "model_id": str(model_id or ""),
+        "latency_ms": 0,
+        "candidate_count": 0,
+        "returned_count": 0,
+        "ordering_confirmed": False,
+        "failure_reason": "not_configured",
+    }
+    if settings.offline:
+        report["failure_reason"] = "offline"
+        return report
+    try:
+        if model_id:
+            row = db.scalar(
+                select(ModelConfig).where(ModelConfig.id == model_id, ModelConfig.kind == "rerank")
+            )
+        else:
+            row = db.scalar(
+                select(ModelConfig)
+                .where(
+                    ModelConfig.kind == "rerank",
+                    ModelConfig.enabled.is_(True),
+                    ModelConfig.is_default.is_(True),
+                )
+                .order_by(ModelConfig.updated_at.desc())
+            )
+            if row is None:
+                row = db.scalar(
+                    select(ModelConfig)
+                    .where(ModelConfig.kind == "rerank", ModelConfig.enabled.is_(True))
+                    .order_by(ModelConfig.updated_at.desc())
+                )
+        if row is None or not row.base_url or not row.model:
+            return report
+        endpoint = endpoint_from_config(row)
+        report["model_id"] = row.id
+    except Exception:  # noqa: BLE001 - 探针只上报分类，不抛内部异常
+        logger.debug("解析重排探针模型失败", exc_info=True)
+        return report
+    base = api_base(endpoint.model_base_url)
+    if not endpoint.model_configured or not base:
+        return report
+    max_doc = _bounded_int(getattr(settings, "kb_rerank_max_chars_per_doc", 1200), 1200, 1, 20000)
+    docs = [_utf8_safe(str(item))[:max_doc] for item in list(documents or PROBE_DOCUMENTS)[:8]]
+    if len(docs) < 2:
+        report["failure_reason"] = "invalid_response"
+        return report
+    report.update(model=endpoint.model_name, candidate_count=len(docs))
+    started = time.monotonic()
+    try:
+        payload = _post_rerank_batch(
+            base, _rerank_headers(endpoint), endpoint.model_name, query, docs, _rerank_timeout(endpoint)
+        )
+        scores = _parse_rerank_scores(payload, len(docs))
+        if not (scores[0] > scores[1]):
+            report.update(
+                failure_reason="unexpected_ordering",
+                returned_count=len(scores),
+                latency_ms=_elapsed(started),
+            )
+            return report
+        report.update(
+            ok=True,
+            returned_count=len(scores),
+            ordering_confirmed=True,
+            failure_reason="",
+            latency_ms=_elapsed(started),
+        )
+        return report
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("重排推理探针失败", exc_info=True)
+        report.update(
+            failure_reason=_classify_rerank_error(exc),
+            returned_count=0,
+            latency_ms=_elapsed(started),
+        )
+        return report
 
 
 def embed_texts(endpoint, texts: list[str]) -> list[list[float]]:
@@ -1355,6 +1747,7 @@ def search(
         "searched": [],
         "skipped": [],
         "failed": [],
+        "rerank": rerank_diagnostics(),
     }
     if not (query or "").strip():
         return SearchResult([], diagnostics=diagnostics) if with_diagnostics else []
@@ -1362,13 +1755,23 @@ def search(
     # Layer 2 is optional and best-effort: when no rerank model is configured
     # (or offline mode is on) we retrieve exactly as before, so behaviour is
     # byte-for-byte identical to the single-stage path.
+    rerank_enabled = bool(settings.kb_rerank_enabled)
     rerank_endpoint = None
-    if settings.kb_rerank_enabled and not settings.offline:
+    if rerank_enabled and not settings.offline:
         try:
             rerank_endpoint = resolve_rerank_endpoint(db)
         except Exception:  # noqa: BLE001 - 解析失败按未配置处理
             logger.debug("解析重排模型失败，跳过模型精排", exc_info=True)
     rerank_active = rerank_endpoint is not None
+    if not rerank_active:
+        reason = (
+            "disabled"
+            if not rerank_enabled
+            else "offline"
+            if settings.offline
+            else "not_configured"
+        )
+        diagnostics["rerank"] = rerank_diagnostics(reason=reason)
     # Fetch a larger layer-1 pool so the cross-encoder has real candidates to
     # choose from (funnel: 2000 → candidates → limit).
     candidate_limit = max(limit, settings.kb_rerank_candidates) if rerank_active else limit
@@ -1437,6 +1840,8 @@ def search(
         )
         passages.extend(found)
     ranked = rerank_hybrid(passages, limit=candidate_limit)
+    if not rerank_active:
+        diagnostics["rerank"]["candidate_count"] = len(ranked)
     if rerank_active:
         cap = settings.kb_rerank_top_n
         top_n = min(limit, cap) if cap else limit
@@ -1445,9 +1850,16 @@ def search(
             "candidates": len(ranked),
             "top_n": top_n,
         }
+        details: dict = {}
         ranked = rerank_with_model(
-            db, query, ranked, top_n=top_n, endpoint=rerank_endpoint
+            db,
+            query,
+            ranked,
+            top_n=top_n,
+            endpoint=rerank_endpoint,
+            diagnostics=details,
         )
+        diagnostics["rerank"].update(details)
     if with_diagnostics:
         return SearchResult(ranked, diagnostics=diagnostics)
     return ranked

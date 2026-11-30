@@ -33,6 +33,18 @@
 
 零分母（无 qrels、无 passage、无诊断）时对应指标为 `None`，不是 `0.0`。
 
+## A/B/C 三模式对比（v0.34.8）
+
+- 复制 `rerank_dataset.example.json` 为 `rerank_benchmark.json`（不要提交），
+  删除 `synthetic` 标记，按真实脱敏文本重算每个 `documents[].sha256`。
+- `queries[].qrels` 必须是人工标注的相关文档 ID，并填写 `annotated_by`；
+  `documents[].category` 与 `queries[].category` 取六类招投标语料之一。
+- 运行 `uv run --frozen python scripts/rerank_benchmark.py --dataset-root tests/fixtures/retrieval_real`：
+  模式 A 纯关键词、B 向量+关键词、C 融合+Reranker；输出 Recall@5/10、MRR@10、
+  NDCG@10、平均/P95 耗时与真实诊断的成功/回退率。
+- 未提供数据集、未配置独立重排端点或离线时，对应模式状态为 `NOT VERIFIED`、
+  指标全为 `null`；不得用模拟分数冒充效果。
+
 ## 安全要求
 
 - 真实检索日志/文件名不得含公司全称、联系人、手机号、邮箱等敏感信息，需脱敏。

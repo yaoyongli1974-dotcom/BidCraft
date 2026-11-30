@@ -2,6 +2,10 @@
 
 按版本倒序。对外口径以 `docs/release-notes/` 下对应文件为准；本文件是仓库内的简明索引。
 
+## v0.34.8 (2026-11-30)
+
+Reranker 真实推理闭环与异常分数安全隔离：新增专用推理探针 `POST /admin/models/{id}/rerank-probe`（真实 query + 两篇文档，校验结构/候选数/index/分数区间/排序方向，不含凭据或文档正文）；严格拒绝 NaN/Inf/非数值/越界或重复 index/缺失候选/非法响应，任何异常整批回退算法排序并保留算法分与模型分；长文本按 Unicode 字符与请求字节预算截断、分批、限并发、分离连接/读取超时；诊断固定九字段与稳定回退原因；新增可重复的 A/B/C 三模式对比脚本，缺真实语料/独立重排端点时明确 `NOT VERIFIED`。详见 `docs/release-notes/v0.34.8.md` 与 `docs/development/BIDCRAFT_V0348_RERANK_INFERENCE_HARDENING_REPORT.md`。
+
 ## v0.34.7 (2026-11-30)
 
 知识库检索新增可选的模型级重排（rerank）作为第二级：管理端可配置/测试 `rerank` 模型，检索先在原有算法级重排（混合召回 + RRF + 新鲜度/就绪度）之上扩大候选集，再调用 `POST {Base URL}/rerank` 按 query 相关性精排并截断；模型分记为 `rerank_score`，算法分保留在 `score_components.algo_rerank`。未配置、离线、调用失败或响应异常一律回退算法排序，不阻断生成。`BIDCRAFT_KB_RERANK` / `_CANDIDATES` / `_TOP_N` 控制开关、候选数与保留条数；新增 11 个测试，知识库/管理端回归、Ruff、前端 lint/test/build 均通过。详见 `docs/release-notes/v0.34.7.md`。

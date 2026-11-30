@@ -91,6 +91,11 @@ bidcraft reset-password admin
   `POST /chat/completions`，向量模型回退到 `POST /embeddings`，重排模型回退到最小
   `POST /rerank`（1 篇文档、query 为测试串，不产生实际检索费用）。
 - Ollama：请求 `GET {Base URL}/api/tags`。
+- 重排模型另有**专用推理探针** `POST /admin/models/{id}/rerank-probe`（仅超管）：
+  发送固定 query 与两篇文档，校验响应结构、候选数、index、分数区间与排序方向，
+  返回模型名、耗时、成功/失败原因；它与只验证连通性的“测试”按钮不同，报告不含密钥、
+  文档正文或异常堆栈。失败原因使用稳定分类（如 `timeout` / `invalid_score` /
+  `unexpected_ordering`）。
 
 API Key 使用 `BIDCRAFT_HOME/secret.key` 加密。迁移或备份时必须同时保留
 `bidcraft.db` 与 `secret.key`，否则已保存的密钥无法解密。
@@ -114,10 +119,27 @@ API Key 使用 `BIDCRAFT_HOME/secret.key` 加密。迁移或备份时必须同�
   `BIDCRAFT_KB_RERANK_CANDIDATES`（默认 20，上限 200），由 rerank 端点按 query 相关性重排，
   最终保留 `BIDCRAFT_KB_RERANK_TOP_N`（默认 0，表示沿用调用方的 limit，上限 100）条；
   模型分记入诊断字段 `rerank_score`，算法分保留在 `score_components.algo_rerank`。
+  模型分数出现 NaN/Inf/非数值、index 重复或越界、候选缺失、重复返回项或非法响应时，
+  **整批回退**到算法排序，绝不把部分模型分混入结果。
+- 长文本按 Unicode 字符（中文多字节安全）截断：每候选保留标题、开头、query 命中窗口与结尾，
+  按批控制字符数/请求字节数，候选不足一批仍保留；连接/读取超时分开设置，并发受全局信号量限制。
+  检索诊断 `diagnostics.rerank` 固定九字段：
+  `reranker_enabled` / `reranker_model` / `reranker_attempted` / `reranker_succeeded` /
+  `reranker_fallback` / `reranker_fallback_reason` / `candidate_count` /
+  `reranker_latency_ms` / `truncated_candidate_count`。稳定原因分类不携带凭据、文档正文或堆栈。
 - 向量/重排相关环境变量：`BIDCRAFT_KB_VECTOR`（默认开）、`BIDCRAFT_KB_VECTOR_WEIGHT`（默认 0.6）、
   `BIDCRAFT_KB_VECTOR_MIN_SCORE`（默认 0.1）、`BIDCRAFT_KB_VECTOR_MAX_CHUNKS`（默认 4000，0 不限）、
   `BIDCRAFT_KB_VECTOR_BATCH`（默认 16）、`BIDCRAFT_KB_RERANK`（默认开，设 0 关闭模型级重排）、
-  `BIDCRAFT_KB_RERANK_CANDIDATES`（默认 20）、`BIDCRAFT_KB_RERANK_TOP_N`（默认 0）。
+  `BIDCRAFT_KB_RERANK_CANDIDATES`（默认 20）、`BIDCRAFT_KB_RERANK_TOP_N`（默认 0）、
+  `BIDCRAFT_KB_RERANK_MAX_CHARS_PER_DOC`（默认 1200）、
+  `BIDCRAFT_KB_RERANK_MAX_TOTAL_CHARS`（默认 6000）、
+  `BIDCRAFT_KB_RERANK_MAX_BATCH_CANDIDATES`（默认 8）、
+  `BIDCRAFT_KB_RERANK_MAX_CONCURRENCY`（默认 2）、
+  `BIDCRAFT_KB_RERANK_CONNECT_TIMEOUT`（默认 3 秒）、
+  `BIDCRAFT_KB_RERANK_READ_TIMEOUT`（默认 10 秒）、
+  `BIDCRAFT_KB_RERANK_MAX_REQUEST_BYTES`（默认 1 MiB）。
+  单模型 `options` 可覆盖 `max_chars_per_candidate` / `max_total_chars` /
+  `max_batch_candidates` / `max_request_bytes` / `score_min` / `score_max`。
 - 修改目录后需重新建索引，旧片段会自动清除。
 
 ### 第三方 API
