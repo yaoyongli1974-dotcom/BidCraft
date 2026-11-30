@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -520,8 +521,14 @@ def validate_documents(manifest: dict[str, Any], *, docs_root: Path | None = Non
 
 def validate(manifest: dict[str, Any], *, repo: Path | None = None,
              docs_root: Path | None = None, artifacts_root: Path | None = None,
-             junit_root: Path | None = None) -> tuple[list[str], list[str], str]:
-    """统一入口；返回 (errors, incomplete, derived_decision)。"""
+             junit_root: Path | None = None, cloud_remote: Any = None
+             ) -> tuple[list[str], list[str], str]:
+    """统一入口；返回 (errors, incomplete, derived_decision)。
+
+    ``cloud_remote`` 是调用方重新从 GitHub API 获取的 CloudEvidence；仅当
+    Manifest 声明 ``cloud_evidence``（v1 schema）时参与校验。未声明的旧
+    Manifest 走原有本地校验路径，保持向后兼容。
+    """
 
     errors = validate_schema(manifest)
     if errors:
@@ -532,13 +539,33 @@ def validate(manifest: dict[str, Any], *, repo: Path | None = None,
     artifact_errors, artifact_incomplete = validate_artifacts(
         manifest, artifacts_root=artifacts_root
     )
+    cloud_errors: list[str] = []
+    cloud_incomplete: list[str] = []
+    if "cloud_evidence" in manifest:
+        import github_evidence as ge  # 延迟导入，避免与生成器形成循环依赖
+
+        if cloud_remote is None:
+            cloud_incomplete.append("cloud evidence was not independently re-verified")
+        elif not isinstance(cloud_remote, ge.CloudEvidence):
+            cloud_errors.append("cloud evidence remote object has invalid type")
+        else:
+            _, required_jobs_all = _effective_required(
+                manifest.get("required_jobs"), DEFAULT_REQUIRED_JOBS, "required_jobs")
+            _, required_suites_all = _effective_required(
+                manifest.get("required_suites"), DEFAULT_REQUIRED_SUITES, "required_suites")
+            cloud_errors, cloud_incomplete = ge.validate_cloud(
+                manifest, cloud_remote,
+                required_jobs=tuple(required_jobs_all),
+                required_suites=tuple(required_suites_all),
+            )
     declared = str(manifest.get("decision") or "")
     doc_errors, doc_incomplete = validate_documents(
         manifest, docs_root=docs_root, decision=declared
     )
-    errors += git_errors + ci_errors + test_errors + artifact_errors + doc_errors
+    errors += (git_errors + ci_errors + test_errors + artifact_errors + doc_errors
+               + cloud_errors)
     incomplete = (git_incomplete + ci_incomplete + test_incomplete
-                  + artifact_incomplete + doc_incomplete)
+                  + artifact_incomplete + doc_incomplete + cloud_incomplete)
     # PENDING / INCOMPLETE 表示证据尚未生成：这类缺口不能当作已验证的 FAIL，
     # 更不能当作 PASS；只有申报 PASS 时缺失证据才是硬性门禁失败。
     if declared in ("PENDING", "INCOMPLETE", "CONDITIONAL PASS"):
@@ -566,6 +593,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--artifacts-root", type=Path, default=None)
     parser.add_argument("--junit-root", type=Path, default=None)
     parser.add_argument("--output", type=Path, default=None)
+    parser.add_argument("--cloud-verify", action="store_true",
+                        help="independently re-fetch GitHub Run/Job/Artifact identity via API")
     args = parser.parse_args(argv)
     try:
         manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
@@ -575,9 +604,24 @@ def main(argv: list[str] | None = None) -> int:
     rc_root = args.manifest.resolve().parent
     artifacts_root = args.artifacts_root or rc_root
     junit_root = args.junit_root or artifacts_root
+    cloud_remote = None
+    if args.cloud_verify:
+        import github_evidence as ge
+
+        try:
+            cloud_remote = ge.collect_cloud_evidence(
+                repository=os.getenv("GITHUB_REPOSITORY", ""),
+                run_id=os.getenv("GITHUB_RUN_ID", ""),
+                token=os.getenv("GITHUB_TOKEN", ""),
+                run_attempt=os.getenv("GITHUB_RUN_ATTEMPT", ""),
+            )
+        except ge.GitHubEvidenceError as exc:
+            print(f"FAIL: cloud evidence unavailable: {exc}")
+            return 1
     errors, incomplete, derived = validate(
         manifest, repo=args.repo, docs_root=args.docs_root,
         artifacts_root=artifacts_root, junit_root=junit_root,
+        cloud_remote=cloud_remote,
     )
     checks = ARTIFACT_CHECKS
     lines = [

@@ -13,6 +13,8 @@ concurrency:
 
 permissions:
   contents: read
+  # v0.34.6：云端证据真实性需要只读 GitHub Actions API（Run/Job/Artifact/Workflow）。
+  actions: read
 
 jobs:
   python-lint:
@@ -1147,13 +1149,18 @@ jobs:
             --repo . \
             --output docs/development/rc/v0.34.5/release-evidence.json \
             --validation-output docs/development/rc/v0.34.5/artifacts/evidence-validation.md
-      - name: Generate RC reports from JUnit and validation
+      - name: Generate RC reports from JUnit and validation (diagnostic only)
+        # 诊断报告生成失败不得改变发布门禁结果；显式记录退出码，不使用 `|| true`。
         if: always()
         run: |
+          set +e
           uv run --frozen python scripts/generate_v0345_reports.py \
             --manifest docs/development/rc/v0.34.5/release-evidence.json \
             --docs-root docs/development/rc/v0.34.5 \
             --repo .
+          report_rc=$?
+          set -e
+          echo "diagnostic report generation exit code: ${report_rc}"
       - name: Upload release evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -1164,6 +1171,113 @@ jobs:
             docs/development/rc/v0.34.5/artifacts/evidence-validation.md
           if-no-files-found: error
           retention-days: 30
+
+  release-decision:
+    # v0.34.6：最终发布决策。必须由真实 GitHub Run / Job / Artifact 身份支撑；
+    # 本 job 不在 DEFAULT_REQUIRED_JOBS 中，避免自我引用，但所有必需 job 都是它的 needs。
+    name: release decision (cloud evidence, fail-closed)
+    needs:
+      - python-lint
+      - python-tests
+      - docker-image
+      - web
+      - postgres
+      - postgres-compat-matrix
+      - docx-render
+      - security-dependency-audit
+      - security-sast
+      - security-secret-scan
+      - reliability-tests
+      - long-running-reliability-smoke
+      - release-evidence-validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+      - name: Download JUnit artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: '*-junit'
+          path: /tmp/v0346-junit
+          merge-multiple: false
+      - name: Stage JUnit evidence into RC directory
+        run: |
+          STAGE="docs/development/rc/v0.34.5/artifacts/ci-download"
+          mkdir -p "$STAGE"
+          cp -R /tmp/v0346-junit/. "$STAGE/"
+          test -f "$STAGE/pytest-junit/pytest-results.xml"
+          test -f "$STAGE/postgres-junit/pg-results.xml"
+      - name: Finalize release decision from real GitHub evidence
+        env:
+          # Token 只用于 API 认证；不写入日志、Manifest 或 Artifact。
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+          GITHUB_SHA: ${{ github.sha }}
+          J_PYTHON_LINT: ${{ needs.python-lint.result }}
+          J_PYTHON_TESTS: ${{ needs.python-tests.result }}
+          J_DOCKER: ${{ needs.docker-image.result }}
+          J_WEB: ${{ needs.web.result }}
+          J_POSTGRES: ${{ needs.postgres.result }}
+          J_PG_COMPAT: ${{ needs.postgres-compat-matrix.result }}
+          J_DOCX: ${{ needs.docx-render.result }}
+          J_DEP_AUDIT: ${{ needs.security-dependency-audit.result }}
+          J_SAST: ${{ needs.security-sast.result }}
+          J_SECRET_SCAN: ${{ needs.security-secret-scan.result }}
+          J_RELIABILITY: ${{ needs.reliability-tests.result }}
+          J_SMOKE: ${{ needs.long-running-reliability-smoke.result }}
+        run: |
+          uv run --frozen python scripts/finalize_v0345_evidence.py \
+            --junit-dir docs/development/rc/v0.34.5/artifacts/ci-download \
+            --docs-root docs/development/rc/v0.34.5 \
+            --repo . \
+            --output docs/development/rc/v0.34.5/release-evidence.json \
+            --validation-output docs/development/rc/v0.34.5/artifacts/evidence-validation.md \
+            --mode cloud
+      - name: Independently re-verify GitHub Run / Job / Artifact identity
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          uv run --frozen python scripts/validate_release_evidence.py \
+            --manifest docs/development/rc/v0.34.5/release-evidence.json \
+            --docs-root docs/development/rc/v0.34.5 \
+            --repo . \
+            --cloud-verify
+      - name: Generate decision reports (diagnostic only)
+        if: always()
+        run: |
+          set +e
+          uv run --frozen python scripts/generate_v0345_reports.py \
+            --manifest docs/development/rc/v0.34.5/release-evidence.json \
+            --docs-root docs/development/rc/v0.34.5 \
+            --repo .
+          report_rc=$?
+          set -e
+          echo "diagnostic report generation exit code: ${report_rc}"
+      - name: Upload final release decision
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-decision-v0346
+          path: |
+            docs/development/rc/v0.34.5/release-evidence.json
+            docs/development/rc/v0.34.5/artifacts/evidence-validation.md
+            docs/development/rc/v0.34.5/09_RELEASE_DECISION.md
+          if-no-files-found: error
+          retention-days: 30
+
   ci-report:
     # v0.34.1 Phase 8 (GAP-08): 汇总 JUnit 产物与各作业结果，生成 CI_REPORT.md。
     name: report (CI_REPORT.md)
@@ -1182,6 +1296,7 @@ jobs:
       - reliability-tests
       - long-running-reliability-smoke
       - release-evidence-validation
+      - release-decision
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -1207,6 +1322,7 @@ jobs:
           J_RELIABILITY: ${{ needs.reliability-tests.result }}
           J_SMOKE: ${{ needs.long-running-reliability-smoke.result }}
           J_EVIDENCE: ${{ needs.release-evidence-validation.result }}
+          J_DECISION: ${{ needs.release-decision.result }}
         run: |
           python3 scripts/generate_ci_report.py \
             --suite "backend pytest=artifacts/pytest-junit/pytest-results.xml" \
@@ -1238,6 +1354,7 @@ jobs:
             --job "reliability-tests=$J_RELIABILITY" \
             --job "long-running-reliability-smoke=$J_SMOKE" \
             --job "release-evidence-validation=$J_EVIDENCE" \
+            --job "release-decision=$J_DECISION" \
             --output docs/development/rc/v0.34.5/CI_REPORT.md
           cat docs/development/rc/v0.34.5/CI_REPORT.md >> "$GITHUB_STEP_SUMMARY"
       - name: Verify CI report covers all required jobs
