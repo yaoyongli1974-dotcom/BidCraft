@@ -464,3 +464,74 @@ def test_early_api_failure_still_writes_diagnosable_fail_manifest(tmp_path, monk
     assert manifest.get("tag") == ve.TAG
     assert manifest.get("required_jobs") == list(ve.DEFAULT_REQUIRED_JOBS)
     assert any("finalization aborted" in e for e in manifest["finalization_errors"])
+
+
+def test_authoritative_pointer_and_versioned_evidence_after_cloud_pass(tmp_path, monkeypatch):
+    docs, _staged, output, _validation, args = _setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(ge, "http_json", _fake_github())
+    assert finalize.main(args) == 0
+    manifest = json.loads(output.read_text(encoding="utf-8"))
+    pointer = json.loads((docs / finalize.POINTER_FILE).read_text(encoding="utf-8"))
+    assert pointer["status"] == "PASS"
+    assert pointer["decision"] == "PASS"
+    assert pointer["evidence_id"] == manifest["evidence_id"]
+    assert pointer["release_commit"] == SHA
+    assert pointer["evidence_mode"] == "cloud"
+    versioned = docs / finalize.VERSIONED_DIR / manifest["evidence_id"]
+    assert (versioned / output.name).is_file()
+    assert (versioned / finalize.FINAL_DOC).is_file()
+    assert (versioned / _validation.name).is_file()
+    assert json.loads((versioned / output.name).read_text(encoding="utf-8"))["decision"] == "PASS"
+
+
+def test_stale_pass_pointer_is_invalidated_by_failed_run(tmp_path, monkeypatch):
+    docs, _staged, output, _validation, args = _setup(tmp_path, monkeypatch, old_pass=True)
+    pointer_path = docs / finalize.POINTER_FILE
+    pointer_path.write_text(json.dumps({
+        "schema": finalize.EVIDENCE_SCHEMA_VERSION, "status": "PASS",
+        "decision": "PASS", "evidence_id": "deadbeef", "evidence_mode": "cloud",
+        "release_commit": "f" * 40, "versioned_dir": "decisions/deadbeef",
+    }), encoding="utf-8")
+    monkeypatch.setattr(ge, "http_json", _fake_github(
+        jobs=_jobs(drop=["python (lint + static checks)"])))
+    assert finalize.main(args) != 0
+    pointer = json.loads(pointer_path.read_text(encoding="utf-8"))
+    assert pointer["status"] != "PASS"
+    assert json.loads(output.read_text(encoding="utf-8"))["decision"] != "PASS"
+
+
+def test_interrupted_commit_recovery_forces_fail_closed(tmp_path, monkeypatch):
+    docs, _staged, output, _validation, args = _setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(ge, "http_json", _fake_github())
+    pointer_path = docs / finalize.POINTER_FILE
+    pointer_path.write_text(json.dumps({
+        "schema": finalize.EVIDENCE_SCHEMA_VERSION, "status": "COMMITTING",
+        "decision": "PASS", "evidence_id": "cafebabe", "evidence_mode": "cloud",
+        "release_commit": SHA, "versioned_dir": "decisions/cafebabe",
+    }), encoding="utf-8")
+    assert finalize.main(args) != 0
+    pointer = json.loads(pointer_path.read_text(encoding="utf-8"))
+    assert pointer["status"] != "PASS"
+    assert any("recovery finalize required" in item
+               for item in json.loads(output.read_text(encoding="utf-8")).get(
+                   "finalization_errors", []))
+
+
+def test_local_pass_never_allows_production_release(tmp_path, monkeypatch):
+    docs, _staged, output, _validation, args = _setup(tmp_path, monkeypatch)
+    args = list(args)
+    args[args.index("--mode") + 1] = "local"
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    assert finalize.main(args) == 0
+    manifest = json.loads(output.read_text(encoding="utf-8"))
+    assert manifest["decision"] == "PASS"
+    assert manifest["evidence_mode"] == "local"
+    assert manifest["production_release_allowed"] is False
+    text = (docs / finalize.FINAL_DOC).read_text(encoding="utf-8")
+    assert "VERIFIED" not in text
+    assert "LOCAL" in text
+    errors, _incomplete, derived = ve.validate(
+        manifest, repo=tmp_path, docs_root=docs, artifacts_root=docs, junit_root=docs)
+    # 历史兼容：本地预检 PASS 仍是本地 PASS，但不得作为生产发布证据。
+    assert derived == "PASS"
+    assert not any("production_release_allowed" in item for item in errors)

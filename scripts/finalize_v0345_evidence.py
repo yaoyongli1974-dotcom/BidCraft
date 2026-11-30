@@ -73,6 +73,8 @@ MATRIX_JUNIT = {
 FINAL_DOC = "09_RELEASE_DECISION.md"
 MACHINE_SUFFIX = "\n## 最终发布状态（机器生成，禁止手工编辑）\n"
 LOCK_FILE = ".release-evidence.lock"
+POINTER_FILE = ".release-decision-pointer.json"
+VERSIONED_DIR = "decisions"
 EVIDENCE_SCHEMA_VERSION = "v1"
 
 
@@ -274,6 +276,47 @@ def _build_manifest(args, *, docs_root: Path, repo: Path, junit_dir: Path) -> di
     return manifest
 
 
+def _pointer_path(docs_root: Path) -> Path:
+    return docs_root / POINTER_FILE
+
+
+def _read_pointer(docs_root: Path) -> dict[str, Any]:
+    """读取单一权威状态指针；损坏或缺失时按未知处理（绝不视为 PASS）。"""
+
+    try:
+        data = json.loads(_pointer_path(docs_root).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"schema": EVIDENCE_SCHEMA_VERSION, "status": "UNKNOWN", "evidence_id": ""}
+    return data if isinstance(data, dict) else {"schema": EVIDENCE_SCHEMA_VERSION,
+                                                 "status": "UNKNOWN", "evidence_id": ""}
+
+
+def _write_pointer(docs_root: Path, *, status: str, evidence_id: str, mode: str,
+                   decision: str, commit: str, versioned_dir: str) -> None:
+    """原子覆盖唯一权威指针； COMMITTING 是“旧 PASS 已失效”的提交标记。"""
+
+    payload = {
+        "schema": EVIDENCE_SCHEMA_VERSION,
+        "status": status,
+        "evidence_id": evidence_id,
+        "evidence_mode": mode,
+        "decision": decision,
+        "release_commit": commit,
+        "versioned_dir": versioned_dir,
+        "committed_at": datetime.now(UTC).isoformat(),
+    }
+    atomic_io.atomic_write_text(
+        _pointer_path(docs_root), json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+
+
+def _versioned_targets(docs_root: Path, targets: dict[Path, str],
+                       evidence_id: str) -> dict[Path, str]:
+    """把本次完整候选文件集复制到版本化目录，供崩溃恢复与追溯。"""
+
+    versioned = docs_root / VERSIONED_DIR / evidence_id
+    return {versioned / path.name: text for path, text in targets.items()}
+
+
 def _stage_all(targets: dict[Path, str]) -> dict[Path, Path]:
     return {target: atomic_io.stage_text(target, text) for target, text in targets.items()}
 
@@ -299,6 +342,10 @@ def _finalize(args, *, docs_root: Path, repo: Path, junit_dir: Path) -> int:
     derived_report = "FAIL"
     checks = ve.ARTIFACT_CHECKS
     try:
+        # 单一权威指针：上一次提交被中断时，本次必须 fail-closed 并要求重跑恢复。
+        previous_pointer = _read_pointer(docs_root)
+        if previous_pointer.get("status") == "COMMITTING":
+            errors.append("previous atomic commit interrupted; recovery finalize required")
         cloud = _cloud_get() if args.mode == "cloud" else None
         if cloud is not None and cloud.head_sha.lower() != (
                 os.getenv("GITHUB_SHA", "") or cloud.head_sha).lower():
@@ -326,7 +373,7 @@ def _finalize(args, *, docs_root: Path, repo: Path, junit_dir: Path) -> int:
         )
         errors += e1
         incomplete += i1
-        phase1_ok = not e1 and not i1
+        phase1_ok = not errors and not incomplete
         manifest["decision"] = "PASS" if phase1_ok else "FAIL"
 
         # 阶段二：候选文档写入 staging 目录；云端模式重新读取一次 API 做独立复核。
@@ -377,12 +424,33 @@ def _finalize(args, *, docs_root: Path, repo: Path, junit_dir: Path) -> int:
     }
     for path, text in _doc_texts(docs_root, manifest, final, mode=args.mode).items():
         targets[path] = text
+    evidence_id = str(manifest["evidence_id"])
+    versioned_dir = f"{VERSIONED_DIR}/{evidence_id}"
+    all_targets = dict(targets)
+    all_targets.update(_versioned_targets(docs_root, targets, evidence_id))
     try:
-        staged = _stage_all(targets)
+        # 先以单一权威指针作废旧 PASS；崩溃/中断时指针停在 COMMITTING，
+        # 下一次 finalize 会强制 fail-closed，而不是继续信任旧证据。
+        _write_pointer(docs_root, status="COMMITTING", evidence_id=evidence_id,
+                       mode=args.mode, decision=final,
+                       commit=str(manifest.get("release_commit") or ""),
+                       versioned_dir=versioned_dir)
+        staged = _stage_all(all_targets)
         _commit_all(staged, manifest_target=args.output, manifest_first=(final != "PASS"))
+        _write_pointer(docs_root, status=final, evidence_id=evidence_id,
+                       mode=args.mode, decision=final,
+                       commit=str(manifest.get("release_commit") or ""),
+                       versioned_dir=versioned_dir)
     except BaseException as exc:  # noqa: BLE001 - 包括 KeyboardInterrupt/SystemExit：必须清除旧 PASS
         for leftover in staged.values():
             atomic_io.discard(leftover)
+        try:
+            _write_pointer(docs_root, status="FAIL", evidence_id=evidence_id,
+                           mode=args.mode, decision="FAIL",
+                           commit=str(manifest.get("release_commit") or ""),
+                           versioned_dir=versioned_dir)
+        except BaseException as pointer_exc:  # noqa: BLE001 - 尽力失效，失败仅记录
+            print(f"FAIL: cannot invalidate decision pointer: {pointer_exc}", file=sys.stderr)
         fail_manifest = dict(manifest)
         fail_manifest["decision"] = "FAIL"
         fail_manifest["finalization_errors"] = report_errors + [

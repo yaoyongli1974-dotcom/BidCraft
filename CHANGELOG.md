@@ -2,6 +2,10 @@
 
 按版本倒序。对外口径以 `docs/release-notes/` 下对应文件为准；本文件是仓库内的简明索引。
 
+## v0.34.6 (2026-11-30)
+
+发布门禁真实性与最终决策原子性专项：真实 GitHub Actions Run / Workflow / Job / Artifact 身份闭环（只读 API，失败即 Fail-closed）；Manifest、决策文档与验证报告通过单一权威指针与版本化证据目录原子提交，崩溃/中断可恢复；补齐云端与故障注入验收。验证结果见 `docs/development/rc/v0.34.5/`，权威 CI Run 见发布证据。
+
 ## v0.34.5 (2026-11-30)
 
 发布门禁专项加固：发布决策改为两阶段原子提交（临时文件 + fsync + `os.replace`），二次校验或提交失败一律 FAIL / INCOMPLETE，绝不遗留旧 PASS；新增 GitHub Actions Run / Job / Artifact / Commit 真实身份校验，API 不可用或证据缺失时 fail-closed；新增故障注入测试证明失败不误放行。验证结果见 `docs/development/rc/v0.34.5/`。本版本发布门禁已通过真实云端 CI 验证。

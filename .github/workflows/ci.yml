@@ -1301,6 +1301,19 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
+      # 报告与核验脚本在受管虚拟环境中运行：显式安装依赖，避免依赖 runner 的
+      # 系统 python3 及其预装包，保证报告阶段可复现。
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: |
+            pyproject.toml
+            uv.lock
+      - name: Install Python
+        run: uv python install 3.11
+      - name: Sync dependencies (locked)
+        run: uv sync --frozen
       - name: Download JUnit artifacts
         uses: actions/download-artifact@v4
         with:
@@ -1324,7 +1337,7 @@ jobs:
           J_EVIDENCE: ${{ needs.release-evidence-validation.result }}
           J_DECISION: ${{ needs.release-decision.result }}
         run: |
-          python3 scripts/generate_ci_report.py \
+          uv run --frozen python3 scripts/generate_ci_report.py \
             --suite "backend pytest=artifacts/pytest-junit/pytest-results.xml" \
             --suite "PostgreSQL=artifacts/postgres-junit/pg-results.xml" \
             --suite "PG compat 16->16=artifacts/pg-compat-16-to-16-junit/pg-compat-results.xml" \
@@ -1361,7 +1374,7 @@ jobs:
         # v0.34.5：required 清单直接取自校验器代码级策略，禁止人工缩小。
         if: always()
         run: |
-          python3 - <<'PY'
+          uv run --frozen python3 - <<'PY'
           import sys
           from pathlib import Path
           sys.path.insert(0, 'scripts')
