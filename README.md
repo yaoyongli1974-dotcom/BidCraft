@@ -132,7 +132,7 @@ BIDCRAFT_HOME=/srv/bidcraft-data bidcraft serve --host 0.0.0.0 --port 8000
 
 - 设置 `BIDCRAFT_ADMIN_PASSWORD` 时使用该密码；未设置则生成随机密码写入
   `BIDCRAFT_HOME/initial-admin.txt`（0600，仅首次）。
-- 超级管理员登录后进入「管理控制台」，配置对话/图片/向量模型、知识库与用户。
+- 超级管理员登录后进入「管理控制台」，配置对话/图片/向量/重排模型、知识库与用户。
 - 公网或跨网段访问请启用 HTTPS 并设置 `BIDCRAFT_SECURE_COOKIE=1`，建议置于 TLS
   反向代理之后。项目数据集中存储在 `BIDCRAFT_HOME`（SQLite + 原件 + 导出件），
   `secret.key` 用于解密模型/知识库密钥，需一并备份。详细组件、数据流、并发与安全边
@@ -217,10 +217,13 @@ OCR，已有文本的 PDF 不受影响。
   可在模型 `options` 中设置 `image_size`、`image_quality`、`response_format`。
   配图计划会按章节字数计算预算，可用 `BIDCRAFT_IMAGE_WORDS_PER_IMAGE`（默认 3000 字/张）
   与 `BIDCRAFT_IMAGE_MAX_PER_CHAPTER`（默认 4 张/章）调整；「按计划插入」会遵守该预算。
-- **向量模型**：可配置并测试 `/embeddings`，为后续语义检索预留。
+- **向量模型**：可配置并测试 `/embeddings`，为本地知识库提供语义检索。
+- **重排模型**：可配置并测试 `/rerank`，在本地检索的算法级重排之后做第二次精排；
+  不配置、离线或调用失败时自动跳过，回退算法排序结果。
 - **知识库**：本地目录（PDF/DOCX/TXT/MD/XLSX）或第三方 API（通用 JSON / Dify / RAGFlow）。
   本地索引默认字符二元组召回；配置 embedding 模型后可构建向量索引，按
   「二元组 + 余弦相似度」混合打分重排，未配置或向量失败时自动回退关键词召回。
+  再配置 rerank 模型时，先扩大候选集，由模型按 query 与片段相关性精排后截断。
   启用后按章节检索参考片段注入提示词，台账事实优先级最高。
 - **规则包**：内置弱电、消防、安装、土建、暖通、装修等行业包；管理员可直接编辑完整 YAML，
   保存前校验继承链、字段、章节大纲与核对表达式。内置包不会被改写，修改落在
@@ -306,7 +309,7 @@ export BIDCRAFT_WECHAT_PAY_MOCK=1         # 本地演示支付
 | B/S 客户端 | ✅ | React + Vite 单页应用，项目/台账/大纲/正文/配图/核对/清单对齐/导出全流程；本地或局域网部署 |
 | 登录与权限 | ✅ | Cookie 会话、scrypt 密码、超级管理员/投标经理/只读成员 RBAC、用户管理 |
 | 项目协作与审计 | ✅ | 项目成员（可编辑/只读）由负责人管理；章节 revision 乐观锁，冲突可载入最新或强制覆盖；项目与全局操作审计日志 |
-| 模型配置 | ✅ | 管理控制台维护对话/图片/向量模型；默认对话与图片模型接入生成；连通性测试；密钥加密 |
+| 模型配置 | ✅ | 管理控制台维护对话/图片/向量/重排模型；默认对话与图片模型接入生成；连通性测试；密钥加密 |
 | 知识库 | ✅ | 本地目录索引或通用/Dify/RAGFlow API；可选 embedding 向量索引与混合重排（无模型自动回退关键词）；章节检索注入；台账事实优先 |
 | 注册与计费 | ✅ | 用户名/微信扫码注册、独立项目空间、按章扣点、兑换码、微信支付 Native（可 mock） |
 | 桌面客户端（C/S） | 📦 已归档 | **冻结于 v0.6.3，不再更新**。Qt 原生外壳 + JS 桥直连 REST API、原生文件对话框、离线只读缓存、`bidcraft client` 命令行；代码与 `packaging/` 保留在仓库内可自行构建（依赖已固化为 `desktop`/`build` extra，`uv sync --frozen --extra desktop --extra build` 可复现重建），但不接受功能 PR、不提供安装包更新；仅当服务端接口变更时由 `tests/test_client.py`、`tests/test_desktop.py`、`tests/test_qtshell.py` 保证不回退。 |

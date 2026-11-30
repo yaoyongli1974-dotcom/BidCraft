@@ -479,6 +479,19 @@ class Settings:
     kb_vector_batch: int = field(
         default_factory=lambda: int(os.getenv("BIDCRAFT_KB_VECTOR_BATCH", "16"))
     )
+    #: 模型级重排（第二级）：对算法粗排的候选用 cross-encoder 精排。
+    #: 未配置重排模型时整个阶段静默跳过，行为与旧版一致。
+    kb_rerank_enabled: bool = field(
+        default_factory=lambda: _bool("BIDCRAFT_KB_RERANK", True)
+    )
+    #: 送入重排模型的候选数上限（漏斗第一层的 top-N），控制延迟与成本。
+    kb_rerank_candidates: int = field(
+        default_factory=lambda: int(os.getenv("BIDCRAFT_KB_RERANK_CANDIDATES", "20"))
+    )
+    #: 重排后最多保留的片段数；0 表示沿用调用方的 limit。
+    kb_rerank_top_n: int = field(
+        default_factory=lambda: int(os.getenv("BIDCRAFT_KB_RERANK_TOP_N", "0"))
+    )
     #: 上传包解压后允许的最大体积（按 ZIP 目录里的 file_size 求和）。
     max_uncompressed_upload_bytes: int = field(
         default_factory=lambda: int(
@@ -517,6 +530,8 @@ class Settings:
         self.kb_vector_min_score = max(0.0, min(1.0, self.kb_vector_min_score))
         self.kb_vector_max_chunks = max(0, self.kb_vector_max_chunks)
         self.kb_vector_batch = max(1, min(64, self.kb_vector_batch))
+        self.kb_rerank_candidates = max(1, min(200, self.kb_rerank_candidates))
+        self.kb_rerank_top_n = max(0, min(100, self.kb_rerank_top_n))
         # 解析/解压保护一律至少为 1：非法或 0 值不能变成「无限制」。
         self.max_uncompressed_upload_bytes = max(1, int(self.max_uncompressed_upload_bytes))
         self.max_parsed_chars = max(1, int(self.max_parsed_chars))

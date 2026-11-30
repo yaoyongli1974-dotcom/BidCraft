@@ -1126,8 +1126,8 @@ def package_audit(action: str, name: str) -> None:
 
 
 def validate_kind(kind: str, provider: str) -> None:
-    if kind not in {"chat", "image", "embedding"}:
-        raise HTTPException(status_code=400, detail="kind 只能是 chat/image/embedding")
+    if kind not in {"chat", "image", "embedding", "rerank"}:
+        raise HTTPException(status_code=400, detail="kind 只能是 chat/image/embedding/rerank")
     if provider not in {"openai", "ollama", "custom"}:
         raise HTTPException(status_code=400, detail="provider 只能是 openai/ollama/custom")
     if provider == "ollama" and kind != "chat":

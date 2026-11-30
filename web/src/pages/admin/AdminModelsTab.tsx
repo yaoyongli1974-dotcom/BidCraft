@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react'
 import {
   AlertTriangle,
+  ArrowDownUp,
   Image as ImageIcon,
   MessagesSquare,
   Pencil,
@@ -49,6 +50,7 @@ const KIND_ICONS: Record<string, LucideIcon> = {
   chat: MessagesSquare,
   image: ImageIcon,
   embedding: Waypoints,
+  rerank: ArrowDownUp,
 }
 
 export function AdminModelsTab({
@@ -151,7 +153,7 @@ export function AdminModelsTab({
         <AdminSectionLabel
           eyebrow="模型端点"
           title="模型配置"
-          description="管理对话、图片与向量模型。生成正文使用对话类型的默认模型；密钥只保存密文，不会回显。"
+          description="管理对话、图片、向量与重排模型。生成正文使用对话类型的默认模型；密钥只保存密文，不会回显。"
           aside={
             <Button
               variant="primary"
@@ -266,6 +268,13 @@ export function AdminModelsTab({
                   <div className="admin-kind-note">
                     <ImageIcon size={14} />
                     图片模型用于正文配图生成；生成入口在正文页的图片占位。测试按钮仅验证端点连通性，不实际生成图片。
+                  </div>
+                )}
+
+                {kind.id === 'rerank' && (
+                  <div className="admin-kind-note">
+                    <ArrowDownUp size={14} />
+                    重排模型在算法粗排之后做语义精排；未配置、离线或调用失败时自动回退算法排序，不影响现有生成链路。
                   </div>
                 )}
 

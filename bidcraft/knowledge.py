@@ -26,7 +26,7 @@ from sqlalchemy import and_, delete, func, or_, select
 
 from . import clock
 from .config import settings
-from .model_config import api_base, resolve_embedding_endpoint
+from .model_config import api_base, resolve_embedding_endpoint, resolve_rerank_endpoint
 from .models import (
     KbAssetDuplicateGroup,
     KbAssetDuplicateMember,
@@ -763,6 +763,101 @@ def rerank_hybrid(
     return ranked[: max(0, int(limit))]
 
 
+def rerank_with_model(
+    db,
+    query: str,
+    passages: list[Passage],
+    *,
+    top_n: int,
+    endpoint=None,
+) -> list[Passage]:
+    """Layer 2: cross-encoder rerank of layer-1 candidates (best-effort).
+
+    Never raises: an unconfigured/offline/failing/malformed endpoint simply
+    returns the layer-1 order truncated to ``top_n``. Model scores are written
+    to ``rerank_score`` (the final-stage score) while the algorithm score is
+    preserved in ``score_components['algo_rerank']`` for diagnostics.
+    """
+
+    items = list(passages)
+    final_n = max(0, int(top_n)) or len(items)
+    if not items:
+        return []
+    if endpoint is None:
+        try:
+            endpoint = resolve_rerank_endpoint(db)
+        except Exception:  # noqa: BLE001 - 解析失败即回退，不影响召回
+            logger.debug("解析重排模型失败，回退算法排序", exc_info=True)
+            endpoint = None
+    if endpoint is None or not endpoint.model_configured:
+        return items[:final_n]
+
+    base = api_base(endpoint.model_base_url)
+    if not base:
+        return items[:final_n]
+    headers = {"Content-Type": "application/json"}
+    if endpoint.model_api_key:
+        headers["Authorization"] = f"Bearer {endpoint.model_api_key}"
+    payload = {
+        "model": endpoint.model_name,
+        "query": query,
+        "documents": [item.text for item in items],
+        "top_n": len(items),
+    }
+    try:
+        response = httpx.post(
+            f"{base}/rerank",
+            headers=headers,
+            json=payload,
+            timeout=endpoint.model_timeout or TIMEOUT,
+        )
+        response.raise_for_status()
+        _check_response_size(response, label="重排接口")
+        data = response.json()
+    except (httpx.HTTPError, ValueError, KnowledgeError) as exc:
+        logger.debug("模型重排失败，回退算法排序：%s", exc)
+        return items[:final_n]
+
+    raw = data.get("results", data.get("data")) if isinstance(data, dict) else None
+    if not isinstance(raw, list) or not raw:
+        logger.debug("模型重排返回格式异常，回退算法排序")
+        return items[:final_n]
+    scores: dict[int, float] = {}
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        index = entry.get("index")
+        value = entry.get("relevance_score", entry.get("score"))
+        if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(items):
+            continue
+        try:
+            scores[index] = float(value)
+        except (TypeError, ValueError):
+            continue
+    if not scores:
+        logger.debug("模型重排未返回有效分数，回退算法排序")
+        return items[:final_n]
+
+    ranked = []
+    for index, item in enumerate(items):
+        if index not in scores:
+            # Unscored candidates are pushed to the tail rather than compared
+            # against model scores on a different scale.
+            ranked.append((float("-inf"), index, item))
+            continue
+        patched = replace(
+            item,
+            rerank_score=round(scores[index], 6),
+            score_components={
+                **item.score_components,
+                "algo_rerank": round(float(item.rerank_score or 0.0), 6),
+            },
+        )
+        ranked.append((scores[index], index, patched))
+    ranked.sort(key=lambda triple: (-triple[0], triple[1]))
+    return [item for _, _, item in ranked][:final_n]
+
+
 def embed_texts(endpoint, texts: list[str]) -> list[list[float]]:
     """Embed ``texts`` in configured batches; raise ``KnowledgeError`` on failure."""
     items = [text or "" for text in texts]
@@ -1263,6 +1358,20 @@ def search(
     }
     if not (query or "").strip():
         return SearchResult([], diagnostics=diagnostics) if with_diagnostics else []
+
+    # Layer 2 is optional and best-effort: when no rerank model is configured
+    # (or offline mode is on) we retrieve exactly as before, so behaviour is
+    # byte-for-byte identical to the single-stage path.
+    rerank_endpoint = None
+    if settings.kb_rerank_enabled and not settings.offline:
+        try:
+            rerank_endpoint = resolve_rerank_endpoint(db)
+        except Exception:  # noqa: BLE001 - 解析失败按未配置处理
+            logger.debug("解析重排模型失败，跳过模型精排", exc_info=True)
+    rerank_active = rerank_endpoint is not None
+    # Fetch a larger layer-1 pool so the cross-encoder has real candidates to
+    # choose from (funnel: 2000 → candidates → limit).
+    candidate_limit = max(limit, settings.kb_rerank_candidates) if rerank_active else limit
     statement = select(KnowledgeBase).where(KnowledgeBase.enabled.is_(True))
     if kb_ids:
         statement = statement.where(KnowledgeBase.id.in_(kb_ids))
@@ -1308,9 +1417,9 @@ def search(
             continue
         try:
             if kb.kind == "local":
-                found = search_local(db, kb, query, limit)
+                found = search_local(db, kb, query, candidate_limit)
             else:
-                found = search_api(db, kb, query, limit)
+                found = search_api(db, kb, query, candidate_limit)
         except (KnowledgeError, OSError) as exc:
             # 单库失败不再静默丢失：诊断里留痕，同时记录 warning。
             logger.warning("知识库检索失败 kb=%s: %s", kb.id, exc)
@@ -1327,7 +1436,18 @@ def search(
             {"kb_id": kb.id, "kb": kb.name, "provider": kb.provider, "count": len(found)}
         )
         passages.extend(found)
-    ranked = rerank_hybrid(passages, limit=limit)
+    ranked = rerank_hybrid(passages, limit=candidate_limit)
+    if rerank_active:
+        cap = settings.kb_rerank_top_n
+        top_n = min(limit, cap) if cap else limit
+        diagnostics["rerank"] = {
+            "model": rerank_endpoint.model_name,
+            "candidates": len(ranked),
+            "top_n": top_n,
+        }
+        ranked = rerank_with_model(
+            db, query, ranked, top_n=top_n, endpoint=rerank_endpoint
+        )
     if with_diagnostics:
         return SearchResult(ranked, diagnostics=diagnostics)
     return ranked

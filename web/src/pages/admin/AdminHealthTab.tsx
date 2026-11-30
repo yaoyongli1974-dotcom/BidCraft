@@ -269,6 +269,7 @@ export function AdminHealthTab() {
           <div className="admin-billing-metrics">
             <Flag ok={data.model_configured} label="对话模型" />
             <Flag ok={data.embedding_configured} label="向量模型" />
+            <Flag ok={Boolean(data.rerank_configured)} label="重排模型" />
             <Flag ok={data.web_ready} label="前端构建产物" />
             <Flag ok={!data.offline} label="在线模式" />
             <Flag ok={data.wechat_login} label="微信登录" />
@@ -277,7 +278,7 @@ export function AdminHealthTab() {
             <Flag ok={data.secure_cookie} label="安全 Cookie" />
           </div>
           <div className="admin-footnote">
-            模型：{data.model_label || '—'} · 向量模型：{data.embedding_model || '—'} · 数据目录：{data.home}
+            模型：{data.model_label || '—'} · 向量模型：{data.embedding_model || '—'} · 重排模型：{data.rerank_model || '—'} · 数据目录：{data.home}
             <br />
             状态：{data.status} · 认证：{data.auth_required ? '开启' : '关闭'} · 注册：{data.registration ? '开启' : '关闭'} · 公开健康检查：{data.health_public ? '开启' : '关闭'}
           </div>

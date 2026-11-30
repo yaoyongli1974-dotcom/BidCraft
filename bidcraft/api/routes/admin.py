@@ -1728,6 +1728,7 @@ def admin_health(request: Request) -> dict[str, Any]:
     with session_scope() as db:
         endpoint = model_config.resolve_chat_endpoint(db)
         embedding = model_config.resolve_embedding_endpoint(db)
+        rerank = model_config.resolve_rerank_endpoint(db)
         models = db.scalar(select(func.count()).select_from(ModelConfig)) or 0
         kbs = db.scalar(select(func.count()).select_from(KnowledgeBase)) or 0
         users = db.scalar(select(func.count()).select_from(User)) or 0
@@ -1761,6 +1762,8 @@ def admin_health(request: Request) -> dict[str, Any]:
         "model_label": endpoint.label if endpoint else "",
         "embedding_configured": bool(embedding),
         "embedding_model": embedding.model_name if embedding else "",
+        "rerank_configured": bool(rerank),
+        "rerank_model": rerank.model_name if rerank else "",
         "models": models,
         "knowledge_bases": kbs,
         "users": users,

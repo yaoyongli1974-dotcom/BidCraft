@@ -2,6 +2,10 @@
 
 按版本倒序。对外口径以 `docs/release-notes/` 下对应文件为准；本文件是仓库内的简明索引。
 
+## v0.34.7 (2026-11-30)
+
+知识库检索新增可选的模型级重排（rerank）作为第二级：管理端可配置/测试 `rerank` 模型，检索先在原有算法级重排（混合召回 + RRF + 新鲜度/就绪度）之上扩大候选集，再调用 `POST {Base URL}/rerank` 按 query 相关性精排并截断；模型分记为 `rerank_score`，算法分保留在 `score_components.algo_rerank`。未配置、离线、调用失败或响应异常一律回退算法排序，不阻断生成。`BIDCRAFT_KB_RERANK` / `_CANDIDATES` / `_TOP_N` 控制开关、候选数与保留条数；新增 11 个测试，知识库/管理端回归、Ruff、前端 lint/test/build 均通过。详见 `docs/release-notes/v0.34.7.md`。
+
 ## v0.34.6 (2026-11-30)
 
 发布门禁真实性与最终决策原子性专项：真实 GitHub Actions Run / Workflow / Job / Artifact 身份闭环（只读 API，失败即 Fail-closed）；Manifest、决策文档与验证报告通过单一权威指针与版本化证据目录原子提交，崩溃/中断可恢复；补齐云端与故障注入验收。验证结果见 `docs/development/rc/v0.34.5/`，权威 CI Run 见发布证据。

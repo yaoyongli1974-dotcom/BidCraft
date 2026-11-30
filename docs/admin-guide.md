@@ -39,7 +39,7 @@ bidcraft reset-password admin
 
 ## 模型配置
 
-`/admin` → **模型配置** 支持三类模型：
+`/admin` → **模型配置** 支持四类模型：
 
 - `chat`：大纲与正文生成使用；取“默认且启用”的对话模型，没有默认时取最近更新的启用模型。
 - `image`：章节配图使用；取“默认且启用”的图片模型。正文页可按章节填写画面描述、风格、
@@ -53,6 +53,9 @@ bidcraft reset-password admin
   「生成并插入」会先批量补齐缺失/失败图、完成后自动按计划插入；导出 DOCX/PDF 按策略
   设置图宽并跨章累计图注编号（`图N　图名`）。
 - `embedding`：为本地知识库提供向量语义检索；未配置时知识库自动使用关键词召回。
+- `rerank`：为本地知识库检索提供模型级精排。配置后，检索先在算法级重排
+  （RRF 融合 + 新鲜度/就绪度）之上扩大候选集，再调用 `POST {Base URL}/rerank`
+  按 query 与片段的相关性重排并截断；未配置、离线或调用失败时自动回退算法排序，不阻断生成。
 - `BIDCRAFT_VERDICT_LLM=1`：实质性条款判定启用可选 LLM 语义匹配器（`verdict_llm.py`），
   仅用于判断正文是否正面应答条款；无模型配置、调用失败或单次核对超过 200 次调用时自动回退规则匹配，
   数值/等级/日期/否定仍由确定性规则裁决，LLM 不能单独把条款判为 SATISFIED。
@@ -62,7 +65,7 @@ bidcraft reset-password admin
 | 字段 | 说明 |
 |---|---|
 | 名称 | 控制台内唯一标识 |
-| 类型 | `chat` / `image` / `embedding` |
+| 类型 | `chat` / `image` / `embedding` / `rerank` |
 | 提供方 | `openai`（OpenAI 兼容）、`ollama`、`custom` |
 | Base URL | 例如 `https://api.openai.com/v1`、`http://127.0.0.1:11434/v1`、`http://ollama:11434` |
 | 模型名 | 端点实际模型 ID |
@@ -85,7 +88,8 @@ bidcraft reset-password admin
 连通性测试：
 
 - OpenAI 兼容：请求 `GET {Base URL}/models`；若不可用，对话模型回退到最小
-  `POST /chat/completions`，向量模型回退到 `POST /embeddings`。
+  `POST /chat/completions`，向量模型回退到 `POST /embeddings`，重排模型回退到最小
+  `POST /rerank`（1 篇文档、query 为测试串，不产生实际检索费用）。
 - Ollama：请求 `GET {Base URL}/api/tags`。
 
 API Key 使用 `BIDCRAFT_HOME/secret.key` 加密。迁移或备份时必须同时保留
@@ -106,9 +110,14 @@ API Key 使用 `BIDCRAFT_HOME/secret.key` 加密。迁移或备份时必须同�
 - 配置 embedding 模型后，重建索引会同时构建向量索引，也可单独点击“构建向量”。
   检索按「(1-权重)×关键词分 + 权重×余弦相似度」混合重排；换模型后旧向量自动失效，
   需重新构建。未配置模型、向量构建失败或查询嵌入失败时自动回退关键词召回，不阻断生成。
-- 向量相关环境变量：`BIDCRAFT_KB_VECTOR`（默认开）、`BIDCRAFT_KB_VECTOR_WEIGHT`（默认 0.6）、
+- 配置 rerank 模型后，模型级重排作为第二级：检索先把候选扩大到
+  `BIDCRAFT_KB_RERANK_CANDIDATES`（默认 20，上限 200），由 rerank 端点按 query 相关性重排，
+  最终保留 `BIDCRAFT_KB_RERANK_TOP_N`（默认 0，表示沿用调用方的 limit，上限 100）条；
+  模型分记入诊断字段 `rerank_score`，算法分保留在 `score_components.algo_rerank`。
+- 向量/重排相关环境变量：`BIDCRAFT_KB_VECTOR`（默认开）、`BIDCRAFT_KB_VECTOR_WEIGHT`（默认 0.6）、
   `BIDCRAFT_KB_VECTOR_MIN_SCORE`（默认 0.1）、`BIDCRAFT_KB_VECTOR_MAX_CHUNKS`（默认 4000，0 不限）、
-  `BIDCRAFT_KB_VECTOR_BATCH`（默认 16）。
+  `BIDCRAFT_KB_VECTOR_BATCH`（默认 16）、`BIDCRAFT_KB_RERANK`（默认开，设 0 关闭模型级重排）、
+  `BIDCRAFT_KB_RERANK_CANDIDATES`（默认 20）、`BIDCRAFT_KB_RERANK_TOP_N`（默认 0）。
 - 修改目录后需重新建索引，旧片段会自动清除。
 
 ### 第三方 API
@@ -440,7 +449,7 @@ bidcraft backup-prune --keep 10 --dry-run  # 先看轮转名单，再去 --dry-r
 
 管理控制台「运行状态」页读取 `GET /admin/health`（仅超管；容器探活见上文的 `/health/live`
 与 `/health/ready`，公开的遗留 `/health` 刻意保持最小化）：
-服务版本与启动时间、运行时长、Python/平台、数据目录与磁盘余量、模型/向量模型配置、
+服务版本与启动时间、运行时长、Python/平台、数据目录与磁盘余量、模型/向量/重排模型配置、
 模型/知识库/账号数量、前端构建产物是否就绪、离线/文档页/注册/安全 Cookie/微信登录与支付
 等开关。页面顶部有手动刷新按钮。
 

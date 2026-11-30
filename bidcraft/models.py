@@ -789,7 +789,7 @@ class ModelConfig(Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     name: Mapped[str] = mapped_column(String(120), unique=True, nullable=False)
-    # chat | image | embedding
+    # chat | image | embedding | rerank
     kind: Mapped[str] = mapped_column(String(20), default="chat")
     # openai | ollama | custom
     provider: Mapped[str] = mapped_column(String(20), default="openai")

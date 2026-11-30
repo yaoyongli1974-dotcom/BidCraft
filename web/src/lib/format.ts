@@ -91,6 +91,13 @@ export const MODEL_KINDS = [
     description: '用于语义向量与知识检索能力，不直接生成正文。',
     tone: 'warn' as Tone,
   },
+  {
+    id: 'rerank',
+    label: '重排模型',
+    singular: '重排',
+    description: '对检索候选做语义精排，提升注入正文的参考片段精度；不会直接生成正文。',
+    tone: 'accent' as Tone,
+  },
 ] as const
 
 export function modelKindMeta(kind?: string): Meta {

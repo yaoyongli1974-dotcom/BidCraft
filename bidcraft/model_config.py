@@ -42,7 +42,13 @@ class Endpoint:
 
 def api_base(value: str) -> str:
     base = (value or "").strip().rstrip("/")
-    for suffix in ("/chat/completions", "/images/generations", "/embeddings", "/models"):
+    for suffix in (
+        "/chat/completions",
+        "/images/generations",
+        "/embeddings",
+        "/rerank",
+        "/models",
+    ):
         base = base.removesuffix(suffix)
     return base
 
@@ -118,6 +124,36 @@ def resolve_embedding_endpoint(db) -> Endpoint | None:
         config = db.scalar(
             select(ModelConfig)
             .where(ModelConfig.kind == "embedding", ModelConfig.enabled.is_(True))
+            .order_by(ModelConfig.updated_at.desc())
+        )
+    if config is None:
+        return None
+    endpoint = endpoint_from_config(config)
+    return endpoint if endpoint.model_configured else None
+
+
+def resolve_rerank_endpoint(db) -> Endpoint | None:
+    """Resolve an admin-managed cross-encoder rerank endpoint.
+
+    Like embeddings, rerank has no environment-variable fallback: the
+    ``BIDCRAFT_MODEL_*`` variables only describe the chat endpoint. Offline mode
+    disables all outbound calls.
+    """
+    if settings.offline:
+        return None
+    config = db.scalar(
+        select(ModelConfig)
+        .where(
+            ModelConfig.kind == "rerank",
+            ModelConfig.enabled.is_(True),
+            ModelConfig.is_default.is_(True),
+        )
+        .order_by(ModelConfig.updated_at.desc())
+    )
+    if config is None:
+        config = db.scalar(
+            select(ModelConfig)
+            .where(ModelConfig.kind == "rerank", ModelConfig.enabled.is_(True))
             .order_by(ModelConfig.updated_at.desc())
         )
     if config is None:
@@ -209,6 +245,8 @@ def test_model(config: ModelConfig) -> tuple[bool, str, int]:
         return True, "端点可达；图片生成未实际调用（避免计费）", elapsed()
     if config.kind == "embedding":
         return _test_embedding(config, headers, base, elapsed)
+    if config.kind == "rerank":
+        return _test_rerank(config, headers, base, elapsed)
     return _test_chat(config, headers, base, elapsed)
 
 
@@ -230,6 +268,31 @@ def _test_chat(config: ModelConfig, headers: dict, base: str, elapsed) -> tuple[
     except httpx.HTTPStatusError as exc:
         return False, f"对话失败：HTTP {exc.response.status_code} {exc.response.text[:160]}", elapsed()
     except httpx.HTTPError as exc:
+        return False, f"连接失败：{exc}", elapsed()
+
+
+def _test_rerank(config: ModelConfig, headers: dict, base: str, elapsed) -> tuple[bool, str, int]:
+    try:
+        response = httpx.post(
+            f"{base}/rerank",
+            headers=headers,
+            json={
+                "model": config.model,
+                "query": "投标文件",
+                "documents": ["投标文件示例片段"],
+                "top_n": 1,
+            },
+            timeout=TIMEOUT,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        results = payload.get("results", payload.get("data")) if isinstance(payload, dict) else None
+        if not isinstance(results, list) or not results:
+            return False, "重排接口未返回结果", elapsed()
+        return True, "重排接口可用", elapsed()
+    except httpx.HTTPStatusError as exc:
+        return False, f"重排请求失败：HTTP {exc.response.status_code}", elapsed()
+    except (httpx.HTTPError, ValueError) as exc:
         return False, f"连接失败：{exc}", elapsed()
 
 

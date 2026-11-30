@@ -1263,6 +1263,8 @@ export interface AdminHealth {
   model_label: string
   embedding_configured: boolean
   embedding_model: string
+  rerank_configured?: boolean
+  rerank_model?: string
   models: number
   knowledge_bases: number
   users: number
