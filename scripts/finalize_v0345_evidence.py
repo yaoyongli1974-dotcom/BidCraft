@@ -163,7 +163,8 @@ def main(argv: list[str] | None = None) -> int:
             ci_commit_sha=os.getenv("GITHUB_SHA", "") or ve._git(repo, "rev-parse", "HEAD"),
             base_commit=args.base_commit, ci_run_id=os.getenv("GITHUB_RUN_ID", ""),
             ci_overall_status=overall, decision="PENDING",
-            extra_jobs=[], extra_suites=[label for label in junit.values()
+            # junit 的 key 是套件标签，value 才是相对路径；附加项必须用标签。
+            extra_jobs=[], extra_suites=[label for label in junit
                                         if label not in ve.DEFAULT_REQUIRED_SUITES],
         )
         manifest["test_summary"] = stats

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from scripts import finalize_v0345_evidence as finalize
 from scripts import generate_release_evidence as gen
 from scripts import generate_v0345_reports as reports
 from scripts import validate_release_evidence as ve
@@ -94,3 +95,40 @@ def test_generated_reports_use_junit_counts(tmp_path):
     assert "7 collected / 5 passed /" in consistency
     assert junit_rel in consistency
     assert "opt-in env missing" in consistency
+
+
+def test_finalize_required_suites_are_labels_not_paths(tmp_path, monkeypatch):
+    """CI 回归：finalize 不得把 JUnit 相对路径当成附加必需套件标签。"""
+
+    docs = tmp_path / "rc"
+    staged = docs / "artifacts" / "ci-download"
+    staged.mkdir(parents=True)
+    for rel in finalize.JUNIT_SUITES:
+        _junit(staged, rel, tests=2)
+    for doc_name in (
+        "00_RC_MASTER_ACCEPTANCE_REPORT.md", "01_BASELINE_AND_CHANGELOG.md",
+        "02_RELEASE_GATE_HARDENING_REPORT.md", "03_ARTIFACT_SHA256_VALIDATION_REPORT.md",
+        "04_OUTBOX_ATOMIC_FENCING_REPORT.md", "05_TEST_EVIDENCE_CONSISTENCY_REPORT.md",
+        "06_CI_AND_SECURITY_REPORT.md", "07_DATABASE_COMPATIBILITY_REPORT.md",
+        "08_REMAINING_RISKS.md", "09_RELEASE_DECISION.md",
+    ):
+        (docs / doc_name).write_text(
+            "# doc\nOverall Status: PASS\nRelease Decision: PASS\nCommit: " + "a" * 40 + "\n",
+            encoding="utf-8",
+        )
+    for key in finalize.JOB_ENV:
+        monkeypatch.setenv(key, "success")
+    monkeypatch.setenv("GITHUB_SHA", "a" * 40)
+    monkeypatch.setenv("GITHUB_RUN_ID", "12345")
+    monkeypatch.setattr(finalize.ve, "_git", lambda *a, **k: "a" * 40)
+    output = docs / "release-evidence.json"
+    rc = finalize.main([
+        "--junit-dir", str(staged), "--docs-root", str(docs), "--repo", str(tmp_path),
+        "--output", str(output), "--validation-output",
+        str(docs / "artifacts" / "evidence-validation.md"), "--base-commit", "b" * 40,
+    ])
+    assert rc == 0
+    manifest = json.loads(output.read_text(encoding="utf-8"))
+    assert set(ve.DEFAULT_REQUIRED_SUITES) <= set(manifest["required_suites"])
+    assert all("/" not in name and ".xml" not in name
+               for name in manifest["required_suites"])

@@ -1244,7 +1244,7 @@ jobs:
         # v0.34.5：required 清单直接取自校验器代码级策略，禁止人工缩小。
         if: always()
         run: |
-          uv run --frozen python - <<'PY'
+          python3 - <<'PY'
           import sys
           from pathlib import Path
           sys.path.insert(0, 'scripts')
