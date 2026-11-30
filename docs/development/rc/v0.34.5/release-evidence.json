@@ -1,0 +1,350 @@
+{
+  "version": "0.34.5",
+  "base_version": "0.34.4",
+  "base_commit": "2d02268ffac77f2f7b83b76f7383d71e11196d44",
+  "release_commit": "3ca882e1122772427c907d2e9cc940aedf447b80",
+  "tag": "v0.34.5",
+  "git": {
+    "tag_sha": "",
+    "release_commit_sha": "3ca882e1122772427c907d2e9cc940aedf447b80",
+    "ci_commit_sha": "3ca882e1122772427c907d2e9cc940aedf447b80"
+  },
+  "ci_run_id": "",
+  "ci_overall_status": "PENDING",
+  "ci_jobs": {
+    "python-lint": {
+      "status": "PENDING"
+    },
+    "python-tests": {
+      "status": "PENDING"
+    },
+    "docker-image": {
+      "status": "PENDING"
+    },
+    "web": {
+      "status": "PENDING"
+    },
+    "postgres": {
+      "status": "PENDING"
+    },
+    "postgres-compat-matrix": {
+      "status": "PENDING"
+    },
+    "docx-render": {
+      "status": "PENDING"
+    },
+    "security-dependency-audit": {
+      "status": "PENDING"
+    },
+    "security-sast": {
+      "status": "PENDING"
+    },
+    "security-secret-scan": {
+      "status": "PENDING"
+    },
+    "reliability-tests": {
+      "status": "PENDING"
+    },
+    "long-running-reliability-smoke": {
+      "status": "PENDING"
+    },
+    "release-evidence-validation": {
+      "status": "PENDING"
+    }
+  },
+  "required_jobs": [
+    "python-lint",
+    "python-tests",
+    "docker-image",
+    "web",
+    "postgres",
+    "postgres-compat-matrix",
+    "docx-render",
+    "security-dependency-audit",
+    "security-sast",
+    "security-secret-scan",
+    "reliability-tests",
+    "long-running-reliability-smoke",
+    "release-evidence-validation"
+  ],
+  "required_suites": [
+    "backend pytest",
+    "PostgreSQL",
+    "PG compat 16->16",
+    "PG compat 17->17",
+    "PG compat 17->16",
+    "PG compat 16->17",
+    "docx render",
+    "reconciliation-scheduler",
+    "sqlite-multiworker",
+    "alert-outbox",
+    "alert-delivery-failure",
+    "migration-compatibility",
+    "long-running-reliability-smoke",
+    "postgres-reliability"
+  ],
+  "test_results": {
+    "backend pytest": {
+      "collected": 4018,
+      "passed": 2945,
+      "failed": 0,
+      "skipped": 1073,
+      "junit": "artifacts/backend-pytest.xml",
+      "skip_reason": "需要 BIDCRAFT_TEST_PG_URL（专用测试库）; 缺少渲染工具：LibreOffice(soffice), poppler(pdfinfo), poppler(pdftotext)；黄金 PDF 断言无法执行；本地开发可设置 BIDCRAFT_DOCX_REQUIRE_RENDER=1 强制校验; 需要 BIDCRAFT_RESTORE_DRILL=1（恢复演练是 opt-in，默认跳过）; 需要 BIDCRAFT_TEST_PG_URL 才会运行真实 PostgreSQL 校验; Libre"
+    },
+    "PostgreSQL": {
+      "collected": 1082,
+      "passed": 1079,
+      "failed": 0,
+      "skipped": 3,
+      "junit": "artifacts/postgresql.xml",
+      "skip_reason": "缺少 PostgreSQL 客户端程序 psql; 需要 pg_dump（postgresql-client）"
+    },
+    "PG compat 16->16": {
+      "collected": 4,
+      "passed": 1,
+      "failed": 0,
+      "skipped": 3,
+      "junit": "artifacts/pg-compat-matrix.xml",
+      "skip_reason": "BIDCRAFT_TEST_PG17_URL 指向 PG16（期望 PG17）"
+    },
+    "PG compat 17->17": {
+      "collected": 4,
+      "passed": 1,
+      "failed": 0,
+      "skipped": 3,
+      "junit": "artifacts/pg-compat-matrix.xml",
+      "skip_reason": "BIDCRAFT_TEST_PG17_URL 指向 PG16（期望 PG17）"
+    },
+    "PG compat 17->16": {
+      "collected": 4,
+      "passed": 1,
+      "failed": 0,
+      "skipped": 3,
+      "junit": "artifacts/pg-compat-matrix.xml",
+      "skip_reason": "BIDCRAFT_TEST_PG17_URL 指向 PG16（期望 PG17）"
+    },
+    "PG compat 16->17": {
+      "collected": 4,
+      "passed": 1,
+      "failed": 0,
+      "skipped": 3,
+      "junit": "artifacts/pg-compat-matrix.xml",
+      "skip_reason": "BIDCRAFT_TEST_PG17_URL 指向 PG16（期望 PG17）"
+    },
+    "docx render": {
+      "collected": 28,
+      "passed": 27,
+      "failed": 0,
+      "skipped": 1,
+      "junit": "artifacts/docx-render.xml",
+      "skip_reason": "缺少渲染工具：LibreOffice(soffice), poppler(pdfinfo), poppler(pdftotext)；黄金 PDF 断言无法执行；本地开发可设置 BIDCRAFT_DOCX_REQUIRE_RENDER=1 强制校验"
+    },
+    "reconciliation-scheduler": {
+      "collected": 12,
+      "passed": 12,
+      "failed": 0,
+      "skipped": 0,
+      "junit": "artifacts/reconciliation-scheduler.xml",
+      "skip_reason": ""
+    },
+    "sqlite-multiworker": {
+      "collected": 14,
+      "passed": 13,
+      "failed": 0,
+      "skipped": 1,
+      "junit": "artifacts/sqlite-multiworker.xml",
+      "skip_reason": "需要 BIDCRAFT_TEST_PG_URL（未配置，不计入 PASS）"
+    },
+    "alert-outbox": {
+      "collected": 31,
+      "passed": 31,
+      "failed": 0,
+      "skipped": 0,
+      "junit": "artifacts/alert-outbox.xml",
+      "skip_reason": ""
+    },
+    "alert-delivery-failure": {
+      "collected": 8,
+      "passed": 8,
+      "failed": 0,
+      "skipped": 0,
+      "junit": "artifacts/alert-delivery-failure.xml",
+      "skip_reason": ""
+    },
+    "migration-compatibility": {
+      "collected": 9,
+      "passed": 9,
+      "failed": 0,
+      "skipped": 0,
+      "junit": "artifacts/migration-compatibility.xml",
+      "skip_reason": ""
+    },
+    "long-running-reliability-smoke": {
+      "collected": 1,
+      "passed": 1,
+      "failed": 0,
+      "skipped": 0,
+      "junit": "artifacts/long-running-reliability-smoke.xml",
+      "skip_reason": ""
+    },
+    "postgres-reliability": {
+      "collected": 56,
+      "passed": 56,
+      "failed": 0,
+      "skipped": 0,
+      "junit": "artifacts/postgres-reliability.xml",
+      "skip_reason": ""
+    },
+    "reliability-api": {
+      "collected": 56,
+      "passed": 56,
+      "failed": 0,
+      "skipped": 0,
+      "junit": "artifacts/postgres-reliability.xml",
+      "skip_reason": ""
+    },
+    "alert-archive": {
+      "collected": 8,
+      "passed": 8,
+      "failed": 0,
+      "skipped": 0,
+      "junit": "artifacts/alert-delivery-failure.xml",
+      "skip_reason": ""
+    }
+  },
+  "postgres_matrix": {
+    "pg16->pg16": {
+      "status": "PENDING"
+    },
+    "pg17->pg17": {
+      "status": "PENDING"
+    },
+    "pg17->pg16": {
+      "status": "PENDING"
+    },
+    "pg16->pg17": {
+      "status": "PENDING"
+    }
+  },
+  "artifacts": [
+    {
+      "name": "alert-delivery-failure.xml",
+      "path": "artifacts/alert-delivery-failure.xml",
+      "checksum": "7cca57ea3ca19b0ba05c287c53be7550605f0e0661bb067f118d0b07fd92cc5a",
+      "size": 1291,
+      "source_commit": "3ca882e1122772427c907d2e9cc940aedf447b80"
+    },
+    {
+      "name": "alert-outbox.xml",
+      "path": "artifacts/alert-outbox.xml",
+      "checksum": "9bbcfb692f59477681f44f964227237129672ca4bf9683644fad865ae42fdadd",
+      "size": 3901,
+      "source_commit": "3ca882e1122772427c907d2e9cc940aedf447b80"
+    },
+    {
+      "name": "backend-pytest.xml",
+      "path": "artifacts/backend-pytest.xml",
+      "checksum": "570ae3785cc530879e22ec40fed25f622422ae2e2cc8a804cc1834062ab7a47f",
+      "size": 739113,
+      "source_commit": "3ca882e1122772427c907d2e9cc940aedf447b80"
+    },
+    {
+      "name": "docx-render.xml",
+      "path": "artifacts/docx-render.xml",
+      "checksum": "a82902de9092777f7da32ba0a4c6736173f9cb6d5d2a968c1849519b38fea0b5",
+      "size": 4122,
+      "source_commit": "3ca882e1122772427c907d2e9cc940aedf447b80"
+    },
+    {
+      "name": "long-running-reliability-smoke.xml",
+      "path": "artifacts/long-running-reliability-smoke.xml",
+      "checksum": "c2a1f131c2712a4a4bd6b00746b94ce8a09ba39508038c2f924c418ce27b0a56",
+      "size": 382,
+      "source_commit": "3ca882e1122772427c907d2e9cc940aedf447b80"
+    },
+    {
+      "name": "migration-compatibility.xml",
+      "path": "artifacts/migration-compatibility.xml",
+      "checksum": "ccea27748f95d9baa6d87770216757ef0bec7409775fb2717feb2d5ac7cb5726",
+      "size": 1282,
+      "source_commit": "3ca882e1122772427c907d2e9cc940aedf447b80"
+    },
+    {
+      "name": "pg-compat-matrix.xml",
+      "path": "artifacts/pg-compat-matrix.xml",
+      "checksum": "69f3cd33dd80849701307f85089b68352b5f271635075627eaa697ee65399084",
+      "size": 1430,
+      "source_commit": "3ca882e1122772427c907d2e9cc940aedf447b80"
+    },
+    {
+      "name": "postgresql.xml",
+      "path": "artifacts/postgresql.xml",
+      "checksum": "b79af5fff14e88c3ccd2724f57c4e6d4d3a4afd5bd033222eae78637a410e06b",
+      "size": 148646,
+      "source_commit": "3ca882e1122772427c907d2e9cc940aedf447b80"
+    },
+    {
+      "name": "postgres-reliability.xml",
+      "path": "artifacts/postgres-reliability.xml",
+      "checksum": "844e366bba7a5c05566f836d19d15d55b91df239deedf2a6355f383216d2540f",
+      "size": 6932,
+      "source_commit": "3ca882e1122772427c907d2e9cc940aedf447b80"
+    },
+    {
+      "name": "reconciliation-scheduler.xml",
+      "path": "artifacts/reconciliation-scheduler.xml",
+      "checksum": "860d96dc5c378ccdf660e41571833b13e5d164e77fa133cab9df434c5e82313e",
+      "size": 1742,
+      "source_commit": "3ca882e1122772427c907d2e9cc940aedf447b80"
+    },
+    {
+      "name": "sqlite-multiworker.xml",
+      "path": "artifacts/sqlite-multiworker.xml",
+      "checksum": "749bcc8dd00d862f068ca33c651a70956090dbf581228cfc2e35be3d630ddf37",
+      "size": 2118,
+      "source_commit": "3ca882e1122772427c907d2e9cc940aedf447b80"
+    },
+    {
+      "name": "bandit.json",
+      "path": "artifacts/bandit.json",
+      "checksum": "1bd466a57bfd8ae1e55ff3dcc0a14df37f428dba7c59ad2e36b42de81f56d40f",
+      "size": 70661,
+      "source_commit": "3ca882e1122772427c907d2e9cc940aedf447b80"
+    }
+  ],
+  "documents": {
+    "00_RC_MASTER_ACCEPTANCE_REPORT.md": {
+      "status": "PENDING"
+    },
+    "01_BASELINE_AND_CHANGELOG.md": {
+      "status": "PENDING"
+    },
+    "02_RELEASE_GATE_HARDENING_REPORT.md": {
+      "status": "PENDING"
+    },
+    "03_ARTIFACT_SHA256_VALIDATION_REPORT.md": {
+      "status": "PENDING"
+    },
+    "04_OUTBOX_ATOMIC_FENCING_REPORT.md": {
+      "status": "PENDING"
+    },
+    "05_TEST_EVIDENCE_CONSISTENCY_REPORT.md": {
+      "status": "PENDING"
+    },
+    "06_CI_AND_SECURITY_REPORT.md": {
+      "status": "PENDING"
+    },
+    "07_DATABASE_COMPATIBILITY_REPORT.md": {
+      "status": "PENDING"
+    },
+    "08_REMAINING_RISKS.md": {
+      "status": "PENDING"
+    },
+    "09_RELEASE_DECISION.md": {
+      "status": "CONDITIONAL PASS"
+    }
+  },
+  "generated_at": "2026-11-30T02:50:49.573840+00:00",
+  "decision": "CONDITIONAL PASS"
+}

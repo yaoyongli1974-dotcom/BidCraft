@@ -1,10 +1,10 @@
 # v0.34.5 RC 主验收报告（机器生成）
 
-- Overall Status: **FAIL**
-- Release Commit: `2d02268ffac77f2f7b83b76f7383d71e11196d44`（HEAD `2d02268ffac77f2f7b83b76f7383d71e11196d44`）
+- Overall Status: **INCOMPLETE**
+- Release Commit: `3ca882e1122772427c907d2e9cc940aedf447b80`（HEAD `3ca882e1122772427c907d2e9cc940aedf447b80`）
 - Git Tag: `v0.34.5`（Tag SHA `未提供`）
 - CI Run ID: `未提供`
-- 校验结论：Errors 1 / Incomplete 30
+- 校验结论：Errors 0 / Incomplete 30
 - JUnit 汇总：5339 collected / 4249 passed /
   0 failed / 1090 skipped
 

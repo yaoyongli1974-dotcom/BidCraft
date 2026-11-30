@@ -2,10 +2,10 @@
 
 - Overall Status: CONDITIONAL PASS
 - Release Decision: CONDITIONAL PASS
-- Validator Derived Decision: FAIL
-- Errors: 1
+- Validator Derived Decision: INCOMPLETE
+- Errors: 0
 - Incomplete: 30
-- Release Commit: `2d02268ffac77f2f7b83b76f7383d71e11196d44`
+- Release Commit: `3ca882e1122772427c907d2e9cc940aedf447b80`
 - Base Commit: `2d02268ffac77f2f7b83b76f7383d71e11196d44`
 - JUnit 汇总（本地）：collected=5339 passed=4249 skipped=1090
 
@@ -42,7 +42,7 @@
 - required job not successful: security-sast (pending)
 - required job not successful: security-secret-scan (pending)
 - required job not successful: reliability-tests (pending)
-- missing required job: long-running-reliability-smoke
+- required job not successful: long-running-reliability-smoke (pending)
 - required job not successful: release-evidence-validation (pending)
 - postgres matrix leg missing/failed: pg16->pg16
 - postgres matrix leg missing/failed: pg17->pg17
@@ -51,4 +51,4 @@
 
 ## 错误项
 
-- base_commit equals release_commit
+- （无）

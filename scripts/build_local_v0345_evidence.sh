@@ -38,7 +38,7 @@ done
 JOBS=()
 for name in python-lint python-tests docker-image web postgres postgres-compat-matrix \
             docx-render security-dependency-audit security-sast security-secret-scan \
-            reliability-tests release-evidence-validation; do
+            reliability-tests long-running-reliability-smoke release-evidence-validation; do
   # 本地仅预检：云端 job 尚未运行，不声明 success —— 与 CI 证据闭环保持诚实。
   JOBS+=(--job "$name=PENDING")
 done

@@ -2,7 +2,7 @@
 
 - CI Run ID: `未提供（本地生成）`
 - CI Overall Status: `PENDING`
-- CI Verified Commit: `2d02268ffac77f2f7b83b76f7383d71e11196d44`
+- CI Verified Commit: `3ca882e1122772427c907d2e9cc940aedf447b80`
 
 ## CI Jobs
 
@@ -17,6 +17,7 @@
 - security-sast: PENDING
 - security-secret-scan: PENDING
 - reliability-tests: PENDING
+- long-running-reliability-smoke: PENDING
 - release-evidence-validation: PENDING
 
 ## 安全门禁
