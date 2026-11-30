@@ -418,3 +418,43 @@ def test_validator_rejects_manifest_claiming_ci_without_cloud():
     assert any("not independently re-verified" in i for i in incomplete2)
     # 缺少独立云端复核时绝不能得到 PASS 结论。
     assert derived2 in ("FAIL", "INCOMPLETE")
+
+
+def test_collect_cloud_evidence_accepts_real_github_object_responses(monkeypatch):
+    """GitHub API 实际返回 {total_count, workflows/jobs/artifacts}，不是裸列表。"""
+
+    jobs = _jobs()
+    artifacts = _artifacts()
+
+    def get(url, headers, timeout):
+        if "/actions/workflows?" in url:
+            return {"total_count": 1, "workflows": [
+                {"id": 42, "name": "CI", "path": ".github/workflows/ci.yml"}]}
+        if "/jobs?" in url:
+            return {"total_count": len(jobs), "jobs": jobs}
+        if "/artifacts?" in url:
+            return {"total_count": len(artifacts), "artifacts": artifacts}
+        return {
+            "repository": {"full_name": REPOSITORY}, "head_sha": SHA,
+            "run_attempt": 1, "workflow_id": 42, "status": "in_progress",
+            "conclusion": None,
+        }
+
+    monkeypatch.setattr(ge, "http_json", get)
+    cloud = ge.collect_cloud_evidence(
+        repository=REPOSITORY, run_id=RUN_ID, token="test-token-not-logged")
+    assert cloud.head_sha == SHA
+    assert len(cloud.jobs) == len({j["name"] for j in jobs})
+    assert len(cloud.artifacts) == len(artifacts)
+    assert all(j.status == "completed" for j in cloud.jobs.values())
+
+
+def test_early_api_failure_still_writes_diagnosable_fail_manifest(tmp_path, monkeypatch):
+    rc, docs, output, _ = _run(tmp_path, monkeypatch, get=_fake_github(error="auth"))
+    assert rc == 1
+    manifest = _assert_no_pass(output, docs)
+    # 诊断报告生成器直接读取 manifest['git']，失败路径也必须保留完整骨架。
+    assert isinstance(manifest.get("git"), dict)
+    assert manifest.get("tag") == ve.TAG
+    assert manifest.get("required_jobs") == list(ve.DEFAULT_REQUIRED_JOBS)
+    assert any("finalization aborted" in e for e in manifest["finalization_errors"])

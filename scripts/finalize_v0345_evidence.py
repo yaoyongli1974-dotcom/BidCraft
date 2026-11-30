@@ -169,6 +169,23 @@ def _write_decision(docs_root: Path, manifest: dict) -> None:
         atomic_io.atomic_write_text(path, text)
 
 
+def _fallback_manifest() -> dict[str, Any]:
+    """云端 API 早期失败时仍留下结构完整的 FAIL Manifest（供诊断报告读取）。"""
+
+    sha = os.getenv("GITHUB_SHA", "")
+    return {
+        "version": ve.VERSION, "base_version": ve.BASE_VERSION, "base_commit": "",
+        "release_commit": sha, "tag": ve.TAG,
+        "git": {"tag_sha": "", "release_commit_sha": sha, "ci_commit_sha": sha},
+        "ci_run_id": os.getenv("GITHUB_RUN_ID", ""), "ci_overall_status": "FAIL",
+        "ci_jobs": {}, "required_jobs": list(ve.DEFAULT_REQUIRED_JOBS),
+        "required_suites": list(ve.DEFAULT_REQUIRED_SUITES),
+        "test_results": {}, "postgres_matrix": {}, "artifacts": [], "documents": {},
+        "generated_at": datetime.now(UTC).isoformat(), "decision": "FAIL",
+        "test_summary": {"collected": 0, "passed": 0, "failed": 0, "skipped": 0},
+    }
+
+
 def _evidence_id(manifest: dict) -> str:
     """稳定证据身份：同一批证据重复执行得到相同 ID（时间戳不参与）。"""
 
@@ -274,7 +291,7 @@ def _commit_all(staged: dict[Path, Path], *, manifest_target: Path,
 def _finalize(args, *, docs_root: Path, repo: Path, junit_dir: Path) -> int:
     errors: list[str] = []
     incomplete: list[str] = []
-    manifest: dict[str, Any] = {}
+    manifest: dict[str, Any] = _fallback_manifest()
     final = "FAIL"
     staged: dict[Path, Path] = {}
     report_errors: list[str] = []

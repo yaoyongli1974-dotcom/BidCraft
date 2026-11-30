@@ -205,11 +205,20 @@ def _headers(token: str) -> dict[str, str]:
     }
 
 
-def _paginate(base: str, get: HttpJson, headers: dict[str, str], timeout: float) -> list[Any]:
+def _paginate(base: str, get: HttpJson, headers: dict[str, str], timeout: float,
+              key: str | None = None) -> list[Any]:
+    """读取分页列表；GitHub 对 workflows/jobs/artifacts 返回 ``{key: [...]}``。"""
+
     items: list[Any] = []
     for page in range(1, MAX_PAGES + 1):
         sep = "&" if "?" in base else "?"
-        batch = get(f"{base}{sep}per_page=100&page={page}", headers, timeout)
+        response = get(f"{base}{sep}per_page=100&page={page}", headers, timeout)
+        batch = response
+        if isinstance(response, dict):
+            if key is None or key not in response:
+                raise GitHubEvidenceError(
+                    "malformed", f"expected {key or 'list'} from {base}")
+            batch = response[key]
         if not isinstance(batch, list):
             raise GitHubEvidenceError("malformed", f"expected list from {base}")
         items.extend(batch)
@@ -248,7 +257,8 @@ def collect_cloud_evidence(
         raise GitHubEvidenceError("malformed", "run head_sha is not a full commit SHA")
     if run_attempt not in (None, "") and str(run.get("run_attempt")) != str(run_attempt):
         raise GitHubEvidenceError("malformed", "run_attempt mismatch")
-    workflows = _paginate(f"{base}/repos/{repository}/actions/workflows", get, headers, timeout)
+    workflows = _paginate(
+        f"{base}/repos/{repository}/actions/workflows", get, headers, timeout, key="workflows")
     workflow = next(
         (w for w in workflows if isinstance(w, dict)
          and w.get("path") == workflow_path and w.get("name") == workflow_name), None,
@@ -259,7 +269,8 @@ def collect_cloud_evidence(
     if str(run.get("workflow_id")) != str(workflow.get("id")):
         raise GitHubEvidenceError("malformed", "run workflow_id does not match expected workflow")
     jobs_raw = _paginate(
-        f"{base}/repos/{repository}/actions/runs/{run_id}/jobs", get, headers, timeout)
+        f"{base}/repos/{repository}/actions/runs/{run_id}/jobs", get, headers, timeout,
+        key="jobs")
     jobs: dict[str, CloudJob] = {}
     for item in jobs_raw:
         if not isinstance(item, dict):
@@ -272,7 +283,8 @@ def collect_cloud_evidence(
             conclusion=str(item.get("conclusion") or ""),
         )
     artifacts_raw = _paginate(
-        f"{base}/repos/{repository}/actions/runs/{run_id}/artifacts", get, headers, timeout)
+        f"{base}/repos/{repository}/actions/runs/{run_id}/artifacts", get, headers, timeout,
+        key="artifacts")
     artifacts: dict[str, CloudArtifact] = {}
     for item in artifacts_raw:
         if not isinstance(item, dict):
