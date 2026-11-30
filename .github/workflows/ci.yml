@@ -16,11 +16,6 @@ permissions:
   # v0.34.6：云端证据真实性需要只读 GitHub Actions API（Run/Job/Artifact/Workflow）。
   actions: read
 
-env:
-  # v0.34.6 专项加固的版本化 tag（历史 v0.34.5 证据目录与 tag 均不改动）。
-  # 校验器默认仍为 v0.34.5，仅在显式设置本变量时切换到新版本标签。
-  RELEASE_TAG: v0.34.6
-
 jobs:
   python-lint:
     name: python (lint + static checks)

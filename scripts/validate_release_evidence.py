@@ -33,9 +33,7 @@ from typing import Any
 
 BASE_VERSION = "0.34.4"
 VERSION = "0.34.5"
-# 版本化 tag 策略：默认保持历史 v0.34.5 行为；v0.34.6 加固由 CI 显式
-# 通过 RELEASE_TAG 指定，避免移动历史 tag 或改写既有证据。
-TAG = os.getenv("RELEASE_TAG", "v0.34.5")
+TAG = "v0.34.5"
 
 REQUIRED_TOP_FIELDS = (
     "version", "base_version", "base_commit", "release_commit", "tag",
