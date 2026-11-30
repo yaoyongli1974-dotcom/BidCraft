@@ -639,6 +639,22 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: PostgreSQL reliability / outbox fencing (real concurrency)
+        env:
+          BIDCRAFT_TEST_PG_URL: postgresql://bidcraft:bidcraft_test@127.0.0.1:5432/bidcraft_test
+        run: |
+          uv run --frozen pytest -q --junitxml=/tmp/postgres-reliability.xml \
+            tests/postgres/test_v0344_reliability_pg.py \
+            tests/postgres/test_v0345_outbox_fencing_pg.py
+      - name: Upload PostgreSQL reliability report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: postgres-reliability-junit
+          path: /tmp/postgres-reliability.xml
+          if-no-files-found: error
+          retention-days: 7
+
       - name: PostgreSQL failure summary
         if: failure()
         run: |
@@ -1101,9 +1117,16 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           pattern: '*-junit'
-          path: artifacts
+          path: /tmp/v0345-junit
           merge-multiple: false
-      - name: Validate release evidence
+      - name: Stage JUnit evidence into RC directory
+        run: |
+          STAGE="docs/development/rc/v0.34.5/artifacts/ci-download"
+          mkdir -p "$STAGE"
+          cp -R /tmp/v0345-junit/. "$STAGE/"
+          test -f "$STAGE/pytest-junit/pytest-results.xml"
+          test -f "$STAGE/postgres-junit/pg-results.xml"
+      - name: Build and validate release evidence (fail-closed)
         env:
           J_PYTHON_LINT: ${{ needs.python-lint.result }}
           J_PYTHON_TESTS: ${{ needs.python-tests.result }}
@@ -1118,121 +1141,29 @@ jobs:
           J_RELIABILITY: ${{ needs.reliability-tests.result }}
           J_SMOKE: ${{ needs.long-running-reliability-smoke.result }}
         run: |
-          uv run --frozen python - <<'PY'
-          import json, os
-          from pathlib import Path
-          import sys
-          sys.path.insert(0, 'scripts')
-          import validate_release_evidence as ve
-
-          manifest = json.loads(Path('docs/development/rc/v0.34.4/release-evidence.json').read_text())
-          results = dict(os.environ)
-          manifest['ci_run_id'] = results.get('GITHUB_RUN_ID', '')
-          manifest['ci_overall_status'] = 'PASS' if all(
-              results.get(key) == 'success' for key in (
-                  'J_PYTHON_LINT', 'J_PYTHON_TESTS', 'J_DOCKER', 'J_WEB', 'J_POSTGRES',
-                  'J_PG_COMPAT', 'J_DOCX', 'J_DEP_AUDIT', 'J_SAST', 'J_SECRET_SCAN',
-                  'J_RELIABILITY', 'J_SMOKE',
-              )) else 'FAIL'
-          for key, name in {
-              'J_PYTHON_LINT': 'python-lint', 'J_PYTHON_TESTS': 'python-tests',
-              'J_DOCKER': 'docker-image', 'J_WEB': 'web', 'J_POSTGRES': 'postgres',
-              'J_PG_COMPAT': 'postgres-compat-matrix', 'J_DOCX': 'docx-render',
-              'J_DEP_AUDIT': 'security-dependency-audit', 'J_SAST': 'security-sast',
-              'J_SECRET_SCAN': 'security-secret-scan', 'J_RELIABILITY': 'reliability-tests',
-              'J_SMOKE': 'long-running-reliability-smoke',
-          }.items():
-              manifest['ci_jobs'][name] = {'status': results.get(key, 'missing')}
-          if results.get('J_PG_COMPAT') == 'success':
-              for leg in ve.DEFAULT_MATRIX_LEGS:
-                  manifest['postgres_matrix'][leg] = {'status': 'PASS'}
-          manifest['git']['ci_commit_sha'] = results.get('GITHUB_SHA', '')
-          manifest['git']['release_commit_sha'] = results.get('GITHUB_SHA', '')
-          manifest['git']['tag_sha'] = ve._git(Path('.'), 'rev-parse', 'HEAD')
-          manifest['release_commit'] = results.get('GITHUB_SHA', '')
-          junit = {
-              'backend pytest': 'pytest-junit/pytest-results.xml',
-              'PostgreSQL': 'postgres-junit/pg-results.xml',
-              'PG compat 16->16': 'pg-compat-16-to-16-junit/pg-compat-results.xml',
-              'PG compat 17->17': 'pg-compat-17-to-17-junit/pg-compat-results.xml',
-              'PG compat 17->16': 'pg-compat-17-to-16-junit/pg-compat-results.xml',
-              'PG compat 16->17': 'pg-compat-16-to-17-junit/pg-compat-results.xml',
-              'docx render': 'docx-junit/docx-results.xml',
-              'reconciliation-scheduler': 'v0344-scheduler-junit/v0344-scheduler.xml',
-              'sqlite-multiworker': 'v0344-sqlite-lease-junit/v0344-sqlite-lease.xml',
-              'alert-outbox': 'v0344-outbox-junit/v0344-outbox.xml',
-              'alert-delivery-failure': 'v0344-faults-junit/v0344-faults.xml',
-              'alert-archive': 'v0344-archive-junit/v0344-archive.xml',
-              'migration-compatibility': 'v0344-migration-junit/v0344-migration.xml',
-              'reliability-api': 'v0344-api-junit/v0344-api.xml',
-              'long-running-reliability-smoke': 'v0344-smoke-junit/v0344-smoke.xml',
-          }
-          import xml.etree.ElementTree as ET
-          for suite, rel in junit.items():
-              path = Path('artifacts') / rel
-              if not path.is_file():
-                  manifest['test_results'].pop(suite, None)
-                  continue
-              root = ET.parse(path).getroot()
-              ts = root if root.tag == 'testsuite' else root.find('testsuite')
-              if ts is None:
-                  continue
-              manifest['test_results'][suite] = {
-                  'junit': rel,
-                  'collected': int(ts.get('tests', 0)), 'passed': int(ts.get('tests', 0)) - int(ts.get('failures', 0)) - int(ts.get('errors', 0)) - int(ts.get('skipped', 0)),
-                  'failed': int(ts.get('failures', 0)) + int(ts.get('errors', 0)),
-                  'skipped': int(ts.get('skipped', 0)),
-                  'skip_reason': 'no skips' if int(ts.get('skipped', 0)) == 0 else '',
-              }
-          manifest['required_suites'] = list(junit)
-          Path('/tmp/v0344-ci-evidence.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2))
-          # 两阶段：先按 PENDING 收集 Git/CI/JUnit/Artifact 证据，只有核心证据全绿
-          # 才允许声明 PASS 并机器生成发布决策文档，避免任何手工回填状态。
-          core_errors = []
-          core_incomplete = []
-          for fn, kwargs in (
-              (ve.validate_git, {'repo': Path('.')}),
-              (ve.validate_ci, {}),
-              (ve.validate_tests, {}),
-              (ve.validate_artifacts, {}),
-          ):
-              e, i = fn(manifest, **kwargs)
-              core_errors += e
-              core_incomplete += i
-          core = 'FAIL' if core_errors else ('INCOMPLETE' if core_incomplete else 'PASS')
-          for item in core_errors + core_incomplete:
-              print('- CORE:', item)
-          if core == 'PASS':
-              from datetime import datetime, timezone
-              manifest['decision'] = 'PASS'
-              commit = manifest['release_commit']
-              decision_doc = Path('docs/development/rc/v0.34.4/13_RELEASE_DECISION.md')
-              decision_doc.write_text(
-                  '# Release Decision — v0.34.4\n\n'
-                  f'- Overall Status: PASS\n- Release Decision: PASS\n- CI Evidence: VERIFIED\n'
-                  f'- CI Run ID: {manifest["ci_run_id"]}\n- Verified Commit: {commit}\n'
-                  f'- Generated At: {datetime.now(timezone.utc).isoformat()}\n\n'
-                  '由 release-evidence-validation 作业从证据自动推导，禁止手工编辑。\n',
-                  encoding='utf-8')
-              # 其它报告保留发布前本地证据记录；统一追加机器生成的最终状态，
-              # 避免手工回填造成“本地 FAIL / 决策 PASS”互相矛盾。
-              for name in ('00_RC_MASTER_ACCEPTANCE_REPORT.md', '06_RELEASE_EVIDENCE_VALIDATION_REPORT.md',
-                           '10_CI_AND_TEST_MATRIX_REPORT.md', '12_REMAINING_RISKS.md'):
-                  doc = Path('docs/development/rc/v0.34.4') / name
-                  with doc.open('a', encoding='utf-8') as fh:
-                      fh.write(
-                          '\n## 最终发布状态（机器生成，禁止手工编辑）\n\n'
-                          f'- Verdict: PASS（以 13_RELEASE_DECISION.md 为准）\n'
-                          f'- Verified Commit: {commit}\n- CI Run ID: {manifest["ci_run_id"]}\n'
-                          '- 说明：上文记录的是发布前本地证据状态；最终状态由 release-evidence-validation 自动覆盖。\n')
-              manifest['documents'] = {k: {'status': 'PASS', 'commit_sha': commit}
-                                       for k in manifest['documents']}
-          errors, incomplete, derived = ve.validate(manifest, repo=Path('.'), docs_root=Path('docs/development/rc/v0.34.4'))
-          print(f'derived decision: {derived}, errors={len(errors)}, incomplete={len(incomplete)}')
-          for item in errors + incomplete:
-              print('-', item)
-          sys.exit({'PASS': 0, 'FAIL': 1, 'INCOMPLETE': 2}[derived])
-          PY
+          uv run --frozen python scripts/finalize_v0345_evidence.py \
+            --junit-dir docs/development/rc/v0.34.5/artifacts/ci-download \
+            --docs-root docs/development/rc/v0.34.5 \
+            --repo . \
+            --output docs/development/rc/v0.34.5/release-evidence.json \
+            --validation-output docs/development/rc/v0.34.5/artifacts/evidence-validation.md
+      - name: Generate RC reports from JUnit and validation
+        if: always()
+        run: |
+          uv run --frozen python scripts/generate_v0345_reports.py \
+            --manifest docs/development/rc/v0.34.5/release-evidence.json \
+            --docs-root docs/development/rc/v0.34.5 \
+            --repo .
+      - name: Upload release evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-evidence-v0345
+          path: |
+            docs/development/rc/v0.34.5/release-evidence.json
+            docs/development/rc/v0.34.5/artifacts/evidence-validation.md
+          if-no-files-found: error
+          retention-days: 30
   ci-report:
     # v0.34.1 Phase 8 (GAP-08): 汇总 JUnit 产物与各作业结果，生成 CI_REPORT.md。
     name: report (CI_REPORT.md)
@@ -1290,7 +1221,9 @@ jobs:
             --suite "alert-outbox=artifacts/v0344-outbox-junit/v0344-outbox.xml" \
             --suite "alert-delivery-failure=artifacts/v0344-faults-junit/v0344-faults.xml" \
             --suite "migration-compatibility=artifacts/v0344-migration-junit/v0344-migration.xml" \
+            --suite "postgres-reliability=artifacts/postgres-reliability-junit/postgres-reliability.xml" \
             --suite "reliability-api=artifacts/v0344-api-junit/v0344-api.xml" \
+            --suite "alert-archive=artifacts/v0344-archive-junit/v0344-archive.xml" \
             --suite "long-running-reliability-smoke=artifacts/v0344-smoke-junit/v0344-smoke.xml" \
             --job "python-lint=$J_PYTHON_LINT" \
             --job "python-tests (pytest + restore drill)=$J_PYTHON_TESTS" \
@@ -1305,46 +1238,37 @@ jobs:
             --job "reliability-tests=$J_RELIABILITY" \
             --job "long-running-reliability-smoke=$J_SMOKE" \
             --job "release-evidence-validation=$J_EVIDENCE" \
-            --output docs/development/rc/v0.34.4/CI_REPORT.md
-          cat docs/development/rc/v0.34.4/CI_REPORT.md >> "$GITHUB_STEP_SUMMARY"
+            --output docs/development/rc/v0.34.5/CI_REPORT.md
+          cat docs/development/rc/v0.34.5/CI_REPORT.md >> "$GITHUB_STEP_SUMMARY"
       - name: Verify CI report covers all required jobs
-        # v0.34.2 Phase 1：报告必须真实覆盖全部 required job / suite，且结论明确。
+        # v0.34.5：required 清单直接取自校验器代码级策略，禁止人工缩小。
         if: always()
         run: |
-          python3 - <<'PY'
+          uv run --frozen python - <<'PY'
+          import sys
           from pathlib import Path
-          report = Path("docs/development/rc/v0.34.4/CI_REPORT.md")
+          sys.path.insert(0, 'scripts')
+          import validate_release_evidence as ve
+          report = Path("docs/development/rc/v0.34.5/CI_REPORT.md")
           assert report.is_file(), "CI_REPORT.md 缺失，门禁不得放行"
           text = report.read_text(encoding="utf-8")
           assert any(f"**{status}**" in text for status in ("PASS", "FAIL", "INCOMPLETE")), (
               "报告缺少明确 Overall Status"
           )
-          required_jobs = [
-              "python-lint", "python-tests (pytest + restore drill)", "docker-image",
-              "web", "postgres", "postgres-compat-matrix", "docx-render",
-              "security-dependency-audit", "security-sast", "security-secret-scan",
-          ]
-          required_suites = [
-              "PG compat 16->16", "PG compat 17->17", "PG compat 17->16",
-              "PG compat 16->17", "reconciliation-scheduler", "sqlite-multiworker",
-              "alert-outbox", "alert-delivery-failure", "migration-compatibility",
-              "long-running-reliability-smoke",
-          ]
-          for name in required_jobs:
-              assert name in text, f"required job 未进入报告：{name}"
-          for name in required_suites:
-              assert name in text, f"required PG compat suite 未进入报告：{name}"
+          for name in [*ve.DEFAULT_REQUIRED_JOBS, *ve.DEFAULT_REQUIRED_SUITES]:
+              assert name in text, f"required job/suite 未进入报告：{name}"
           for section in ("## Required Jobs", "## JUnit Suites", "## 门禁结论",
                           "- Failed Jobs：", "- Missing Reports：", "- Invalid Reports：",
                           "- Incomplete Items："):
               assert section in text, f"报告缺少字段：{section}"
-          print("CI report verified: 13 required jobs + 11 required suites + mandatory sections present")
+          print(f"CI report verified: {len(ve.DEFAULT_REQUIRED_JOBS)} required jobs + "
+                f"{len(ve.DEFAULT_REQUIRED_SUITES)} required suites")
           PY
       - name: Upload CI report
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: ci-report
-          path: docs/development/rc/v0.34.4/CI_REPORT.md
+          path: docs/development/rc/v0.34.5/CI_REPORT.md
           if-no-files-found: error
           retention-days: 7

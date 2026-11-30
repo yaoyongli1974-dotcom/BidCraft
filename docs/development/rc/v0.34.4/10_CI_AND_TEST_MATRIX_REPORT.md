@@ -4,7 +4,7 @@
 
 - `ruff check bidcraft tests scripts`：exit 0，无错误。
 - `pytest -q tests/test_v0344_schedule_persistence.py`：12 passed。
-- `pytest -q tests/test_v0344_sqlite_lease.py`：12 passed / 1 skipped（总计 14）（PG 环境未配置，skip 有原因）。
+- `pytest -q tests/test_v0344_sqlite_lease.py`：13 passed / 1 skipped（总计 14；JUnit `artifacts/v0344-sqlite-lease.xml`：`tests=14 failures=0 errors=0 skipped=1`；PG 环境未配置，skip 有明确原因）。v0.34.4 早期手工报告曾误写为 12 passed / 1 skipped，v0.34.5 起所有数字以 JUnit XML 为唯一事实来源重新生成。
 - `pytest -q tests/test_v0344_alert_outbox.py`：24 passed。
 - `pytest -q tests/test_v0344_reliability_faults.py`：8 passed。
 - `pytest -q tests/test_v0344_alert_archive.py`：9 passed。

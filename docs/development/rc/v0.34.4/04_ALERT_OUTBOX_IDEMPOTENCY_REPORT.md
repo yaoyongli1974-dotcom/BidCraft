@@ -3,7 +3,7 @@
 ## 实现
 
 - `bidcraft/services/alert_delivery.py`：UUID4 `event_id` 在业务事务内随 `AlertEventRow` + `AlertOutbox` 一起提交；payload 上限 8192B、字段脱敏；`create_durable_event()` 原子写入。
-- 状态机 PENDING → CLAIMED → SENDING → DELIVERED / RETRY_WAIT / DEAD_LETTER / CANCELLED；`claim_outbox()` 原子条件 UPDATE + rowcount，可恢复过期 CLAIMED；`verify_claim()` token+owner+expiry 校验；`mark_delivered()` 同样 fencing，旧 Worker 不能写回。
+- 实际持久化状态机：`PENDING / RETRY_WAIT → CLAIMED → DELIVERED / RETRY_WAIT / DEAD_LETTER`。`SENDING`、`CANCELLED` 仅存在于历史枚举 `OUTBOX_STATUSES`，代码不会写入数据库；不得据此声称已持久化 SENDING 或网络 Exactly-once。`CLAIMED` 覆盖“抢占成功到回写前”的完整发送过程（HTTP 在事务外执行），不是单独的发送中状态；崩溃/超时后由租约过期恢复。`claim_outbox()` 原子条件 UPDATE + rowcount，可恢复过期 CLAIMED；`verify_claim()` token+owner+status+expiry 校验；v0.34.5 起 `mark_delivered()` / `mark_failed()` / `release_claim()` 的回写 UPDATE 全部带 fencing 条件并检查 `rowcount == 1`，旧 Worker 不能写回或释放新 Worker 的租约。
 - 有界退避（指数 + jitter + Retry-After 上限 60s，最多 6 次）；错误分类区分 408/429/5xx/网络/超时/TLS/401/403/永久 4xx；`replay_dead_letter()` 保留原 Event ID 并写 AuditLog `alert.outbox_replay`。
 - Webhook 头：`X-BidCraft-Event-ID/-Event-Type/-Delivery-Attempt/-Signature`；HMAC-SHA256 over `event_id.event_type.canonical_json`，密钥仅来自环境变量 `BIDCRAFT_ALERT_WEBHOOK_SECRET`，不落库、不记录日志；URL 凭证脱敏，响应与错误摘要限长。
 - `check_alerts(..., durable=True)` 将 AlertState 更新、AlertEvent 与 Outbox 写入放在同一事务，并由 `drain_outbox_once()` 短事务抢占后事务外投递；管理员端点 `POST /admin/alerts/outbox/dispatch` 为受 RBAC 保护的生产触发入口（默认 v0.34.3 行为保持不变）。

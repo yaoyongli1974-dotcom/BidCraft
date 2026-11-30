@@ -28,6 +28,9 @@ from ..audit import record_audit
 from ..clock import iso_utc, utc_now
 from ..models import AlertEventRow, AlertOutbox
 
+# 实际持久化转换：PENDING / RETRY_WAIT -> CLAIMED -> DELIVERED / RETRY_WAIT / DEAD_LETTER。
+# SENDING 与 CANCELLED 仅为历史枚举保留，当前代码**不会**写入数据库；
+# 不新增“只加枚举不加状态转换/超时恢复/租约接管/测试”的伪状态。
 OUTBOX_STATUSES = (
     "PENDING", "CLAIMED", "SENDING", "DELIVERED", "RETRY_WAIT", "DEAD_LETTER", "CANCELLED",
 )
@@ -253,17 +256,42 @@ def claim_outbox(db, *, worker_id: str, limit: int = 20,
 
 
 def verify_claim(db, claim: Claim, *, now: datetime | None = None) -> AlertOutbox | None:
-    """发送前/回写前都必须验证 token + owner + 未过期。"""
+    """发送前/回写前都必须验证 token + owner + 未过期。
+
+    注意：这是读操作，只能作为前置快速判断；任何状态回写仍必须在数据库层
+    用同样的 fencing 条件原子执行并检查 rowcount，否则读与写之间被其他
+    Worker 接管时会产生虚假成功（TOCTOU）。
+    """
 
     now = now or utc_now()
     row = db.get(AlertOutbox, claim.id)
     if row is None:
         return None
     if (row.claim_token != claim.token or row.claimed_by != claim.owner
+            or row.status != "CLAIMED"
             or row.claim_expires_at is None
             or row.claim_expires_at.replace(tzinfo=None) <= now):
         return None
     return row
+
+
+def _fencing_conditions(claim: Claim, now: datetime):
+    """所有状态回写共享的原子 fencing 条件（成功/失败/释放统一规则）。
+
+    条件包含 id + token + owner + 状态 CLAIMED + 租约未过期。因此旧 Worker
+    即使在 verify_claim 之后租约被接管，最终 UPDATE 也只能影响 0 行。
+    PostgreSQL 与 SQLite 使用同一套 SQLAlchemy 条件，行为一致。
+    """
+
+    table = AlertOutbox.__table__
+    return (
+        table.c.id == claim.id,
+        table.c.claim_token == claim.token,
+        table.c.claimed_by == claim.owner,
+        table.c.status == "CLAIMED",
+        table.c.claim_expires_at.is_not(None),
+        table.c.claim_expires_at > now,
+    )
 
 
 def retry_delay(attempt: int, *, error_class: str,
@@ -283,7 +311,20 @@ def mark_delivered(db, claim: Claim, *, http_status: int = 200,
     now = now or utc_now()
     row = verify_claim(db, claim, now=now)
     if row is None:
+        observability.increment("bidcraft_alert_outbox_stale_writeback_prevented_total")
         return False
+    result = db.execute(
+        update(AlertOutbox.__table__)
+        .where(*_fencing_conditions(claim, now))
+        .values(status="DELIVERED", delivered_at=now, last_http_status=int(http_status),
+                last_error_class=None, last_error_summary=None,
+                claim_token="", claimed_by="", claim_expires_at=None, updated_at=now)
+    )
+    if int(result.rowcount or 0) != 1:
+        # 租约在 verify 与 UPDATE 之间被接管：旧 Worker 必须报告失败。
+        observability.increment("bidcraft_alert_outbox_stale_writeback_prevented_total")
+        return False
+    # 只有数据库状态真正切换成功才递增成功指标。
     observability.increment("bidcraft_alert_outbox_delivered_total")
     if row.created_at is not None:
         observability.observe(
@@ -291,14 +332,6 @@ def mark_delivered(db, claim: Claim, *, http_status: int = 200,
             max(0.0, (now.replace(tzinfo=None)
                       - row.created_at.replace(tzinfo=None)).total_seconds()),
         )
-    db.execute(
-        update(AlertOutbox.__table__)
-        .where(AlertOutbox.__table__.c.id == claim.id)
-        .where(AlertOutbox.__table__.c.claim_token == claim.token)
-        .values(status="DELIVERED", delivered_at=now, last_http_status=int(http_status),
-                last_error_class=None, last_error_summary=None,
-                claim_token="", claimed_by="", claim_expires_at=None, updated_at=now)
-    )
     return True
 
 
@@ -311,18 +344,17 @@ def mark_failed(db, claim: Claim, *, error_class: str, summary: str,
     now = now or utc_now()
     row = verify_claim(db, claim, now=now)
     if row is None:
+        observability.increment("bidcraft_alert_outbox_stale_writeback_prevented_total")
         return False
     attempt = int(row.attempt_count or 0)
-    observability.increment("bidcraft_alert_outbox_retry_total")
     dead = error_class in {"TLS_ERROR", "INVALID_URL", "CONFIGURATION", "PERMANENT_4XX"}
     if attempt >= policy.max_attempts:
         dead = True
     delay = retry_delay(attempt, error_class=error_class,
                         retry_after=retry_after, policy=policy)
-    db.execute(
+    result = db.execute(
         update(AlertOutbox.__table__)
-        .where(AlertOutbox.__table__.c.id == claim.id)
-        .where(AlertOutbox.__table__.c.claim_token == claim.token)
+        .where(*_fencing_conditions(claim, now))
         .values(
             status="DEAD_LETTER" if dead else "RETRY_WAIT",
             next_retry_at=None if dead else now + timedelta(seconds=delay),
@@ -332,23 +364,36 @@ def mark_failed(db, claim: Claim, *, error_class: str, summary: str,
             claim_token="", claimed_by="", claim_expires_at=None, updated_at=now,
         )
     )
+    if int(result.rowcount or 0) != 1:
+        observability.increment("bidcraft_alert_outbox_stale_writeback_prevented_total")
+        return False
+    # 指标只在状态真正落库后递增，保证监控与数据库状态一致。
+    observability.increment("bidcraft_alert_outbox_retry_total")
     if dead:
         observability.increment("bidcraft_alert_outbox_dead_letter_total")
     return True
 
 
-def release_claim(db, claim: Claim) -> bool:
-    """异常释放：清掉 claim，保留 attempt_count，交给 TTL/下一次扫描恢复。"""
+def release_claim(db, claim: Claim, *, now: datetime | None = None) -> bool:
+    """异常释放：清掉 claim，保留 attempt_count，交给 TTL/下一次扫描恢复。
 
+    与成功/失败回写共用 fencing 条件，旧 Worker 无法释放新 Worker 的租约。
+    """
+
+    now = now or utc_now()
+    if verify_claim(db, claim, now=now) is None:
+        observability.increment("bidcraft_alert_outbox_stale_writeback_prevented_total")
+        return False
     result = db.execute(
         update(AlertOutbox.__table__)
-        .where(AlertOutbox.__table__.c.id == claim.id)
-        .where(AlertOutbox.__table__.c.claim_token == claim.token)
-        .where(AlertOutbox.__table__.c.claimed_by == claim.owner)
+        .where(*_fencing_conditions(claim, now))
         .values(status="RETRY_WAIT", claim_token="", claimed_by="",
-                claim_expires_at=None, next_retry_at=utc_now(), updated_at=utc_now())
+                claim_expires_at=None, next_retry_at=now, updated_at=now)
     )
-    return int(result.rowcount or 0) == 1
+    if int(result.rowcount or 0) != 1:
+        observability.increment("bidcraft_alert_outbox_stale_writeback_prevented_total")
+        return False
+    return True
 
 
 def replay_dead_letter(db, *, event_id: str, actor: dict[str, Any]) -> bool:
@@ -422,31 +467,34 @@ def deliver_one(db, claim: Claim, *, transport: Transport = default_transport,
         return "STALE_CLAIM"
     webhook = (url if url is not None else webhook_url()).strip()
     if not webhook:
-        mark_failed(db, claim, error_class="CONFIGURATION", summary="webhook not configured",
-                    now=now, policy=policy)
-        return "DEAD_LETTER"
+        return "DEAD_LETTER" if mark_failed(
+            db, claim, error_class="CONFIGURATION", summary="webhook not configured",
+            now=now, policy=policy,
+        ) else "STALE_CLAIM"
     payload = dict(row.payload or {})
     attempt = int(row.attempt_count or 1)
     try:
         status, body = deliver_http(webhook, payload, attempt, timeout, transport)
     except Exception as exc:  # noqa: BLE001 - 网络异常必须分类，不能虚报成功
         error_class, retry_after = classify_delivery_failure(exc)
-        mark_failed(db, claim, error_class=error_class,
-                    summary=f"{type(exc).__name__}: {sanitize_error(body_of(exc))}",
-                    http_status=None, retry_after=retry_after, now=now, policy=policy)
+        if not mark_failed(db, claim, error_class=error_class,
+                           summary=f"{type(exc).__name__}: {sanitize_error(body_of(exc))}",
+                           http_status=None, retry_after=retry_after, now=now, policy=policy):
+            return "STALE_CLAIM"
         return error_class
     if 200 <= status < 300:
-        mark_delivered(db, claim, http_status=status, now=now)
-        return "DELIVERED"
+        return "DELIVERED" if mark_delivered(db, claim, http_status=status, now=now) else "STALE_CLAIM"
     if status == 429:
-        mark_failed(db, claim, error_class="RETRYABLE_HTTP",
-                    summary=f"http {status}: {sanitize_error(body)}", http_status=status,
-                    retry_after=parse_retry_after(body), now=now, policy=policy)
-        return "RETRY_WAIT"
+        return "RETRY_WAIT" if mark_failed(
+            db, claim, error_class="RETRYABLE_HTTP",
+            summary=f"http {status}: {sanitize_error(body)}", http_status=status,
+            retry_after=parse_retry_after(body), now=now, policy=policy,
+        ) else "STALE_CLAIM"
     error_class, _ = classify_delivery_failure(Exception(), http_status=status)
-    mark_failed(db, claim, error_class=error_class,
-                summary=f"http {status}: {sanitize_error(body)}", http_status=status,
-                now=now, policy=policy)
+    if not mark_failed(db, claim, error_class=error_class,
+                       summary=f"http {status}: {sanitize_error(body)}", http_status=status,
+                       now=now, policy=policy):
+        return "STALE_CLAIM"
     return "RETRY_WAIT" if error_class == "RETRYABLE_HTTP" else "DEAD_LETTER"
 
 

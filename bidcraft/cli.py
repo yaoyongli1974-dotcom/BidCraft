@@ -1386,11 +1386,17 @@ def backup(
                 # 把口令写进 URI（真值或 "***"），pg_dump 会拿它覆盖 PGPASSWORD。
                 user = f"{url.username}@" if url.username else ""
                 port = f":{url.port}" if url.port else ""
-                libpq_uri = f"postgresql://{user}{url.host}{port}/{url.database or ''}"
+                libpq_uri = f"postgresql://{user}{url.host or ''}{port}/{url.database or ''}"
                 dump = Path(tmp) / "dump.sql"
                 env = os.environ.copy()
                 if url.password:
                     env["PGPASSWORD"] = url.password
+                # Unix socket DSN 常把 host 放在 query 中（...?host=/var/run/postgresql），
+                # 此时 SQLAlchemy 的 url.host 为 None；若直接拼进 libpq URI，
+                # pg_dump 会把字面量 "None" 当成主机名。改由 PGHOST 传递真实 socket 路径。
+                query_host = dict(url.query).get("host")
+                if not url.host and isinstance(query_host, str) and query_host:
+                    env["PGHOST"] = query_host
                 dump_args = ["pg_dump", "--no-owner", "--no-privileges"]
                 if _pg_dump_supports("--single-transaction"):
                     dump_args.append("--single-transaction")

@@ -534,10 +534,15 @@ def run_postgres_restore_drill(
             # 原始 dump 的 SHA256 已校验完毕；兼容处理只作用于临时副本。
             user = f"{target.username}@" if target.username else ""
             port = f":{target.port}" if target.port else ""
-            libpq_uri = f"postgresql://{user}{target.host}{port}/{target.database or ''}"
+            libpq_uri = f"postgresql://{user}{target.host or ''}{port}/{target.database or ''}"
             env = os.environ.copy()
             if target.password:
                 env["PGPASSWORD"] = target.password
+            # Unix socket DSN 的 host 可能位于 query（...?host=/var/run/postgresql），
+            # SQLAlchemy url.host 为 None；通过 PGHOST 传递，避免拼接出 hostname "None"。
+            query_host = dict(target.query).get("host")
+            if not target.host and isinstance(query_host, str) and query_host:
+                env["PGHOST"] = query_host
             env["PATH"] = str(Path(psql_bin).resolve().parent) + os.pathsep + env.get("PATH", "")
             server_version = _target_server_version(psql_bin, libpq_uri, env)
             header_source, _header_dump = _read_dump_versions(dump_file)
