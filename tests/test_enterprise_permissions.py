@@ -201,3 +201,84 @@ def test_export_includes_enterprise_membership_and_shared_assets(db, ids):
     ]
     assert [item["id"] for item in manifest["shared_qualifications"]] == [shared_id]
     assert [item["id"] for item in manifest["shared_personnel"]] == [person_id]
+
+
+def _api_client(username: str):
+    from fastapi.testclient import TestClient
+    from bidcraft.api import create_app
+
+    client = TestClient(create_app())
+    response = client.post(
+        "/auth/register",
+        json={
+            "username": username,
+            "password": "perm-pass-1",
+            "display_name": username,
+            "accept_terms": True,
+        },
+    )
+    assert response.status_code == 201, response.text
+    return client, response.json()["user"]
+
+
+def test_member_can_upload_shared_qualification_and_personnel_evidence(db):
+    from bidcraft import personnel, qualifications
+    from bidcraft.db import session_scope
+    from bidcraft.enterprise import assets
+
+    owner_client, owner_user = _api_client("ev-owner")
+    member_client, member_user = _api_client("ev-member")
+    outsider_client, _outsider_user = _api_client("ev-outsider")
+
+    with session_scope() as session:
+        enterprise = assets.create_enterprise(session, owner_user, "证据共享企业")
+        assets.add_member(session, owner_user, enterprise.id, "ev-member", role="member")
+        shared = qualifications.create_qualification(
+            session,
+            owner_user,
+            {"kind": "license", "name": "共享资质证据", "cert_no": "EV-001"},
+            enterprise_id=enterprise.id,
+        )
+        person = personnel.create_enterprise_personnel(
+            session,
+            owner_user,
+            enterprise.id,
+            {"name": "证据人员", "cert_no": "EV-P-001"},
+        )
+        qid, pid = shared.id, person.id
+
+    png = b"\x89PNG\r\n\x1a\nmember-evidence"
+
+    # 成员可以上传、读取、删除共享资质证据
+    up = member_client.post(
+        f"/my/qualifications/{qid}/evidence",
+        files={"file": ("共享资质.png", png, "image/png")},
+    )
+    assert up.status_code == 201, up.text
+    assert up.json()["evidence"][0]["filename"] == "共享资质.png"
+    got = member_client.get(f"/my/qualifications/{qid}/evidence/共享资质.png")
+    assert got.status_code == 200 and got.content == png
+    assert member_client.delete(
+        f"/my/qualifications/{qid}/evidence/共享资质.png"
+    ).status_code == 200
+
+    # 成员可以上传共享人员证据
+    up2 = member_client.post(
+        f"/my/personnel/{pid}/evidence",
+        files={"file": ("人员证书.png", png + b"2", "image/png")},
+    )
+    assert up2.status_code == 201, up2.text
+    assert up2.json()["evidence"][0]["filename"] == "人员证书.png"
+    assert member_client.delete(
+        f"/my/personnel/{pid}/evidence/人员证书.png"
+    ).status_code == 200
+
+    # 非成员仍然无权访问
+    assert outsider_client.post(
+        f"/my/qualifications/{qid}/evidence",
+        files={"file": ("越权.png", png + b"3", "image/png")},
+    ).status_code == 404
+    assert outsider_client.post(
+        f"/my/personnel/{pid}/evidence",
+        files={"file": ("越权.png", png + b"4", "image/png")},
+    ).status_code == 404

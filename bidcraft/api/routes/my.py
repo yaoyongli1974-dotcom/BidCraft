@@ -247,7 +247,8 @@ async def upload_my_qualification_evidence(
     content = await file.read(qualifications.MAX_EVIDENCE_BYTES + 1)
     with session_scope() as db:
         user = billing_user(db)
-        row = qualifications.get_qualification(db, user, qualification_id)
+        # 企业共享资质：成员也可上传证据（私有记录仍仅所有者可见）。
+        row = qualifications.get_visible_qualification(db, user, qualification_id)
         try:
             entry = qualifications.add_evidence(db, row, raw_name, content)
         except qualifications.DuplicateRecord as exc:
@@ -269,7 +270,7 @@ def my_qualification_evidence(
 ) -> FileResponse:
     with session_scope() as db:
         user = billing_user(db)
-        row = qualifications.get_qualification(db, user, qualification_id)
+        row = qualifications.get_visible_qualification(db, user, qualification_id)
         path = qualifications.evidence_path(db, row, filename)
         media = mimetypes.guess_type(path.name)[0]
         return FileResponse(path, media_type=media, filename=path.name)
@@ -281,7 +282,7 @@ def delete_my_qualification_evidence(
 ) -> dict[str, Any]:
     with session_scope() as db:
         user = billing_user(db)
-        row = qualifications.get_qualification(db, user, qualification_id)
+        row = qualifications.get_visible_qualification(db, user, qualification_id)
         name = qualifications.delete_evidence(db, row, filename)
         audit(
             db,
@@ -364,7 +365,8 @@ async def upload_my_personnel_evidence(
     content = await file.read(personnel.MAX_EVIDENCE_BYTES + 1)
     with session_scope() as db:
         user = billing_user(db)
-        row = personnel.find_personnel(db, user, person_id)
+        # 企业共享人员：成员也可上传证据。
+        row = personnel.find_visible_personnel(db, user, person_id)
         try:
             entry = personnel.add_evidence(db, row, raw_name, content)
         except qualifications.DuplicateRecord as exc:
@@ -384,7 +386,7 @@ async def upload_my_personnel_evidence(
 def my_personnel_evidence(person_id: str, filename: str) -> FileResponse:
     with session_scope() as db:
         user = billing_user(db)
-        row = personnel.find_personnel(db, user, person_id)
+        row = personnel.find_visible_personnel(db, user, person_id)
         path = personnel.evidence_path(db, row, filename)
         media = mimetypes.guess_type(path.name)[0]
         return FileResponse(path, media_type=media, filename=path.name)
@@ -396,7 +398,7 @@ def delete_my_personnel_evidence(
 ) -> dict[str, Any]:
     with session_scope() as db:
         user = billing_user(db)
-        row = personnel.find_personnel(db, user, person_id)
+        row = personnel.find_visible_personnel(db, user, person_id)
         name = personnel.delete_evidence(db, row, filename)
         audit(
             db,
