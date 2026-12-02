@@ -345,7 +345,7 @@ jobs:
 
       - name: Upload pytest report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: pytest-junit
           path: /tmp/pytest-results.xml
@@ -659,7 +659,7 @@ jobs:
 
       - name: Upload PostgreSQL report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: postgres-junit
           path: /tmp/pg-results.xml
@@ -675,7 +675,7 @@ jobs:
             tests/postgres/test_v0345_outbox_fencing_pg.py
       - name: Upload PostgreSQL reliability report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: postgres-reliability-junit
           path: /tmp/postgres-reliability.xml
@@ -827,7 +827,7 @@ jobs:
 
       - name: Upload compatibility matrix JUnit
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: pg-compat-${{ matrix.source }}-to-${{ matrix.postgres }}-junit
           path: /tmp/pg-compat-results.xml
@@ -937,7 +937,7 @@ jobs:
 
       - name: Upload DOCX report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: docx-junit
           path: /tmp/docx-results.xml
@@ -1066,31 +1066,31 @@ jobs:
         run: uv run --frozen pytest -q --junitxml=/tmp/v0344-api.xml tests/test_v0344_reliability_api.py tests/test_v0344_release_evidence.py
       - name: Upload scheduler JUnit
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with: { name: v0344-scheduler-junit, path: /tmp/v0344-scheduler.xml, if-no-files-found: error }
       - name: Upload sqlite lease JUnit
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with: { name: v0344-sqlite-lease-junit, path: /tmp/v0344-sqlite-lease.xml, if-no-files-found: error }
       - name: Upload outbox JUnit
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with: { name: v0344-outbox-junit, path: /tmp/v0344-outbox.xml, if-no-files-found: error }
       - name: Upload fault injection JUnit
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with: { name: v0344-faults-junit, path: /tmp/v0344-faults.xml, if-no-files-found: error }
       - name: Upload archive JUnit
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with: { name: v0344-archive-junit, path: /tmp/v0344-archive.xml, if-no-files-found: error }
       - name: Upload migration JUnit
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with: { name: v0344-migration-junit, path: /tmp/v0344-migration.xml, if-no-files-found: error }
       - name: Upload API/evidence JUnit
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with: { name: v0344-api-junit, path: /tmp/v0344-api.xml, if-no-files-found: error }
 
   long-running-reliability-smoke:
@@ -1114,7 +1114,7 @@ jobs:
         run: uv run --frozen pytest -q --junitxml=/tmp/v0344-smoke.xml tests/test_v0344_reliability_faults.py::test_four_worker_concurrent_lease_and_schedule_integrity
       - name: Upload smoke JUnit
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with: { name: v0344-smoke-junit, path: /tmp/v0344-smoke.xml, if-no-files-found: error }
 
   release-evidence-validation:
@@ -1188,7 +1188,7 @@ jobs:
           echo "diagnostic report generation exit code: ${report_rc}"
       - name: Upload release evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-evidence-v0345
           path: |
@@ -1293,7 +1293,7 @@ jobs:
           echo "diagnostic report generation exit code: ${report_rc}"
       - name: Upload final release decision
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-decision-v0346
           path: |
@@ -1421,7 +1421,7 @@ jobs:
           PY
       - name: Upload CI report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ci-report
           path: docs/development/rc/v0.34.5/CI_REPORT.md
