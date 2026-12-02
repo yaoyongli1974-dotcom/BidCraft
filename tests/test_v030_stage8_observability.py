@@ -266,7 +266,8 @@ def test_health_routes_and_total_route_count():
     # v0.34.3 新增 4 个管理员告警生命周期路由（列表/详情/事件/确认）。
     # v0.34.4 新增 6 个管理员可靠性路由（Outbox 列表/健康/派发/重放、对账健康、可靠性摘要）。
     # v0.34.8 新增 1 条重排推理探针路由（POST /admin/models/{model_id}/rerank-probe）。
-    assert sum(len(mod.router.routes) for mod in modules) == 290
+    # 新增误传招标文件删除路由（DELETE /projects/{ref}/sources/{source_id}）。
+    assert sum(len(mod.router.routes) for mod in modules) == 291
 
 
 def test_serve_passes_json_access_log_config_with_request_id_filter(db, monkeypatch):

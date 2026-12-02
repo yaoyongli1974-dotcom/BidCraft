@@ -1559,6 +1559,31 @@
   background: var(--jade-soft);
 }
 
+.source-delete {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--danger, #b4443f);
+  font: inherit;
+  font-size: 10px;
+  font-weight: 500;
+  white-space: nowrap;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.source-delete:hover:not(:disabled) {
+  background: rgba(180, 68, 63, 0.1);
+}
+
+.source-delete:disabled {
+  opacity: 0.55;
+  cursor: progress;
+}
+
 .source-table-foot {
   display: flex;
   justify-content: space-between;

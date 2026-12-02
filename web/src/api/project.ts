@@ -560,6 +560,12 @@ export function uploadSource(
   )
 }
 
+export const deleteSource = (ref: string, sourceId: string) =>
+  request<UploadResult>(
+    `/projects/${encodeURIComponent(ref)}/sources/${encodeURIComponent(sourceId)}`,
+    { method: 'DELETE' },
+  )
+
 export const parseProject = (ref: string) =>
   request<ParseResult>(`/projects/${encodeURIComponent(ref)}/parse`, { method: 'POST' })
 

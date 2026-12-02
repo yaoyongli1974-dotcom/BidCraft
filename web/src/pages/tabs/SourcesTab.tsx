@@ -9,11 +9,12 @@ import {
   Info,
   LockKeyhole,
   RefreshCw,
+  Trash2,
   UploadCloud,
   X,
 } from 'lucide-react'
 import { useWorkspace } from '../useWorkspace'
-import { parseProject, sourceFileUrl, uploadSource } from '../../api/project'
+import { deleteSource, parseProject, sourceFileUrl, uploadSource } from '../../api/project'
 import { messageOf } from '../../lib/http'
 import type { SourceFile } from '../../lib/types'
 import {
@@ -64,10 +65,17 @@ export function SourcesTab() {
   const [dragActive, setDragActive] = useState(false)
   const [uploading, setUploading] = useState<{ name: string; percent: number } | null>(null)
   const [parsing, setParsing] = useState(false)
+  const [deleting, setDeleting] = useState<string | null>(null)
   const [feedback, setFeedback] = useState<ParseFeedback | null>(null)
   const [justCreated, setJustCreated] = useState(
     Boolean((location.state as { justCreated?: boolean } | null)?.justCreated),
   )
+
+  // 不新增字段：最早的招标文件即为当前准本，供用户判断该删哪一份。
+  const primaryId = sources
+    .filter((source) => source.role === 'tender')
+    .map((source) => ({ id: source.id, created: source.created_at || '' }))
+    .sort((a, b) => a.created.localeCompare(b.created))[0]?.id
 
   const openPicker = () => {
     if (!canWrite || uploading) return
@@ -90,6 +98,7 @@ export function SourcesTab() {
     if (!valid.length) return
 
     const collectedNotes: string[] = []
+    const collectedWarnings: string[] = []
     let lastMissing: string[] = []
     for (const file of valid) {
       setUploading({ name: file.name, percent: 0 })
@@ -98,6 +107,7 @@ export function SourcesTab() {
           setUploading({ name: file.name, percent }),
         )
         collectedNotes.push(...(result.notes || []))
+        collectedWarnings.push(...(result.identity_warnings || []))
         lastMissing = result.missing_required || []
       } catch (error) {
         toast.error(`「${file.name}」上传失败`, messageOf(error))
@@ -119,6 +129,9 @@ export function SourcesTab() {
       )
     } else {
       toast.success('解析完成', '请查看下方解析提示，并校订事实台账。')
+    }
+    if (collectedWarnings.length > 0) {
+      toast.warning('可能传错了招标文件', collectedWarnings.join(' '))
     }
   }
 
@@ -147,6 +160,28 @@ export function SourcesTab() {
       toast.error('重新解析失败', messageOf(error))
     } finally {
       setParsing(false)
+    }
+  }
+
+  const handleDelete = async (source: SourceFile) => {
+    if (!canWrite) return
+    const accepted = await confirm({
+      title: '删除这份招标文件？',
+      description: `将移除「${source.filename}」，并用剩余招标文件重新抽取事实、重建台账。`,
+      note: '人工确认或手动填写的事实不会被自动覆盖；删除后原件不可恢复。',
+      confirmLabel: '删除并重建',
+      tone: 'danger',
+    })
+    if (!accepted) return
+    setDeleting(source.id)
+    try {
+      await deleteSource(ref, source.id)
+      await Promise.all([reloadProject(), reloadSources()])
+      toast.success('已删除并重建台账', `已移除「${source.filename}」。`)
+    } catch (error) {
+      toast.error('删除招标文件失败', messageOf(error))
+    } finally {
+      setDeleting(null)
     }
   }
 
@@ -380,7 +415,7 @@ export function SourcesTab() {
             <EmptyState
               icon={FileText}
               title="还没有招标文件"
-              description="从左侧拖入文件，或点击上传。第一份文件会被标记为招标文件。"
+              description="从左侧拖入文件，或点击上传。传错了可以在文件列表中删除，随后会自动重建台账。"
               actions={
                 <Button variant="primary" size="sm" onClick={openPicker}>
                   选择文件
@@ -390,14 +425,22 @@ export function SourcesTab() {
           ) : (
             <div className="source-list">
               {sources.map((source) => (
-                <SourceRow key={source.id} refId={ref} source={source} />
+                <SourceRow
+                  key={source.id}
+                  refId={ref}
+                  source={source}
+                  primary={source.id === primaryId}
+                  canWrite={canWrite}
+                  deleting={deleting === source.id}
+                  onDelete={handleDelete}
+                />
               ))}
             </div>
           )}
 
           <div className="source-table-foot">
             <span>解析结果可在「事实台账」中逐项校订。</span>
-            <span className="mono">原件可下载 · 只读</span>
+            <span className="mono">原件可下载 · 误传可删除重建</span>
           </div>
         </section>
       </div>
@@ -405,7 +448,16 @@ export function SourcesTab() {
   )
 }
 
-function SourceRow({ refId, source }: { refId: string; source: SourceFile }) {
+interface SourceRowProps {
+  refId: string
+  source: SourceFile
+  primary: boolean
+  canWrite: boolean
+  deleting: boolean
+  onDelete: (source: SourceFile) => void
+}
+
+function SourceRow({ refId, source, primary, canWrite, deleting, onDelete }: SourceRowProps) {
   const meta = parseState(source.parse_state)
   const extension = source.filename.split('.').pop()?.toLowerCase()
   const Icon = extension === 'xlsx' || extension === 'xlsm' ? FileSpreadsheet : FileText
@@ -424,6 +476,11 @@ function SourceRow({ refId, source }: { refId: string; source: SourceFile }) {
             {meta.label}
           </Badge>
           <span className="source-role">{role}</span>
+          {primary && (
+            <Badge tone="accent" subtle>
+              当前准本
+            </Badge>
+          )}
         </div>
         <div className="source-meta">
           <span>{source.page_count ? `${source.page_count} 页` : '页数未知'}</span>
@@ -452,6 +509,18 @@ function SourceRow({ refId, source }: { refId: string; source: SourceFile }) {
           <Download size={13} />
           下载原件
         </a>
+        {canWrite && (
+          <button
+            type="button"
+            className="source-delete"
+            onClick={() => onDelete(source)}
+            disabled={deleting}
+            title={deleting ? '正在删除并重建台账…' : '删除这份招标文件并重建台账'}
+          >
+            <Trash2 size={13} />
+            {deleting ? '处理中…' : '删除并重建'}
+          </button>
+        )}
         {source.parse_state === 'failed' ? (
           <Badge tone="danger" subtle>
             需处理

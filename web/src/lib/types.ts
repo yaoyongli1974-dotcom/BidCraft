@@ -967,6 +967,7 @@ export interface UploadResult {
   ledger_summary?: LedgerSummary
   notes?: string[]
   missing_required?: string[]
+  identity_warnings?: string[]
 }
 
 export interface ParseResult {

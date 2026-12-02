@@ -59,7 +59,8 @@ def test_domain_routers_are_importable_and_populated():
     # 对账健康、可靠性摘要），精确计数防止路由被静默移除。
     # v0.34.8 新增 1 条重排推理探针路由（admin.py:
     # POST /admin/models/{model_id}/rerank-probe）。
-    assert sum(len(mod.router.routes) for mod in modules) == 290
+    # 新增误传招标文件删除路由（projects.py: DELETE /projects/{ref}/sources/{source_id}）。
+    assert sum(len(mod.router.routes) for mod in modules) == 291
 
 
 def test_route_modules_do_not_import_api_module_through_package():

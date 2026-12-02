@@ -28,6 +28,9 @@ from ...generation.coverage import (  # noqa: E402
     calculate_score_coverage,
     validate_scoring_coverage,
 )
+from ...parsing.extract import extract_fields  # noqa: E402
+from ...pipeline import defer_unlink  # noqa: E402
+from ...tender_identity import identity_warnings  # noqa: E402
 from ..shared import (  # noqa: F401
     BATCH_STALE_SECONDS,
     BOQ_UPLOAD_SUFFIXES,
@@ -1314,6 +1317,9 @@ async def upload(ref: str, file: UploadFile = File(...)) -> dict[str, Any]:
         with session_scope() as db:
             project, _role = _project(db, ref)
             _require_write(_role)
+            # 编号基线必须在解析前取：parse_project 会把新抽取的编号写回 meta。
+            baseline_meta = dict(project.meta or {})
+            profile_name = str(profile.load(project).get("project_name") or "")
             source = add_source(db, project, target)
             try:
                 ledger, info = parse_project(db, project.id)
@@ -1322,6 +1328,28 @@ async def upload(ref: str, file: UploadFile = File(...)) -> dict[str, Any]:
                 if isinstance(exc, ValueError):
                     raise HTTPException(status_code=400, detail=str(exc)) from exc
                 raise
+            # 台账是全部招标文件的合并结果，第二份错传文件的编号可能被第一份
+            # 盖住；这里只读本次上传文件自己的文本，避免漏报。
+            fields, _sections = extract_fields(
+                source.text_content or "", [], load_package(project.package)
+            )
+
+            def _extracted(key: str) -> str:
+                item = fields.get(key)
+                return str(item.value or "") if item is not None else ""
+
+            warnings = identity_warnings(
+                project_name=str(project.name or ""),
+                profile_name=profile_name,
+                project_number=str(baseline_meta.get("number") or ""),
+                tender_number=str(baseline_meta.get("tender_number") or ""),
+                extracted_name=_extracted("project.name") or str(ledger.value("project.name") or ""),
+                extracted_number=_extracted("project.number") or str(ledger.value("project.number") or ""),
+                extracted_tender_number=_extracted("tender.number")
+                or str(ledger.value("tender.number") or ""),
+            )
+            if warnings:
+                audit(db, project.id, "source.identity_warning", {"warnings": warnings})
             if info.get("parse_warnings"):
                 audit(
                     db,
@@ -1335,7 +1363,65 @@ async def upload(ref: str, file: UploadFile = File(...)) -> dict[str, Any]:
                 "ledger_summary": ledger_summary(ledger),
                 "notes": info["notes"],
                 "missing_required": [item.key for item in ledger.missing_required()],
+                "identity_warnings": warnings,
             }
+
+
+@router.delete("/projects/{ref}/sources/{source_id}")
+def delete_source(ref: str, source_id: str) -> dict[str, Any]:
+    """删除误传的招标文件，并用剩余招标文件重建事实台账。
+
+    文件删除通过 defer_unlink 绑定事务：后续解析失败回滚时原件仍在。
+    """
+
+    with session_scope() as db:
+        project, _role = _project(db, ref)
+        _require_write(_role)
+        source = db.get(SourceFile, source_id)
+        if (
+            source is None
+            or source.project_id != project.id
+            or source.role not in TENDER_SOURCE_ROLES
+        ):
+            raise LookupError(f"文件不存在: {source_id}")
+        filename, stored_path = source.filename, source.stored_path
+
+        # save_ledger 按 key 覆盖，不会删除只存在于被删文件中的事实；
+        # 先清掉这些行，剩余文件重新解析后台账才不会残留旧口径。
+        db.execute(
+            delete(Fact).where(Fact.project_id == project.id, Fact.source_file_id == source.id)
+        )
+        db.delete(source)
+        db.flush()
+        defer_unlink(db, Path(stored_path))
+
+        remaining = list(
+            db.scalars(
+                select(SourceFile).where(
+                    SourceFile.project_id == project.id, SourceFile.role == "tender"
+                )
+            )
+        )
+        if remaining:
+            ledger, info = parse_project(db, project.id)
+            notes = list(info.get("notes") or [])
+        else:
+            # 没有招标文件可解析：清空台账而不是调用 parse_project（会抛错）。
+            for model in (Fact, Material, Parameter, ScoringItem, Requirement, Risk):
+                db.execute(delete(model).where(model.project_id == project.id))
+            project.status = "intake"
+            db.flush()
+            ledger = load_ledger(db, project.id)
+            notes = []
+
+        audit(db, project.id, "source.delete", {"filename": filename})
+        return {
+            "project": _project_payload(project, _project_stats(db, project.id)),
+            "ledger_summary": ledger_summary(ledger),
+            "notes": notes,
+            "missing_required": [item.key for item in ledger.missing_required()],
+            "identity_warnings": [],
+        }
 
 
 @router.get("/projects/{ref}/sources/{source_id}/file")
