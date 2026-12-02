@@ -1,5 +1,5 @@
 import { ApiError, asArray, jsonBody, request, uploadForm } from '../lib/http'
-import type { Health, PackageInfo, Personnel, PersonnelInput, PreflightItem, PreflightReport, Qualification, QualificationEvidence, QualificationInput, UserDoc, UserDocUploadResult } from '../lib/types'
+import type { CertificateDraft, CertificateTarget, Health, PackageInfo, Personnel, PersonnelInput, PreflightItem, PreflightReport, Qualification, QualificationEvidence, QualificationInput, UserDoc, UserDocUploadResult } from '../lib/types'
 import { MAX_SOCIAL_MONTHS, asBool, asNullableNumber, asNumber, asText, normalizePackageInfo, normalizePreflightItem, normalizeQualificationEvidence, normalizeQualificationKind, normalizeQualificationStatus, normalizeUserDoc, personnelPath, qualificationPath, requirePersonnel, requireQualification, unwrapPersonnel } from './shared'
 
 // ---------------------------------------------------------------- tender domain
@@ -88,6 +88,84 @@ export async function getQualifications(
   return items
     .map(normalizeQualification)
     .filter((item): item is Qualification => item !== null)
+}
+
+/**
+ * 读取单条资质。与列表接口不同，该接口也可以返回企业共享的资质，
+ * 用于自查清单中关联到共享资质的证据管理。
+ */
+export async function getQualification(id: string): Promise<Qualification> {
+  const data = await request<unknown>(qualificationPath(id))
+  return requireQualification(data)
+}
+
+function normalizeConfidence(value: unknown): number {
+  const text = asText(value).trim().toLowerCase()
+  if (text === 'high') return 0.9
+  if (text === 'medium') return 0.6
+  if (text === 'low') return 0.3
+  let confidence = asNumber(value, 0)
+  if (confidence > 1) confidence /= 100
+  return Math.max(0, Math.min(1, confidence))
+}
+
+/**
+ * 归一化证书识别草稿。只预填表单，不写库；`fallbackTarget` 用于后端
+ * 未回传 target 时保持调用方的目标台账。
+ */
+export function normalizeCertificateDraft(
+  value: unknown,
+  fallbackTarget: CertificateTarget = 'qualification',
+): CertificateDraft | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  const raw = value as Record<string, unknown>
+  const rawTarget = asText(raw.target).trim().toLowerCase()
+  const target: CertificateTarget =
+    rawTarget === 'personnel' || rawTarget === 'qualification'
+      ? rawTarget
+      : fallbackTarget
+  const months = asNullableNumber(raw.social_months)
+  return {
+    target,
+    kind: normalizeQualificationKind(raw.kind),
+    name: asText(raw.name).trim(),
+    holder: asText(raw.holder).trim(),
+    cert_no: asText(raw.cert_no).trim(),
+    issuer: asText(raw.issuer).trim(),
+    valid_from: asText(raw.valid_from) || null,
+    valid_to: asText(raw.valid_to) || null,
+    title: asText(raw.title).trim(),
+    specialty: asText(raw.specialty).trim(),
+    social_months:
+      months === null || Number.isNaN(months)
+        ? null
+        : Math.max(0, Math.min(MAX_SOCIAL_MONTHS, months)),
+    confidence: normalizeConfidence(raw.confidence),
+    warnings: Array.isArray(raw.warnings)
+      ? raw.warnings
+          .map((item) => asText(item).trim())
+          .filter((item) => item.length > 0)
+      : [],
+    raw_text_preview: asText(raw.raw_text_preview),
+  }
+}
+
+/** multipart 上传证书并识别关键信息；只返回草稿，不写库。 */
+export async function recognizeCertificate(
+  file: File,
+  target: CertificateTarget,
+): Promise<CertificateDraft> {
+  const form = new FormData()
+  form.append('file', file)
+  form.append('target', target)
+  const payload = await uploadForm<unknown>('/my/certificates/recognize', form, {
+    networkMessage: '识别证书失败：无法连接本地服务，请确认后端已启动。',
+  })
+  const draft = normalizeCertificateDraft(payload, target)
+  if (!draft) {
+    throw new ApiError(500, null, '服务端返回的识别结果无法解析，请重试。')
+  }
+  return draft
 }
 
 export async function createQualification(
@@ -213,6 +291,13 @@ export function normalizePersonnel(value: unknown): Personnel | null {
     title: asText(raw.title),
     specialty: asText(raw.specialty),
     cert_no: asText(raw.cert_no),
+    cert_name: asText(raw.cert_name),
+    issuer: asText(raw.issuer),
+    valid_from: asText(raw.valid_from) || null,
+    valid_to: asText(raw.valid_to) || null,
+    evidence: asArray<unknown>(raw.evidence, 'evidence')
+      .map(normalizeQualificationEvidence)
+      .filter((item): item is QualificationEvidence => item !== null),
     social_months: Math.max(0, Math.min(MAX_SOCIAL_MONTHS, months)),
     locked: asBool(raw.locked),
     note: asText(raw.note),
@@ -221,7 +306,13 @@ export function normalizePersonnel(value: unknown): Personnel | null {
   }
 }
 
-export async function getPersonnel(): Promise<Personnel[]> {
+export function getPersonnel(): Promise<Personnel[]>
+export function getPersonnel(id: string): Promise<Personnel>
+export async function getPersonnel(id?: string): Promise<Personnel[] | Personnel> {
+  if (id !== undefined) {
+    const data = await request<unknown>(personnelPath(id))
+    return requirePersonnel(data)
+  }
   const data = await request<unknown>('/my/personnel')
   const list = asArray<unknown>(data, 'personnel')
   const items = list.length ? list : asArray<unknown>(data, 'items')
@@ -252,6 +343,42 @@ export async function deletePersonnel(
   const data = await request<unknown>(personnelPath(id), { method: 'DELETE' })
   const raw = data && typeof data === 'object' ? (data as Record<string, unknown>) : {}
   return { deleted: asBool(raw.deleted), id: asText(raw.id) || id }
+}
+
+/** 人员证书存证文件的下载 / 打开地址。 */
+export const getPersonnelEvidenceUrl = (id: string, filename: string) =>
+  `${personnelPath(id)}/evidence/${encodeURIComponent(filename)}`
+
+/** multipart 上传人员证书扫描件；返回更新后的人员 payload。 */
+export async function uploadPersonnelEvidence(
+  id: string,
+  file: File,
+  onProgress?: (percent: number) => void,
+): Promise<Personnel> {
+  const form = new FormData()
+  form.append('file', file)
+  const payload = await uploadForm<unknown>(`${personnelPath(id)}/evidence`, form, {
+    onProgress,
+    networkMessage: '上传证书失败：无法连接本地服务，请确认后端已启动。',
+  })
+  return requirePersonnel(payload)
+}
+
+/** 删除一条人员证书存证。 */
+export async function deletePersonnelEvidence(
+  id: string,
+  filename: string,
+): Promise<{ deleted: boolean; id: string; filename: string }> {
+  const data = await request<unknown>(getPersonnelEvidenceUrl(id, filename), {
+    method: 'DELETE',
+  })
+  if (!data) return { deleted: true, id, filename }
+  const raw = data && typeof data === 'object' ? (data as Record<string, unknown>) : {}
+  return {
+    deleted: asBool(raw.deleted),
+    id: asText(raw.id) || id,
+    filename: asText(raw.filename) || filename,
+  }
 }
 
 export const getHealth = () => request<Health>('/health')

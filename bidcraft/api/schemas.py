@@ -328,7 +328,13 @@ class PersonnelCreate(BaseModel):
     name: str = ""
     title: str = ""
     specialty: str = ""
+    cert_name: str = ""
     cert_no: str = ""
+    issuer: str = ""
+    # ``Any`` so malformed dates reach the module validator and produce a
+    # 400 (contract), not FastAPI's default 422.
+    valid_from: Any = None
+    valid_to: Any = None
     # ``Any`` so out-of-range / non-integer values reach the module validator
     # and produce a 400 (contract), not FastAPI's default 422.
     social_months: Any = 0
@@ -340,7 +346,11 @@ class PersonnelUpdate(BaseModel):
     name: str | None = None
     title: str | None = None
     specialty: str | None = None
+    cert_name: str | None = None
     cert_no: str | None = None
+    issuer: str | None = None
+    valid_from: Any = None
+    valid_to: Any = None
     social_months: Any = None
     locked: Any = None
     note: str | None = None

@@ -279,12 +279,17 @@ class Personnel(Base):
     name: Mapped[str] = mapped_column(String(80), nullable=False)
     title: Mapped[str] = mapped_column(String(80), default="")
     specialty: Mapped[str] = mapped_column(String(80), default="")
+    cert_name: Mapped[str] = mapped_column(String(120), default="")
     cert_no: Mapped[str] = mapped_column(String(80), default="")
+    issuer: Mapped[str] = mapped_column(String(120), default="")
+    valid_from: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    valid_to: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     social_months: Mapped[int] = mapped_column(Integer, default=0)
     locked: Mapped[bool] = mapped_column(Boolean, default=False)
     # 企业共享：非 NULL 时该人员在企业内共享；NULL = owner 私有（向后兼容）。
     enterprise_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
     note: Mapped[str] = mapped_column(String(200), default="")
+    evidence: Mapped[list] = mapped_column(JSON, default=list)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
 

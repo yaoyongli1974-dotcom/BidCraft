@@ -638,3 +638,78 @@
     padding-left: 1px;
   }
 }
+
+/* ------------------------------------------------------------------ 证书识别 */
+
+.qual-ocr-summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.qual-ocr-warnings {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 10px 12px;
+  list-style: none;
+  border: 1px solid rgba(176, 115, 26, 0.22);
+  border-radius: 5px;
+  background: var(--warn-soft, #fdf6e7);
+  color: var(--warn-deep, #8a5a12);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.qual-ocr-warnings li {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.qual-ocr-warnings svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.qual-ocr-raw {
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--paper);
+  font-size: 12px;
+}
+
+.qual-ocr-raw summary {
+  padding: 9px 12px;
+  cursor: pointer;
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.qual-ocr-raw pre {
+  max-height: 220px;
+  margin: 0;
+  padding: 10px 12px 12px;
+  overflow: auto;
+  border-top: 1px solid var(--line);
+  color: var(--ink-2);
+  font: inherit;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.qual-ocr-file {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+
+.qual-personnel-evidence {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 14px;
+  border-top: 1px dashed var(--line);
+}

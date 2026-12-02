@@ -7,20 +7,36 @@
 
 from __future__ import annotations
 
+import hashlib
+import mimetypes
 from datetime import UTC, datetime
+from pathlib import Path
 
 from sqlalchemy import or_, select
 
 from . import material_policy
-from .models import Personnel
+from .models import Personnel, utcnow
+from .pipeline import defer_unlink, stage_file, validate_declared_type
+from .qualifications import (
+    DuplicateRecord,
+    _as_datetime,
+    _iso_date,
+    evidence_dir,
+    normalize_cert_no,
+    normalize_text,
+)
 
 MAX_NAME = 80
 MAX_TITLE = 80
 MAX_SPECIALTY = 80
+MAX_CERT_NAME = 120
+MAX_ISSUER = 120
 MAX_CERT_NO = 80
 MAX_NOTE = 200
 SOCIAL_MIN = 0
 SOCIAL_MAX = 600
+EVIDENCE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".pdf", ".webp"})
+MAX_EVIDENCE_BYTES = 10 * 1024 * 1024
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -42,15 +58,25 @@ def _user_id(value) -> str:
 def person_payload(row: Personnel) -> dict:
     """Flatten one personnel row for the API/SPA."""
 
+    evidence = [
+        entry
+        for entry in (row.evidence or [])
+        if isinstance(entry, dict) and entry.get("filename")
+    ]
     return {
         "id": row.id,
         "name": row.name or "",
         "title": row.title or "",
         "specialty": row.specialty or "",
+        "cert_name": row.cert_name or "",
         "cert_no": row.cert_no or "",
+        "issuer": row.issuer or "",
+        "valid_from": _iso_date(row.valid_from),
+        "valid_to": _iso_date(row.valid_to),
         "social_months": int(row.social_months or 0),
         "locked": bool(row.locked),
         "note": row.note or "",
+        "evidence": evidence,
         "created_at": _iso(row.created_at),
         "updated_at": _iso(row.updated_at),
     }
@@ -128,16 +154,56 @@ def _values(data: dict, *, existing: Personnel | None) -> dict:
     for field, label, limit in (
         ("title", "职务", MAX_TITLE),
         ("specialty", "注册专业", MAX_SPECIALTY),
+        ("cert_name", "证书名称", MAX_CERT_NAME),
         ("cert_no", "证书号", MAX_CERT_NO),
+        ("issuer", "发证机关", MAX_ISSUER),
         ("note", "备注", MAX_NOTE),
     ):
         if field in data:
             values[field] = _check_text(data.get(field), label, limit)
+    for field in ("valid_from", "valid_to"):
+        if field in data:
+            values[field] = _as_datetime(data.get(field))
+    start = values.get("valid_from", existing.valid_from if existing else None)
+    end = values.get("valid_to", existing.valid_to if existing else None)
+    if start is not None and end is not None and end < start:
+        raise ValueError("到期日不能早于起始日")
     if "social_months" in data:
         values["social_months"] = _check_social_months(data.get("social_months"))
     if "locked" in data:
         values["locked"] = _check_locked(data.get("locked"))
     return values
+
+
+def _check_duplicate(
+    db,
+    *,
+    owner_id: str,
+    enterprise_id: str | None,
+    cert_no,
+    name,
+    exclude_id: str | None = None,
+) -> None:
+    """同 scope 内按证书号（或姓名）硬拦截重复人员证书。"""
+
+    if enterprise_id:
+        stmt = select(Personnel).where(Personnel.enterprise_id == enterprise_id)
+    else:
+        stmt = select(Personnel).where(
+            Personnel.owner_id == owner_id,
+            Personnel.enterprise_id.is_(None),
+        )
+    wanted_cert = normalize_cert_no(cert_no)
+    wanted_name = normalize_text(name)
+    for row in db.scalars(stmt):
+        if exclude_id and row.id == exclude_id:
+            continue
+        if wanted_cert:
+            if normalize_cert_no(row.cert_no) == wanted_cert:
+                raise DuplicateRecord(row.id, "cert_no")
+            continue
+        if normalize_text(row.name) == wanted_name:
+            raise DuplicateRecord(row.id, "name_holder")
 
 
 def list_personnel(db, owner_id, *, enterprise_id: str | None = None) -> list[Personnel]:
@@ -249,9 +315,15 @@ def create_personnel(db, owner_id, data: dict, *, enterprise_id: str | None = No
         from .enterprise.assets import get_owned_enterprise
 
         eid = get_owned_enterprise(db, {"id": uid}, str(eid)).id
-    row = Personnel(
-        owner_id=uid, enterprise_id=eid or None, **_values(payload, existing=None)
+    values = _values(payload, existing=None)
+    _check_duplicate(
+        db,
+        owner_id=uid,
+        enterprise_id=eid or None,
+        cert_no=values.get("cert_no", ""),
+        name=values.get("name", ""),
     )
+    row = Personnel(owner_id=uid, enterprise_id=eid or None, **values)
     db.add(row)
     db.flush()
     return row
@@ -263,7 +335,15 @@ def create_enterprise_personnel(
     """Owner-only: register a person shared inside one enterprise."""
 
     eid = _require_shared_owner(db, user, enterprise_id)
-    row = Personnel(owner_id=_user_id(user), enterprise_id=eid, **_values(data, existing=None))
+    values = _values(data, existing=None)
+    _check_duplicate(
+        db,
+        owner_id=_user_id(user),
+        enterprise_id=eid,
+        cert_no=values.get("cert_no", ""),
+        name=values.get("name", ""),
+    )
+    row = Personnel(owner_id=_user_id(user), enterprise_id=eid, **values)
     db.add(row)
     db.flush()
     return row
@@ -278,7 +358,16 @@ def update_enterprise_personnel(
     _require_shared_owner(db, user, row.enterprise_id)
     payload = dict(data or {})
     payload.pop("enterprise_id", None)
-    for field, value in _values(payload, existing=row).items():
+    values = _values(payload, existing=row)
+    _check_duplicate(
+        db,
+        owner_id=row.owner_id,
+        enterprise_id=row.enterprise_id,
+        cert_no=values.get("cert_no", row.cert_no),
+        name=values.get("name", row.name),
+        exclude_id=row.id,
+    )
+    for field, value in values.items():
         setattr(row, field, value)
     db.flush()
     return row
@@ -297,12 +386,24 @@ def delete_enterprise_personnel(db, user, person_id: str) -> Personnel:
 def update_personnel(db, owner_id, person_id: str, data: dict) -> Personnel:
     row = find_personnel(db, owner_id, person_id)
     payload = dict(data or {})
+    target_eid = row.enterprise_id
     if "enterprise_id" in payload:
         eid = payload.pop("enterprise_id")
         if eid:
-            eid = _require_shared_owner(db, {"id": row.owner_id}, str(eid))
-        row.enterprise_id = eid or None
-    for field, value in _values(payload, existing=row).items():
+            target_eid = _require_shared_owner(db, {"id": row.owner_id}, str(eid))
+        else:
+            target_eid = None
+    values = _values(payload, existing=row)
+    _check_duplicate(
+        db,
+        owner_id=row.owner_id,
+        enterprise_id=target_eid,
+        cert_no=values.get("cert_no", row.cert_no),
+        name=values.get("name", row.name),
+        exclude_id=row.id,
+    )
+    row.enterprise_id = target_eid
+    for field, value in values.items():
         setattr(row, field, value)
     db.flush()
     return row
@@ -313,3 +414,112 @@ def delete_personnel(db, owner_id, person_id: str) -> Personnel:
     db.delete(row)
     db.flush()
     return row
+
+
+def _safe_filename(filename: str | None) -> str:
+    value = Path((filename or "").replace("\\", "/")).name.strip()
+    if not value or value in {".", ".."}:
+        raise ValueError("文件名不能为空")
+    return value
+
+
+def _unique_path(root: Path, filename: str) -> Path:
+    target = root / filename
+    if not target.exists():
+        return target
+    stem, suffix = target.stem, target.suffix
+    for index in range(1, 1000):
+        candidate = root / f"{stem}-{index}{suffix}"
+        if not candidate.exists():
+            return candidate
+    raise ValueError("同名文件过多，请先删除旧文件")
+
+
+def add_evidence(db, row: Personnel, filename: str | None, content: bytes) -> dict:
+    """Store one personnel certificate and append it to ``row.evidence``."""
+
+    name = _safe_filename(filename)
+    suffix = Path(name).suffix.lower()
+    if suffix not in EVIDENCE_SUFFIXES:
+        raise ValueError("证据仅支持 PNG/JPG/JPEG/WEBP/PDF 格式")
+    data = content or b""
+    if not data:
+        raise ValueError("证据文件不能为空")
+    if len(data) > MAX_EVIDENCE_BYTES:
+        raise ValueError("证据文件不能超过 10MB")
+    validate_declared_type(data, suffix, allow_text_fallback=True)
+
+    digest = hashlib.sha256(data).hexdigest()
+    for entry in row.evidence or []:
+        if isinstance(entry, dict) and str(entry.get("sha256") or "") == digest:
+            raise DuplicateRecord(row.id, "evidence_sha256")
+
+    root = evidence_dir(row.owner_id)
+    target = _unique_path(root, name)
+    staged = stage_file(db, target, data)
+    entry = {
+        "filename": target.name,
+        "path": str(target),
+        "size": len(data),
+        "mime": mimetypes.guess_type(name)[0] or "",
+        "sha256": staged,
+        "uploaded_at": _iso(utcnow()),
+    }
+    row.evidence = list(row.evidence or []) + [entry]
+    db.flush()
+    return entry
+
+
+def evidence_path(db, row: Personnel, filename: str) -> Path:
+    """Resolve one personnel evidence file, rejecting unknown names/escapes."""
+
+    name = Path(str(filename or "").replace("\\", "/")).name
+    known = {
+        str(entry.get("filename"))
+        for entry in (row.evidence or [])
+        if isinstance(entry, dict)
+    }
+    if not name or name not in known:
+        raise LookupError("证据文件不存在")
+    root = evidence_dir(row.owner_id).resolve()
+    target = (root / name).resolve()
+    if root not in target.parents or not target.is_file():
+        raise LookupError("证据文件不存在")
+    entry = next(
+        (
+            item
+            for item in (row.evidence or [])
+            if isinstance(item, dict) and str(item.get("filename")) == name
+        ),
+        None,
+    )
+    expected = str((entry or {}).get("sha256") or "")
+    if expected and hashlib.sha256(target.read_bytes()).hexdigest() != expected:
+        raise LookupError("证据文件校验失败")
+    return target
+
+
+def delete_evidence(db, row: Personnel, filename: str) -> str:
+    """Remove one personnel evidence entry and its file."""
+
+    name = Path(str(filename or "").replace("\\", "/")).name
+    items = list(row.evidence or [])
+    known = {
+        str(entry.get("filename"))
+        for entry in items
+        if isinstance(entry, dict)
+    }
+    if not name or name not in known:
+        raise LookupError("证据文件不存在")
+    root = evidence_dir(row.owner_id).resolve()
+    target = (root / name).resolve()
+    if root not in target.parents:
+        raise LookupError("证据文件不存在")
+    defer_unlink(db, target)
+    row.evidence = [
+        entry
+        for entry in items
+        if not (isinstance(entry, dict) and entry.get("filename") == name)
+    ]
+    db.flush()
+    return name

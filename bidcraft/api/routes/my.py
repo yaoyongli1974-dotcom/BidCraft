@@ -10,6 +10,7 @@ from ..shared import (  # noqa: F401
     Any,
     File,
     FileResponse,
+    Form,
     HTTPException,
     Job,
     Path,
@@ -21,6 +22,7 @@ from ..shared import (  # noqa: F401
     _active_kb_reindex,
     audit,
     billing_user,
+    certificate_ocr,
     date,
     jobqueue,
     jobs,
@@ -33,6 +35,17 @@ from ..shared import (  # noqa: F401
 )
 
 router = APIRouter()
+
+
+def _duplicate_error(exc: Exception) -> HTTPException:
+    return HTTPException(
+        status_code=409,
+        detail={
+            "message": str(exc),
+            "duplicate_id": getattr(exc, "existing_id", ""),
+            "reason": getattr(exc, "reason", ""),
+        },
+    )
 
 
 @router.get("/my/docs")
@@ -118,6 +131,37 @@ def my_qualifications(kind: str = "", status: str = "") -> list[dict[str, Any]]:
         return [qualifications.qualification_payload(row) for row in rows]
 
 
+@router.get("/my/qualifications/{qualification_id}")
+def my_qualification(qualification_id: str) -> dict[str, Any]:
+    with session_scope() as db:
+        user = billing_user(db)
+        try:
+            row = qualifications.get_visible_qualification(
+                db, user, qualification_id
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return qualifications.qualification_payload(row)
+
+
+@router.post("/my/certificates/recognize")
+async def recognize_certificate(
+    file: UploadFile = File(...), target: str = Form(...)
+) -> dict[str, Any]:
+    raw_name = (file.filename or "").strip()
+    content = await file.read(
+        max(qualifications.MAX_EVIDENCE_BYTES, personnel.MAX_EVIDENCE_BYTES) + 1
+    )
+    with session_scope() as db:
+        billing_user(db)
+        try:
+            return certificate_ocr.recognize_certificate(
+                db, target=target, filename=raw_name, content=content
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.get("/my/preflight")
 def my_preflight(deadline: str = "") -> dict[str, Any]:
     raw = (deadline or "").strip()
@@ -142,6 +186,8 @@ def create_my_qualification(payload: QualificationCreate) -> dict[str, Any]:
             row = qualifications.create_qualification(
                 db, user, payload.model_dump()
             )
+        except qualifications.DuplicateRecord as exc:
+            raise _duplicate_error(exc) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         audit(
@@ -166,6 +212,8 @@ def update_my_qualification(
                 qualification_id,
                 payload.model_dump(exclude_unset=True),
             )
+        except qualifications.DuplicateRecord as exc:
+            raise _duplicate_error(exc) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         audit(
@@ -202,6 +250,8 @@ async def upload_my_qualification_evidence(
         row = qualifications.get_qualification(db, user, qualification_id)
         try:
             entry = qualifications.add_evidence(db, row, raw_name, content)
+        except qualifications.DuplicateRecord as exc:
+            raise _duplicate_error(exc) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         audit(
@@ -256,6 +306,8 @@ def create_my_personnel(payload: PersonnelCreate) -> dict[str, Any]:
         user = billing_user(db)
         try:
             row = personnel.create_personnel(db, user, payload.model_dump())
+        except qualifications.DuplicateRecord as exc:
+            raise _duplicate_error(exc) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         audit(
@@ -277,6 +329,8 @@ def update_my_personnel(
             row = personnel.update_personnel(
                 db, user, person_id, payload.model_dump(exclude_unset=True)
             )
+        except qualifications.DuplicateRecord as exc:
+            raise _duplicate_error(exc) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         audit(
@@ -300,5 +354,56 @@ def delete_my_personnel(person_id: str) -> dict[str, Any]:
             {"id": row.id, "name": row.name},
         )
         return {"deleted": True, "id": row.id}
+
+
+@router.post("/my/personnel/{person_id}/evidence", status_code=201)
+async def upload_my_personnel_evidence(
+    person_id: str, file: UploadFile = File(...)
+) -> dict[str, Any]:
+    raw_name = (file.filename or "").strip()
+    content = await file.read(personnel.MAX_EVIDENCE_BYTES + 1)
+    with session_scope() as db:
+        user = billing_user(db)
+        row = personnel.find_personnel(db, user, person_id)
+        try:
+            entry = personnel.add_evidence(db, row, raw_name, content)
+        except qualifications.DuplicateRecord as exc:
+            raise _duplicate_error(exc) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        audit(
+            db,
+            None,
+            "personnel.evidence",
+            {"id": row.id, "filename": entry["filename"]},
+        )
+        return personnel.person_payload(row)
+
+
+@router.get("/my/personnel/{person_id}/evidence/{filename}")
+def my_personnel_evidence(person_id: str, filename: str) -> FileResponse:
+    with session_scope() as db:
+        user = billing_user(db)
+        row = personnel.find_personnel(db, user, person_id)
+        path = personnel.evidence_path(db, row, filename)
+        media = mimetypes.guess_type(path.name)[0]
+        return FileResponse(path, media_type=media, filename=path.name)
+
+
+@router.delete("/my/personnel/{person_id}/evidence/{filename}")
+def delete_my_personnel_evidence(
+    person_id: str, filename: str
+) -> dict[str, Any]:
+    with session_scope() as db:
+        user = billing_user(db)
+        row = personnel.find_personnel(db, user, person_id)
+        name = personnel.delete_evidence(db, row, filename)
+        audit(
+            db,
+            None,
+            "personnel.evidence",
+            {"id": row.id, "filename": name, "action": "delete"},
+        )
+        return {"deleted": True, "filename": name}
 
 

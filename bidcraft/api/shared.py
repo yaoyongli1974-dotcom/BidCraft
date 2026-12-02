@@ -37,6 +37,7 @@ from .. import (  # noqa: F401,E402
     auth,
     billing,
     boq,
+    certificate_ocr,
     clock,
     compliance,
     images,

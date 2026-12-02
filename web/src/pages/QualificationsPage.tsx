@@ -12,6 +12,7 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  ScanText,
   ShieldAlert,
   ShieldCheck,
   Trash2,
@@ -21,15 +22,18 @@ import {
   Users,
   XCircle,
 } from 'lucide-react'
-import { createPersonnel, createQualification, deletePersonnel, deleteQualification, deleteQualificationEvidence, getPersonnel, getPreflight, getQualifications, qualificationEvidenceUrl, updatePersonnel, updateQualification, uploadQualificationEvidence } from '../api/tender'
+import { createPersonnel, createQualification, deletePersonnel, deletePersonnelEvidence, deleteQualification, deleteQualificationEvidence, getPersonnel, getPersonnelEvidenceUrl, getPreflight, getQualification, getQualifications, qualificationEvidenceUrl, recognizeCertificate, updatePersonnel, updateQualification, uploadPersonnelEvidence, uploadQualificationEvidence } from '../api/tender'
 import { getEnterprises } from '../api/enterprise'
 import { ApiError, messageOf } from '../lib/http'
 import type {
+  CertificateDraft,
+  CertificateTarget,
   Personnel,
   PersonnelInput,
   PreflightItem,
   PreflightStatus,
   Qualification,
+  QualificationEvidence,
   QualificationInput,
   QualificationKind,
   QualificationStatus,
@@ -84,6 +88,7 @@ const PREFLIGHT_STATUS_META: Record<PreflightStatus, { label: string; tone: Tone
 
 const EVIDENCE_SUFFIXES = ['png', 'jpg', 'jpeg', 'webp', 'pdf']
 const EVIDENCE_ACCEPT = '.png,.jpg,.jpeg,.webp,.pdf'
+const CERTIFICATE_ACCEPT = 'image/*,.pdf'
 const MAX_EVIDENCE_BYTES = 10 * 1024 * 1024
 
 type QualificationModalState =
@@ -93,6 +98,31 @@ type QualificationModalState =
 type PersonnelModalState =
   | { mode: 'create' }
   | { mode: 'edit'; person: Personnel }
+
+type CertificateUploadState = {
+  target: CertificateTarget
+  initialKind?: QualificationKind
+}
+
+interface CertificateFormState {
+  kind: QualificationKind
+  name: string
+  holder: string
+  cert_no: string
+  cert_name: string
+  issuer: string
+  valid_from: string
+  valid_to: string
+  title: string
+  specialty: string
+  social_months: string
+}
+
+interface DuplicateConflict {
+  message: string
+  duplicateId: string
+  reason: string
+}
 
 function pad2(value: number): string {
   return String(value).padStart(2, '0')
@@ -127,6 +157,77 @@ function kindLabel(kind: QualificationKind): string {
 function extensionOf(name: string): string {
   const dot = name.lastIndexOf('.')
   return dot >= 0 ? name.slice(dot + 1).toLowerCase() : ''
+}
+
+/** 证书识别与存证复用同一套大小 / 格式约束。 */
+function certificateFileError(file: File): string | null {
+  const suffix = extensionOf(file.name)
+  const isPdf = suffix === 'pdf' || file.type === 'application/pdf'
+  const isImage =
+    ['png', 'jpg', 'jpeg', 'webp'].includes(suffix) ||
+    ['image/png', 'image/jpeg', 'image/webp'].includes(file.type)
+  if (!isPdf && !isImage) {
+    return '仅支持 PNG、JPG、WEBP 或 PDF 格式的证书文件。'
+  }
+  if (file.size > MAX_EVIDENCE_BYTES) return '单个证书文件不能超过 10MB。'
+  if (file.size === 0) return '证书文件不能为空。'
+  return null
+}
+
+/** 从 409 中提取重复记录信息；后端 detail 可能嵌在 payload 里。 */
+function parseDuplicateConflict(error: unknown): DuplicateConflict | null {
+  if (!(error instanceof ApiError) || error.status !== 409) return null
+  const payload =
+    error.payload && typeof error.payload === 'object' && !Array.isArray(error.payload)
+      ? (error.payload as Record<string, unknown>)
+      : null
+  const candidates: unknown[] = [error.detail, payload?.detail, error.payload]
+  for (const candidate of candidates) {
+    if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) continue
+    const raw = candidate as Record<string, unknown>
+    const duplicateId = asRecordText(raw.duplicate_id)
+    if (!duplicateId) continue
+    return {
+      message: asRecordText(raw.message) || '已存在相同的证据或证书记录。',
+      duplicateId,
+      reason: asRecordText(raw.reason),
+    }
+  }
+  return null
+}
+
+function asRecordText(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : ''
+}
+
+/** 把识别草稿转为可编辑表单；日期只保留 YYYY-MM-DD。 */
+export function certificateDraftToForm(draft: CertificateDraft): CertificateFormState {
+  const personnel = draft.target === 'personnel'
+  return {
+    kind: draft.kind,
+    // 人员证书：OCR 的 name 是证书名称，holder 才是持证人姓名。
+    name: personnel ? draft.holder || draft.name : draft.name,
+    holder: draft.holder,
+    cert_no: draft.cert_no,
+    cert_name: personnel ? draft.name : '',
+    issuer: draft.issuer,
+    valid_from: dateInputValue(draft.valid_from),
+    valid_to: dateInputValue(draft.valid_to),
+    title: draft.title,
+    specialty: draft.specialty,
+    social_months:
+      draft.social_months === null ? '' : String(draft.social_months),
+  }
+}
+
+function confidenceTone(confidence: number): Tone {
+  if (confidence >= 0.8) return 'success'
+  if (confidence >= 0.5) return 'warn'
+  return 'danger'
+}
+
+function confidenceLabel(confidence: number): string {
+  return `识别置信度 ${Math.round(confidence * 100)}%`
 }
 
 function expiryValue(value: string | null): number {
@@ -168,8 +269,10 @@ export function QualificationsPage() {
   const effectiveDeadline = deadline || todayValue()
   const [modal, setModal] = useState<QualificationModalState | null>(null)
   const [personnelModal, setPersonnelModal] = useState<PersonnelModalState | null>(null)
+  const [certificateModal, setCertificateModal] = useState<CertificateUploadState | null>(null)
   const [deletingPersonnelId, setDeletingPersonnelId] = useState<string | null>(null)
-  const [evidenceId, setEvidenceId] = useState<string | null>(null)
+  const [evidenceRecord, setEvidenceRecord] = useState<Qualification | null>(null)
+  const [evidenceLoadingId, setEvidenceLoadingId] = useState<string | null>(null)
   const [pickerItem, setPickerItem] = useState<PreflightItem | null>(null)
   const [focusId, setFocusId] = useState<string | null>(null)
   const [deletingId, setDeletingId] = useState<string | null>(null)
@@ -230,9 +333,7 @@ export function QualificationsPage() {
 
   const preflightItems = preflightQuery.data?.items || []
   const summary = preflightQuery.data?.summary
-  const evidenceTarget = evidenceId
-    ? qualifications.find((qualification) => qualification.id === evidenceId)
-    : undefined
+  const evidenceTarget = evidenceRecord
 
   useEffect(() => {
     if (!focusId) return
@@ -258,16 +359,35 @@ export function QualificationsPage() {
     setModal({ mode: 'create', kind })
   }
 
-  const openEvidenceForItem = (item: PreflightItem) => {
-    const target = item.qualification_id
-      ? qualifications.find((qualification) => qualification.id === item.qualification_id)
-      : undefined
-    if (target) {
-      setEvidenceId(target.id)
+  const openEvidenceForItem = async (item: PreflightItem) => {
+    if (item.qualification_id) {
+      const local = qualifications.find(
+        (qualification) => qualification.id === item.qualification_id,
+      )
+      if (local) {
+        setEvidenceRecord(local)
+        return
+      }
+      setEvidenceLoadingId(item.qualification_id)
+      try {
+        // 自查项可能关联企业共享资质，列表接口看不到，单条接口可以读取。
+        const fetched = await getQualification(item.qualification_id)
+        setEvidenceRecord(fetched)
+      } catch (error) {
+        toast.error('读取资质失败', messageOf(error))
+      } finally {
+        setEvidenceLoadingId(null)
+      }
       return
     }
-    toast.info('请先登记资质', '该自查项还没有可关联的资质记录，登记后即可上传证据。')
-    openCreate(item.kinds[0] || 'license')
+    toast.info(
+      '该自查项尚未登记，上传证书后自动识别并填写',
+      item.label,
+    )
+    setCertificateModal({
+      target: 'qualification',
+      initialKind: item.kinds[0] || 'license',
+    })
   }
 
   const pickQualification = (qualification: Qualification) => {
@@ -304,7 +424,7 @@ export function QualificationsPage() {
       qualificationsQuery.setData((current) =>
         (current || []).filter((item) => item.id !== qualification.id),
       )
-      if (evidenceId === qualification.id) setEvidenceId(null)
+      if (evidenceRecord?.id === qualification.id) setEvidenceRecord(null)
       preflightQuery.refresh()
       toast.success('资质已删除', qualification.name)
     } catch (error) {
@@ -331,6 +451,49 @@ export function QualificationsPage() {
     setPersonnelModal(null)
     mergePersonnel(saved)
     toast.success(created ? '人员已添加' : '人员已保存', saved.name)
+  }
+
+  const onCertificateSaved = (
+    saved: Qualification | Personnel,
+    target: CertificateTarget,
+  ) => {
+    setCertificateModal(null)
+    if (target === 'qualification') {
+      mergeQualification(saved as Qualification)
+      toast.success('资质已登记', saved.name)
+    } else {
+      mergePersonnel(saved as Personnel)
+      toast.success('人员已添加', saved.name)
+    }
+  }
+
+  /** 409 重复记录：读取已有记录并切换到对应的编辑弹窗。 */
+  const openExistingFromConflict = async (
+    target: CertificateTarget,
+    id: string,
+  ) => {
+    if (target === 'qualification') {
+      const existing =
+        qualifications.find((item) => item.id === id) ??
+        (await getQualification(id))
+      setCertificateModal(null)
+      mergeQualification(existing)
+      setModal({ mode: 'edit', qualification: existing })
+      return
+    }
+    const existing =
+      personnel.find((item) => item.id === id) ??
+      (await getPersonnel()).find((item) => item.id === id)
+    if (!existing) {
+      throw new Error('未找到重复记录，请刷新后重试。')
+    }
+    setCertificateModal(null)
+    mergePersonnel(existing)
+    setPersonnelModal({ mode: 'edit', person: existing })
+  }
+
+  const onPersonnelEvidenceChanged = (person: Personnel) => {
+    mergePersonnel(person)
   }
 
   const removePersonnel = async (person: Personnel) => {
@@ -545,7 +708,11 @@ export function QualificationsPage() {
                             variant="ghost"
                             size="sm"
                             icon={<Upload size={12} />}
-                            onClick={() => openEvidenceForItem(item)}
+                            loading={
+                              item.qualification_id !== null &&
+                              evidenceLoadingId === item.qualification_id
+                            }
+                            onClick={() => void openEvidenceForItem(item)}
                           >
                             上传证据
                           </Button>
@@ -597,6 +764,16 @@ export function QualificationsPage() {
                 ? '正在读取…'
                 : `${visibleQualifications.length} 条`}
             </span>
+            <Button
+              variant="secondary"
+              size="sm"
+              icon={<ScanText size={14} />}
+              onClick={() =>
+                setCertificateModal({ target: 'qualification' })
+              }
+            >
+              上传证书识别
+            </Button>
             <Button
               variant="primary"
               size="sm"
@@ -718,7 +895,7 @@ export function QualificationsPage() {
                         <button
                           type="button"
                           className="text-btn qual-evidence-link"
-                          onClick={() => setEvidenceId(qualification.id)}
+                          onClick={() => setEvidenceRecord(qualification)}
                           title={`管理 ${qualification.name} 的证据`}
                         >
                           <FileText size={12} aria-hidden />
@@ -789,6 +966,14 @@ export function QualificationsPage() {
               </span>
             </span>
             <Button
+              variant="secondary"
+              size="sm"
+              icon={<ScanText size={14} />}
+              onClick={() => setCertificateModal({ target: 'personnel' })}
+            >
+              上传证书识别
+            </Button>
+            <Button
               variant="primary"
               size="sm"
               icon={<UserPlus size={14} />}
@@ -832,6 +1017,7 @@ export function QualificationsPage() {
                   <th>职务</th>
                   <th>注册专业</th>
                   <th>证书号</th>
+                  <th>证书</th>
                   <th>社保月数</th>
                   <th>在建状态</th>
                   <th>备注</th>
@@ -849,6 +1035,9 @@ export function QualificationsPage() {
                   >
                     <td>
                       <strong>{person.name}</strong>
+                      {person.cert_name && (
+                        <span className="cell-sub">{person.cert_name}</span>
+                      )}
                     </td>
                     <td>{person.title || <span className="subtle">—</span>}</td>
                     <td>
@@ -856,6 +1045,21 @@ export function QualificationsPage() {
                     </td>
                     <td>
                       <span className="mono">{person.cert_no || '—'}</span>
+                    </td>
+                    <td>
+                      <button
+                        type="button"
+                        className="text-btn qual-evidence-link"
+                        onClick={() =>
+                          setPersonnelModal({ mode: 'edit', person })
+                        }
+                        title={`管理 ${person.name} 的证书`}
+                      >
+                        <FileText size={12} aria-hidden />
+                        {person.evidence.length > 0
+                          ? `${person.evidence.length} 份`
+                          : '上传'}
+                      </button>
                     </td>
                     <td>
                       <span className="qual-personnel-months">
@@ -933,6 +1137,19 @@ export function QualificationsPage() {
           state={personnelModal}
           onClose={() => setPersonnelModal(null)}
           onSaved={onPersonnelSaved}
+          onEvidenceChanged={onPersonnelEvidenceChanged}
+        />
+      )}
+
+      {certificateModal && (
+        <CertificateUploadModal
+          key={`${certificateModal.target}:${certificateModal.initialKind ?? ''}`}
+          open
+          target={certificateModal.target}
+          initialKind={certificateModal.initialKind}
+          onClose={() => setCertificateModal(null)}
+          onSaved={onCertificateSaved}
+          onEditExisting={openExistingFromConflict}
         />
       )}
 
@@ -955,8 +1172,19 @@ export function QualificationsPage() {
           key={evidenceTarget.id}
           open
           qualification={evidenceTarget}
-          onClose={() => setEvidenceId(null)}
-          onChanged={mergeQualification}
+          onClose={() => setEvidenceRecord(null)}
+          onChanged={(updated) => {
+            setEvidenceRecord(updated)
+            if (
+              (qualificationsQuery.data || []).some(
+                (item) => item.id === updated.id,
+              )
+            ) {
+              mergeQualification(updated)
+            } else {
+              preflightQuery.refresh()
+            }
+          }}
         />
       )}
     </div>
@@ -1359,20 +1587,34 @@ function PersonnelModal({
   state,
   onClose,
   onSaved,
+  onEvidenceChanged,
 }: {
   open: boolean
   state: PersonnelModalState
   onClose: () => void
   onSaved: (person: Personnel, created: boolean) => void
+  onEvidenceChanged: (person: Personnel) => void
 }) {
+  const toast = useToast()
+  const confirm = useConfirm()
+  const evidenceInputRef = useRef<HTMLInputElement>(null)
   const editing = state.mode === 'edit' ? state.person : undefined
   const [name, setName] = useState('')
   const [title, setTitle] = useState('')
   const [specialty, setSpecialty] = useState('')
   const [certNo, setCertNo] = useState('')
+  const [certName, setCertName] = useState('')
+  const [issuer, setIssuer] = useState('')
+  const [validFrom, setValidFrom] = useState('')
+  const [validTo, setValidTo] = useState('')
   const [socialMonths, setSocialMonths] = useState('0')
   const [locked, setLocked] = useState(false)
   const [note, setNote] = useState('')
+  const [evidence, setEvidence] = useState<QualificationEvidence[]>([])
+  const [uploading, setUploading] = useState(false)
+  const [uploadProgress, setUploadProgress] = useState(0)
+  const [deletingEvidence, setDeletingEvidence] = useState<string | null>(null)
+  const [evidenceError, setEvidenceError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [touched, setTouched] = useState(false)
@@ -1386,9 +1628,18 @@ function PersonnelModal({
     setTitle(editing?.title ?? '')
     setSpecialty(editing?.specialty ?? '')
     setCertNo(editing?.cert_no ?? '')
+    setCertName(editing?.cert_name ?? '')
+    setIssuer(editing?.issuer ?? '')
+    setValidFrom(dateInputValue(editing?.valid_from))
+    setValidTo(dateInputValue(editing?.valid_to))
     setSocialMonths(String(editing?.social_months ?? 0))
     setLocked(Boolean(editing?.locked))
     setNote(editing?.note ?? '')
+    setEvidence(editing?.evidence ?? [])
+    setUploading(false)
+    setUploadProgress(0)
+    setDeletingEvidence(null)
+    setEvidenceError(null)
   }, [open, editing])
 
   const nameMissing = !name.trim()
@@ -1398,6 +1649,74 @@ function PersonnelModal({
     !Number.isInteger(monthsValue) ||
     monthsValue < 0 ||
     monthsValue > 600
+  const invalidRange = Boolean(validFrom && validTo && validTo < validFrom)
+
+  const uploadEvidence = async (file: File) => {
+    if (!editing || uploading) return
+    const suffix = extensionOf(file.name)
+    if (!EVIDENCE_SUFFIXES.includes(suffix)) {
+      setEvidenceError('仅支持 PNG、JPG、WEBP 或 PDF 文件。')
+      return
+    }
+    if (file.size > MAX_EVIDENCE_BYTES) {
+      setEvidenceError('单个证书文件不能超过 10MB。')
+      return
+    }
+    if (file.size === 0) {
+      setEvidenceError('证书文件不能为空。')
+      return
+    }
+    setUploading(true)
+    setUploadProgress(0)
+    setEvidenceError(null)
+    try {
+      const updated = await uploadPersonnelEvidence(editing.id, file, setUploadProgress)
+      setEvidence(updated.evidence)
+      onEvidenceChanged(updated)
+      toast.success('证书已上传', file.name)
+    } catch (err) {
+      const message = messageOf(err)
+      setEvidenceError(message)
+      toast.error('上传证书失败', message)
+    } finally {
+      setUploading(false)
+      setUploadProgress(0)
+    }
+  }
+
+  const removeEvidence = async (filename: string) => {
+    if (!editing || deletingEvidence) return
+    const accepted = await confirm({
+      title: '删除这份证书？',
+      description: (
+        <>
+          即将删除 <strong>{filename}</strong>。
+        </>
+      ),
+      note: '删除后无法恢复；人员记录本身不受影响。',
+      confirmLabel: '删除证书',
+      tone: 'danger',
+    })
+    if (!accepted) return
+    setDeletingEvidence(filename)
+    setEvidenceError(null)
+    try {
+      await deletePersonnelEvidence(editing.id, filename)
+      const next = evidence.filter((item) => item.filename !== filename)
+      setEvidence(next)
+      onEvidenceChanged({ ...editing, evidence: next })
+      toast.success('证书已删除', filename)
+    } catch (err) {
+      const message =
+        err instanceof ApiError && (err.status === 404 || err.status === 405)
+          ? '后端暂不支持删除证书，请升级服务端后重试。'
+          : messageOf(err)
+      setEvidenceError(message)
+      toast.error('删除证书失败', message)
+    } finally {
+      setDeletingEvidence(null)
+    }
+  }
 
   const submit = async () => {
     setTouched(true)
@@ -1406,11 +1725,19 @@ function PersonnelModal({
       setError('社保月数必须是 0–600 之间的整数。')
       return
     }
+    if (invalidRange) {
+      setError('到期日期不能早于起始日期。')
+      return
+    }
     const payload: PersonnelInput = {
       name: name.trim(),
       title: title.trim(),
       specialty: specialty.trim(),
       cert_no: certNo.trim(),
+      cert_name: certName.trim(),
+      issuer: issuer.trim(),
+      valid_from: validFrom || null,
+      valid_to: validTo || null,
       social_months: monthsValue,
       locked,
       note: note.trim(),
@@ -1435,7 +1762,7 @@ function PersonnelModal({
       onClose={saving ? () => undefined : onClose}
       title={editing ? '编辑人员' : '新增人员'}
       eyebrow="投标团队"
-      size="md"
+      size="lg"
       footer={
         <>
           <Button variant="ghost" onClick={onClose} disabled={saving}>
@@ -1446,7 +1773,9 @@ function PersonnelModal({
             type="submit"
             form="personnel-form"
             loading={saving}
-            disabled={touched && (nameMissing || monthsInvalid)}
+            disabled={
+              touched && (nameMissing || monthsInvalid || invalidRange)
+            }
           >
             {editing ? '保存修改' : '添加人员'}
           </Button>
@@ -1509,6 +1838,22 @@ function PersonnelModal({
           </div>
 
           <div className="form-field">
+            <label htmlFor="person-cert-name">
+              证书名称 <span className="optional-mark">可选</span>
+            </label>
+            <input
+              id="person-cert-name"
+              className="input"
+              value={certName}
+              onChange={(event) => setCertName(event.target.value)}
+              placeholder="例如：二级建造师注册证书"
+              maxLength={120}
+              autoComplete="off"
+              disabled={saving}
+            />
+          </div>
+
+          <div className="form-field">
             <label htmlFor="person-specialty">
               注册专业 <span className="optional-mark">可选</span>
             </label>
@@ -1538,6 +1883,61 @@ function PersonnelModal({
               autoComplete="off"
               disabled={saving}
             />
+          </div>
+
+          <div className="form-field">
+            <label htmlFor="person-issuer">
+              发证机关 <span className="optional-mark">可选</span>
+            </label>
+            <input
+              id="person-issuer"
+              className="input"
+              value={issuer}
+              onChange={(event) => setIssuer(event.target.value)}
+              placeholder="例如：省住房和城乡建设厅"
+              maxLength={120}
+              autoComplete="off"
+              disabled={saving}
+            />
+          </div>
+
+          <div className="form-field">
+            <label htmlFor="person-valid-from">
+              有效期开始 <span className="optional-mark">可选</span>
+            </label>
+            <input
+              id="person-valid-from"
+              className="input"
+              type="date"
+              value={validFrom}
+              max={validTo || undefined}
+              onChange={(event) => {
+                setValidFrom(event.target.value)
+                if (error) setError(null)
+              }}
+              disabled={saving}
+            />
+          </div>
+
+          <div className="form-field">
+            <label htmlFor="person-valid-to">
+              有效期结束 <span className="optional-mark">可选</span>
+            </label>
+            <input
+              id="person-valid-to"
+              className={className('input', invalidRange && 'input--error')}
+              type="date"
+              value={validTo}
+              min={validFrom || undefined}
+              onChange={(event) => {
+                setValidTo(event.target.value)
+                if (error) setError(null)
+              }}
+              disabled={saving}
+            />
+            {invalidRange && (
+              <span className="field-error">结束日期不能早于开始日期。</span>
+            )}
           </div>
 
           <div className="form-field">
@@ -1601,12 +2001,751 @@ function PersonnelModal({
           </div>
         </div>
 
+        {editing && (
+          <div className="qual-personnel-evidence">
+            <div className="qual-evidence-toolbar">
+              <div className="qual-evidence-heading">
+                <strong>证书扫描件</strong>
+                <span className="cell-sub">
+                  {evidence.length > 0 ? `${evidence.length} 份` : '尚未上传'}
+                </span>
+              </div>
+              <input
+                ref={evidenceInputRef}
+                type="file"
+                accept={EVIDENCE_ACCEPT}
+                className="sr-only"
+                aria-label="选择人员证书文件"
+                onChange={(event) => {
+                  const file = event.target.files?.[0]
+                  event.target.value = ''
+                  if (file) void uploadEvidence(file)
+                }}
+              />
+              <Button
+                variant="secondary"
+                size="sm"
+                icon={<Upload size={14} />}
+                loading={uploading}
+                onClick={() => evidenceInputRef.current?.click()}
+              >
+                上传证书
+              </Button>
+            </div>
+
+            {uploading && (
+              <div className="qual-upload-progress">
+                <ProgressBar
+                  value={uploadProgress}
+                  tone="accent"
+                  label="证书上传进度"
+                />
+                <span className="mono">{uploadProgress}%</span>
+              </div>
+            )}
+
+            {evidenceError && (
+              <div className="form-alert" role="alert">
+                {evidenceError}
+              </div>
+            )}
+
+            {evidence.length === 0 ? (
+              <p className="field-hint">
+                可上传证书扫描件；支持 PNG、JPG、WEBP、PDF，单份不超过 10MB。
+              </p>
+            ) : (
+              <div className="qual-evidence-list">
+                {evidence.map((item) => (
+                  <div className="qual-evidence-row" key={item.filename}>
+                    <span className="qual-evidence-icon" aria-hidden>
+                      <FileText size={16} />
+                    </span>
+                    <div className="qual-evidence-main">
+                      <span className="qual-evidence-name" title={item.filename}>
+                        {item.filename}
+                      </span>
+                      <span className="qual-evidence-meta">
+                        {formatFileSize(item.size)}
+                        {item.uploaded_at
+                          ? ` · 上传于 ${formatDate(item.uploaded_at)}`
+                          : ''}
+                      </span>
+                    </div>
+                    <div className="qual-evidence-actions">
+                      <a
+                        className="btn btn--secondary btn--sm"
+                        href={getPersonnelEvidenceUrl(editing.id, item.filename)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        title={`打开 ${item.filename}`}
+                      >
+                        <ExternalLink size={13} />
+                        <span className="btn-label">打开</span>
+                      </a>
+                      <IconButton
+                        label={`删除证书 ${item.filename}`}
+                        tone="danger"
+                        disabled={deletingEvidence !== null}
+                        onClick={() => void removeEvidence(item.filename)}
+                      >
+                        {deletingEvidence === item.filename ? (
+                          <Loader2 size={14} className="spin" />
+                        ) : (
+                          <Trash2 size={14} />
+                        )}
+                      </IconButton>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
         {error && (
           <div className="form-alert" role="alert">
             {error}
           </div>
         )}
       </form>
+    </Modal>
+  )
+}
+
+/** 上传证书 -> OCR 识别 -> 人工核对 -> 创建记录并上传扫描件。 */
+function CertificateUploadModal({
+  open,
+  target,
+  initialKind,
+  onClose,
+  onSaved,
+  onEditExisting,
+}: {
+  open: boolean
+  target: CertificateTarget
+  initialKind?: QualificationKind
+  onClose: () => void
+  onSaved: (saved: Qualification | Personnel, target: CertificateTarget) => void
+  onEditExisting: (target: CertificateTarget, id: string) => Promise<void>
+}) {
+  const toast = useToast()
+  const [file, setFile] = useState<File | null>(null)
+  const [recognizing, setRecognizing] = useState(false)
+  const [draft, setDraft] = useState<CertificateDraft | null>(null)
+  const [form, setForm] = useState<CertificateFormState | null>(null)
+  const [saving, setSaving] = useState(false)
+  const [editingDuplicate, setEditingDuplicate] = useState(false)
+  const [duplicate, setDuplicate] = useState<DuplicateConflict | null>(null)
+  const [error, setError] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!open) return
+    setFile(null)
+    setRecognizing(false)
+    setDraft(null)
+    setForm(null)
+    setSaving(false)
+    setEditingDuplicate(false)
+    setDuplicate(null)
+    setError(null)
+  }, [open, target, initialKind])
+
+  const chooseFile = (next: File | null) => {
+    if (!next) return
+    const fileError = certificateFileError(next)
+    if (fileError) {
+      setFile(null)
+      setError(fileError)
+      return
+    }
+    setFile(next)
+    setDraft(null)
+    setForm(null)
+    setDuplicate(null)
+    setError(null)
+  }
+
+  const recognize = async () => {
+    if (!file || recognizing) return
+    const fileError = certificateFileError(file)
+    if (fileError) {
+      setError(fileError)
+      return
+    }
+    setRecognizing(true)
+    setError(null)
+    setDuplicate(null)
+    try {
+      const result = await recognizeCertificate(file, target)
+      setDraft(result)
+      setForm(certificateDraftToForm(result))
+    } catch (err) {
+      setError(messageOf(err))
+    } finally {
+      setRecognizing(false)
+    }
+  }
+
+  const updateField = <K extends keyof CertificateFormState>(
+    key: K,
+    value: CertificateFormState[K],
+  ) => {
+    setForm((current) => (current ? { ...current, [key]: value } : current))
+    if (error) setError(null)
+    if (duplicate) setDuplicate(null)
+  }
+
+  const resetToUpload = () => {
+    setDraft(null)
+    setForm(null)
+    setFile(null)
+    setDuplicate(null)
+    setError(null)
+  }
+
+  const editDuplicate = async () => {
+    if (!duplicate || editingDuplicate) return
+    setEditingDuplicate(true)
+    try {
+      await onEditExisting(target, duplicate.duplicateId)
+    } catch (err) {
+      toast.error('读取已有记录失败', messageOf(err))
+    } finally {
+      setEditingDuplicate(false)
+    }
+  }
+
+  const submit = async () => {
+    if (!file || !form || saving) return
+    const nameMissing = !form.name.trim()
+    const invalidRange = Boolean(
+      form.valid_from && form.valid_to && form.valid_to < form.valid_from,
+    )
+    const monthsText = form.social_months.trim()
+    const monthsValue = Number(monthsText)
+    const monthsInvalid =
+      target === 'personnel' &&
+      monthsText !== '' &&
+      (!Number.isInteger(monthsValue) || monthsValue < 0 || monthsValue > 600)
+    if (nameMissing) {
+      setError(target === 'qualification' ? '请填写资质名称。' : '请填写姓名。')
+      return
+    }
+    if (invalidRange) {
+      setError('到期日期不能早于起始日期。')
+      return
+    }
+    if (monthsInvalid) {
+      setError('社保月数必须是 0–600 之间的整数。')
+      return
+    }
+
+    setSaving(true)
+    setError(null)
+    setDuplicate(null)
+    try {
+      const qualificationPayload: QualificationInput = {
+        kind: form.kind,
+        name: form.name.trim(),
+        holder: form.holder.trim(),
+        cert_no: form.cert_no.trim(),
+        issuer: form.issuer.trim(),
+        valid_from: form.valid_from || null,
+        valid_to: form.valid_to || null,
+      }
+      const personnelPayload: PersonnelInput = {
+        name: form.name.trim(),
+        cert_name: form.cert_name.trim(),
+        title: form.title.trim(),
+        specialty: form.specialty.trim(),
+        cert_no: form.cert_no.trim(),
+        issuer: form.issuer.trim(),
+        valid_from: form.valid_from || null,
+        valid_to: form.valid_to || null,
+        social_months: monthsText === '' ? 0 : monthsValue,
+      }
+      let saved: Qualification | Personnel =
+        target === 'qualification'
+          ? await createQualification(qualificationPayload)
+          : await createPersonnel(personnelPayload)
+      try {
+        saved =
+          target === 'qualification'
+            ? await uploadQualificationEvidence(saved.id, file)
+            : await uploadPersonnelEvidence(saved.id, file)
+      } catch (evidenceErr) {
+        toast.warning(
+          target === 'qualification'
+            ? '资质已登记，但扫描件上传失败'
+            : '人员已添加，但扫描件上传失败',
+          messageOf(evidenceErr),
+        )
+      }
+      onSaved(saved, target)
+    } catch (err) {
+      const conflict = parseDuplicateConflict(err)
+      if (conflict) {
+        setDuplicate(conflict)
+        toast.error('无法新增：已存在相同记录', conflict.message)
+      } else {
+        setError(messageOf(err))
+      }
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const warningList = draft
+    ? draft.warnings.length > 0
+      ? draft.warnings
+      : draft.confidence < 0.6
+        ? ['识别置信度较低，请逐项核对。']
+        : []
+    : []
+
+  return (
+    <Modal
+      open={open}
+      onClose={saving || recognizing ? () => undefined : onClose}
+      title={draft ? '核对识别结果' : '上传证书识别'}
+      eyebrow={target === 'qualification' ? '资质台账' : '投标团队'}
+      size="lg"
+      footer={
+        draft ? (
+          <>
+            <Button variant="ghost" onClick={onClose} disabled={saving}>
+              取消
+            </Button>
+            <Button
+              variant="secondary"
+              onClick={resetToUpload}
+              disabled={saving}
+            >
+              重新选择
+            </Button>
+            <Button
+              variant="primary"
+              type="submit"
+              form="certificate-review-form"
+              loading={saving}
+            >
+              保存并上传扫描件
+            </Button>
+          </>
+        ) : (
+          <>
+            <Button variant="ghost" onClick={onClose} disabled={recognizing}>
+              取消
+            </Button>
+            <Button
+              variant="primary"
+              type="submit"
+              form="certificate-upload-form"
+              loading={recognizing}
+              disabled={!file}
+            >
+              上传证书并自动识别
+            </Button>
+          </>
+        )
+      }
+    >
+      {!draft || !form ? (
+        <form
+          id="certificate-upload-form"
+          className="qual-form"
+          onSubmit={(event) => {
+            event.preventDefault()
+            void recognize()
+          }}
+        >
+          <div className="qual-modal-note">
+            <ScanText size={15} aria-hidden />
+            <span>
+              上传证书扫描件或照片，系统会识别证书类型、名称、证书号、发证机关与有效期并自动填入表单；识别结果仅作预填，请核对后保存。
+            </span>
+          </div>
+
+          <div className="form-field">
+            <label htmlFor="certificate-file">
+              证书文件 <span className="required-mark">必填</span>
+            </label>
+            <input
+              id="certificate-file"
+              className="input"
+              type="file"
+              accept={CERTIFICATE_ACCEPT}
+              onChange={(event) => {
+                const next = event.target.files?.[0] ?? null
+                event.target.value = ''
+                chooseFile(next)
+              }}
+              disabled={recognizing}
+            />
+            <p className="field-hint">
+              支持图片或 PDF，单个文件不超过 10MB。
+            </p>
+          </div>
+
+          {file && (
+            <div className="qual-evidence-row qual-ocr-file">
+              <span className="qual-evidence-icon" aria-hidden>
+                <FileText size={16} />
+              </span>
+              <div className="qual-evidence-main">
+                <span className="qual-evidence-name" title={file.name}>
+                  {file.name}
+                </span>
+                <span className="qual-evidence-meta">
+                  {formatFileSize(file.size)}
+                  {recognizing ? ' · 正在识别证书…' : ''}
+                </span>
+              </div>
+              {recognizing && <Loader2 size={16} className="spin" />}
+            </div>
+          )}
+
+          {error && (
+            <div className="form-alert" role="alert">
+              {error}
+            </div>
+          )}
+        </form>
+      ) : (
+        <form
+          id="certificate-review-form"
+          className="qual-form"
+          onSubmit={(event) => {
+            event.preventDefault()
+            void submit()
+          }}
+        >
+          <div className="qual-ocr-summary">
+            <Badge tone={confidenceTone(draft.confidence)} dot subtle>
+              {confidenceLabel(draft.confidence)}
+            </Badge>
+            <span className="subtle">
+              已自动填入识别结果，请核对后保存；识别错误可直接修改。
+            </span>
+          </div>
+
+          {warningList.length > 0 && (
+            <ul className="qual-ocr-warnings" role="alert">
+              {warningList.map((warning) => (
+                <li key={warning}>
+                  <ShieldAlert size={13} aria-hidden />
+                  <span>{warning}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+
+          <div className="qual-form-grid">
+            {target === 'qualification' ? (
+              <>
+                <div className="form-field">
+                  <label htmlFor="cert-kind">
+                    类型 <span className="required-mark">必填</span>
+                  </label>
+                  <select
+                    id="cert-kind"
+                    className="input"
+                    value={form.kind}
+                    onChange={(event) =>
+                      updateField(
+                        'kind',
+                        event.target.value as QualificationKind,
+                      )
+                    }
+                    disabled={saving}
+                  >
+                    {KIND_OPTIONS.map((option) => (
+                      <option key={option.value} value={option.value}>
+                        {option.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="form-field">
+                  <label htmlFor="cert-name">
+                    名称 <span className="required-mark">必填</span>
+                  </label>
+                  <input
+                    id="cert-name"
+                    className={className(
+                      'input',
+                      !form.name.trim() && 'input--error',
+                    )}
+                    value={form.name}
+                    onChange={(event) => updateField('name', event.target.value)}
+                    placeholder="例如：电子与智能化工程专业承包二级"
+                    maxLength={120}
+                    autoComplete="off"
+                    data-autofocus
+                    disabled={saving}
+                  />
+                </div>
+
+                <div className="form-field">
+                  <label htmlFor="cert-holder">
+                    持有人 <span className="optional-mark">可选</span>
+                  </label>
+                  <input
+                    id="cert-holder"
+                    className="input"
+                    value={form.holder}
+                    onChange={(event) =>
+                      updateField('holder', event.target.value)
+                    }
+                    placeholder="单位或个人姓名"
+                    maxLength={120}
+                    autoComplete="off"
+                    disabled={saving}
+                  />
+                </div>
+
+                <div className="form-field">
+                  <label htmlFor="cert-no">
+                    证书号 <span className="optional-mark">可选</span>
+                  </label>
+                  <input
+                    id="cert-no"
+                    className="input mono"
+                    value={form.cert_no}
+                    onChange={(event) =>
+                      updateField('cert_no', event.target.value)
+                    }
+                    placeholder="证书编号"
+                    maxLength={80}
+                    autoComplete="off"
+                    disabled={saving}
+                  />
+                </div>
+
+                <div className="form-field qual-form-span">
+                  <label htmlFor="cert-issuer">
+                    发证机关 <span className="optional-mark">可选</span>
+                  </label>
+                  <input
+                    id="cert-issuer"
+                    className="input"
+                    value={form.issuer}
+                    onChange={(event) =>
+                      updateField('issuer', event.target.value)
+                    }
+                    placeholder="例如：省住房和城乡建设厅"
+                    maxLength={120}
+                    autoComplete="off"
+                    disabled={saving}
+                  />
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="form-field">
+                  <label htmlFor="cert-person-name">
+                    姓名 <span className="required-mark">必填</span>
+                  </label>
+                  <input
+                    id="cert-person-name"
+                    className={className(
+                      'input',
+                      !form.name.trim() && 'input--error',
+                    )}
+                    value={form.name}
+                    onChange={(event) => updateField('name', event.target.value)}
+                    placeholder="例如：张工"
+                    maxLength={80}
+                    autoComplete="off"
+                    data-autofocus
+                    disabled={saving}
+                  />
+                </div>
+
+                <div className="form-field">
+                  <label htmlFor="cert-person-cert-name">
+                    证书名称 <span className="optional-mark">可选</span>
+                  </label>
+                  <input
+                    id="cert-person-cert-name"
+                    className="input"
+                    value={form.cert_name}
+                    onChange={(event) =>
+                      updateField('cert_name', event.target.value)
+                    }
+                    placeholder="例如：二级建造师注册证书"
+                    maxLength={120}
+                    autoComplete="off"
+                    disabled={saving}
+                  />
+                </div>
+
+                <div className="form-field">
+                  <label htmlFor="cert-person-title">
+                    职务 <span className="optional-mark">可选</span>
+                  </label>
+                  <input
+                    id="cert-person-title"
+                    className="input"
+                    value={form.title}
+                    onChange={(event) =>
+                      updateField('title', event.target.value)
+                    }
+                    placeholder="例如：项目经理"
+                    maxLength={80}
+                    autoComplete="off"
+                    disabled={saving}
+                  />
+                </div>
+
+                <div className="form-field">
+                  <label htmlFor="cert-person-specialty">
+                    注册专业 <span className="optional-mark">可选</span>
+                  </label>
+                  <input
+                    id="cert-person-specialty"
+                    className="input"
+                    value={form.specialty}
+                    onChange={(event) =>
+                      updateField('specialty', event.target.value)
+                    }
+                    placeholder="例如：机电工程"
+                    maxLength={80}
+                    autoComplete="off"
+                    disabled={saving}
+                  />
+                </div>
+
+                <div className="form-field">
+                  <label htmlFor="cert-person-cert-no">
+                    证书号 <span className="optional-mark">可选</span>
+                  </label>
+                  <input
+                    id="cert-person-cert-no"
+                    className="input mono"
+                    value={form.cert_no}
+                    onChange={(event) =>
+                      updateField('cert_no', event.target.value)
+                    }
+                    placeholder="注册证书编号"
+                    maxLength={80}
+                    autoComplete="off"
+                    disabled={saving}
+                  />
+                </div>
+
+                <div className="form-field">
+                  <label htmlFor="cert-person-issuer">
+                    发证机关 <span className="optional-mark">可选</span>
+                  </label>
+                  <input
+                    id="cert-person-issuer"
+                    className="input"
+                    value={form.issuer}
+                    onChange={(event) =>
+                      updateField('issuer', event.target.value)
+                    }
+                    placeholder="例如：省住房和城乡建设厅"
+                    maxLength={120}
+                    autoComplete="off"
+                    disabled={saving}
+                  />
+                </div>
+
+                <div className="form-field">
+                  <label htmlFor="cert-person-social-months">
+                    社保月数 <span className="optional-mark">可选</span>
+                  </label>
+                  <input
+                    id="cert-person-social-months"
+                    className="input"
+                    type="number"
+                    min={0}
+                    max={600}
+                    step={1}
+                    value={form.social_months}
+                    onChange={(event) =>
+                      updateField('social_months', event.target.value)
+                    }
+                    placeholder="0–600"
+                    disabled={saving}
+                  />
+                </div>
+              </>
+            )}
+
+            <div className="form-field">
+              <label htmlFor="cert-valid-from">
+                有效期开始 <span className="optional-mark">可选</span>
+              </label>
+              <input
+                id="cert-valid-from"
+                className="input"
+                type="date"
+                value={form.valid_from}
+                max={form.valid_to || undefined}
+                onChange={(event) =>
+                  updateField('valid_from', event.target.value)
+                }
+                disabled={saving}
+              />
+            </div>
+
+            <div className="form-field">
+              <label htmlFor="cert-valid-to">
+                有效期结束 <span className="optional-mark">可选</span>
+              </label>
+              <input
+                id="cert-valid-to"
+                className={className(
+                  'input',
+                  Boolean(
+                    form.valid_from &&
+                      form.valid_to &&
+                      form.valid_to < form.valid_from,
+                  ) && 'input--error',
+                )}
+                type="date"
+                value={form.valid_to}
+                min={form.valid_from || undefined}
+                onChange={(event) =>
+                  updateField('valid_to', event.target.value)
+                }
+                disabled={saving}
+              />
+            </div>
+          </div>
+
+          {draft.raw_text_preview && (
+            <details className="qual-ocr-raw">
+              <summary>识别原文（供核对）</summary>
+              <pre>{draft.raw_text_preview}</pre>
+            </details>
+          )}
+
+          {duplicate && (
+            <div className="form-alert" role="alert">
+              <span>{duplicate.message}</span>
+              <button
+                type="button"
+                className="text-btn"
+                onClick={() => void editDuplicate()}
+                disabled={editingDuplicate}
+              >
+                {editingDuplicate ? '正在读取…' : '编辑已有记录'}
+              </button>
+            </div>
+          )}
+
+          {error && (
+            <div className="form-alert" role="alert">
+              {error}
+            </div>
+          )}
+        </form>
+      )}
     </Modal>
   )
 }

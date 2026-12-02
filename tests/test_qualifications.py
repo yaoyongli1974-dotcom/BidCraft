@@ -169,10 +169,11 @@ def test_list_filters_by_kind_and_status(db):
         owner,
         kind="safety",
         name="安全生产许可证",
+        cert_no="S-2020",
         valid_from=None,
         valid_to="2020-01-01",
     )
-    _create(owner, kind="credit", name="信用记录", valid_to="2099-01-01")
+    _create(owner, kind="credit", name="信用记录", cert_no="C-2099", valid_to="2099-01-01")
 
     by_kind = owner.get("/my/qualifications", params={"kind": "safety"})
     assert by_kind.status_code == 200
@@ -233,14 +234,14 @@ def test_evidence_upload_download_and_bounds(db):
         f"/my/qualifications/{qualification_id}/evidence/missing.png"
     ).status_code == 404
 
-    # 同名再传不覆盖旧文件，文件名自动加序号。
+    # 同一文件（sha256 相同）不允许重复上传，避免同一份证据占两行。
     again = owner.post(
         f"/my/qualifications/{qualification_id}/evidence",
-        files={"file": ("资质证书.png", b"second", "image/png")},
+        files={"file": ("资质证书.png", b"\x89PNG\r\n\x1a\ncert", "image/png")},
     )
-    assert again.status_code == 201
-    names = [item["filename"] for item in again.json()["evidence"]]
-    assert names == ["资质证书.png", "资质证书-1.png"]
+    assert again.status_code == 409
+    assert again.json()["detail"]["reason"] == "evidence_sha256"
+    assert again.json()["detail"]["duplicate_id"] == qualification_id
 
 
 def test_evidence_suffix_and_size_rejected(db, monkeypatch):
@@ -295,10 +296,21 @@ def test_preflight_ok_expiring_expired_missing(db):
     owner, _user = _client("qualpreflight")
     deadline = date(2026, 6, 1)
 
-    _create(owner, kind="license", name="营业执照", valid_to="2026-07-01")
-    _create(owner, kind="safety", name="安全生产许可证", valid_to="2026-01-01")
+    _create(owner, kind="license", name="营业执照", cert_no="L-2026", valid_to="2026-07-01")
+    _create(
+        owner,
+        kind="safety",
+        name="安全生产许可证",
+        cert_no="S-2026",
+        valid_to="2026-01-01",
+    )
     person = _create(
-        owner, kind="person", name="一级建造师", valid_from=None, valid_to=None
+        owner,
+        kind="person",
+        name="一级建造师",
+        cert_no="P-2026",
+        valid_from=None,
+        valid_to=None,
     )
     owner.post(
         f"/my/qualifications/{person['id']}/evidence",
@@ -335,8 +347,14 @@ def test_preflight_ok_expiring_expired_missing(db):
 
 def test_preflight_picks_latest_qualification_of_kind(db):
     owner, _user = _client("quallatest")
-    _create(owner, kind="license", name="旧营业执照", valid_to="2025-01-01")
-    latest = _create(owner, kind="license", name="新营业执照", valid_to="2030-01-01")
+    _create(owner, kind="license", name="旧营业执照", cert_no="L-OLD", valid_to="2025-01-01")
+    latest = _create(
+        owner,
+        kind="license",
+        name="新营业执照",
+        cert_no="L-NEW",
+        valid_to="2030-01-01",
+    )
 
     report = owner.get(
         "/my/preflight", params={"deadline": "2026-06-01"}

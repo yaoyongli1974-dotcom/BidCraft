@@ -59,10 +59,15 @@ def test_crud_payload(db):
         "name",
         "title",
         "specialty",
+        "cert_name",
         "cert_no",
+        "issuer",
+        "valid_from",
+        "valid_to",
         "social_months",
         "locked",
         "note",
+        "evidence",
         "created_at",
         "updated_at",
     }
@@ -146,8 +151,8 @@ def test_defaults_locked_payload_and_sorting(db):
     assert minimal["locked"] is False
     assert minimal["title"] == ""
 
-    _create(owner, name="张工", locked=True)
-    _create(owner, name="李工", locked=False)
+    _create(owner, name="张工", cert_no="P-002", locked=True)
+    _create(owner, name="李工", cert_no="P-003", locked=False)
     names = [row["name"] for row in owner.get("/my/personnel").json()]
     assert names == sorted(["王工", "张工", "李工"])
 

@@ -130,6 +130,67 @@ def probe_ocr() -> OcrProbe:
     )
 
 
+def probe_image_ocr() -> OcrProbe:
+    """Detect tesseract only (image input needs no ``pdftoppm``).
+
+    ``probe_ocr`` intentionally requires the PDF renderer for document OCR; a
+    single uploaded certificate image should still be recognized on machines
+    without ``pdftoppm``, so this probe checks tesseract + language packs only.
+    """
+
+    requested = (settings.ocr_languages or "eng").strip()
+    if not settings.ocr_enabled:
+        return OcrProbe(
+            available=False,
+            requested=requested,
+            reason="OCR 已禁用（BIDCRAFT_OCR=0）",
+        )
+    tesseract = _which(settings.ocr_tesseract_cmd)
+    if tesseract is None:
+        return OcrProbe(
+            available=False,
+            requested=requested,
+            reason=f"未找到 tesseract 可执行文件（BIDCRAFT_TESSERACT={settings.ocr_tesseract_cmd}）",
+        )
+    try:
+        available_languages = _list_languages(tesseract, settings.ocr_timeout)
+    except OcrError as exc:
+        return OcrProbe(
+            available=False,
+            tesseract=tesseract,
+            requested=requested,
+            reason=str(exc),
+        )
+
+    wanted = [item.strip() for item in requested.split("+") if item.strip()]
+    usable = [item for item in wanted if item in available_languages]
+    missing = [item for item in wanted if item not in available_languages]
+    warning = None
+    if missing and usable:
+        warning = f"缺少语言包 {'+'.join(missing)}，已使用 {'+'.join(usable)}"
+    elif not usable:
+        if "eng" in available_languages:
+            usable = ["eng"]
+            warning = f"缺少语言包 {'+'.join(wanted) or requested}，已回退 eng"
+        else:
+            return OcrProbe(
+                available=False,
+                tesseract=tesseract,
+                requested=requested,
+                reason=(
+                    f"tesseract 缺少语言包 {'+'.join(wanted) or requested}；"
+                    f"可用：{', '.join(available_languages) or '无'}"
+                ),
+            )
+    return OcrProbe(
+        available=True,
+        tesseract=tesseract,
+        languages=tuple(usable),
+        requested=requested,
+        warning=warning,
+    )
+
+
 def _run(command: list[str], timeout: float, label: str) -> subprocess.CompletedProcess[bytes]:
     try:
         return subprocess.run(command, capture_output=True, timeout=timeout, check=False)
@@ -227,6 +288,19 @@ def _ocr_image(
     text = re.sub(r"[ \t]+\n", "\n", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
+
+
+def ocr_image(
+    image_path: str | Path,
+    *,
+    probe: OcrProbe | None = None,
+) -> str:
+    """OCR one image file with tesseract, without requiring ``pdftoppm``."""
+
+    detected = probe or probe_image_ocr()
+    if not detected.available:
+        raise OcrUnavailable(detected.reason or "OCR 不可用")
+    return _ocr_image(Path(image_path), detected, settings.ocr_timeout)
 
 
 def ocr_pdf(

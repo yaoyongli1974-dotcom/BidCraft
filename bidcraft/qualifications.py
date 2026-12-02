@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import mimetypes
+import re
 import shutil
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -34,6 +35,84 @@ EVIDENCE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".pdf", ".webp"})
 MAX_EVIDENCE_BYTES = 10 * 1024 * 1024
 EXPIRING_DAYS = 30
 STATUSES = ("valid", "expiring", "expired", "none")
+
+
+class DuplicateRecord(ValueError):
+    """重复登记：调用方应把用户引导到现有记录上修改。"""
+
+    def __init__(self, existing_id: str, reason: str) -> None:
+        self.existing_id = str(existing_id or "")
+        self.reason = str(reason or "")
+        super().__init__(_duplicate_message(self.reason))
+
+
+def _duplicate_message(reason: str) -> str:
+    if reason == "cert_no":
+        return "已存在相同证书号的记录，请在现有记录上更新（证书续期也请直接修改有效期）"
+    if reason == "name_holder":
+        return "已存在同名/同持证人的记录，请在现有记录上更新"
+    return "该文件已上传到现有记录，请勿重复上传"
+
+
+def _fold(value) -> str:
+    """全角转半角并转大写，供证书号/名称去重比较。"""
+
+    out: list[str] = []
+    for char in str(value or "").strip():
+        code = ord(char)
+        if code == 0x3000:
+            out.append(" ")
+        elif 0xFF01 <= code <= 0xFF5E:
+            out.append(chr(code - 0xFEE0))
+        else:
+            out.append(char)
+    return "".join(out).upper()
+
+
+def normalize_cert_no(value) -> str:
+    """证书号去重口径：去空格与 ``-_—/`` 分隔符后比较。"""
+
+    return re.sub(r"[\s\-_—/]+", "", _fold(value))
+
+
+def normalize_text(value) -> str:
+    """名称+持有人回退口径：在证书号空白时用于判断重复。"""
+
+    return re.sub(r"[\s\-_—/，,。.；;：:、（）()【】\[\]]+", "", _fold(value))
+
+
+def _check_duplicate(
+    db,
+    *,
+    owner_id: str,
+    enterprise_id: str | None,
+    cert_no,
+    name,
+    holder="",
+    exclude_id: str | None = None,
+) -> None:
+    """同 scope 内按证书号（或名称+持有人）硬拦截重复登记。"""
+
+    if enterprise_id:
+        stmt = select(Qualification).where(
+            Qualification.enterprise_id == enterprise_id
+        )
+    else:
+        stmt = select(Qualification).where(
+            Qualification.owner_id == owner_id,
+            Qualification.enterprise_id.is_(None),
+        )
+    wanted_cert = normalize_cert_no(cert_no)
+    wanted_name = normalize_text(f"{name or ''}{holder or ''}")
+    for row in db.scalars(stmt):
+        if exclude_id and row.id == exclude_id:
+            continue
+        if wanted_cert:
+            if normalize_cert_no(row.cert_no) == wanted_cert:
+                raise DuplicateRecord(row.id, "cert_no")
+            continue
+        if normalize_text(f"{row.name or ''}{row.holder or ''}") == wanted_name:
+            raise DuplicateRecord(row.id, "name_holder")
 
 DEFAULT_ITEMS = (
     {
@@ -344,6 +423,14 @@ def create_enterprise_qualification(
 
     eid = _require_shared_owner(db, user, enterprise_id)
     values = _values(data, existing=None)
+    _check_duplicate(
+        db,
+        owner_id=_user_id(user),
+        enterprise_id=eid,
+        cert_no=values.get("cert_no", ""),
+        name=values.get("name", ""),
+        holder=values.get("holder", ""),
+    )
     row = Qualification(owner_id=_user_id(user), enterprise_id=eid, **values)
     db.add(row)
     db.flush()
@@ -359,7 +446,17 @@ def update_enterprise_qualification(
     _require_shared_owner(db, user, row.enterprise_id)
     payload = dict(data)
     payload.pop("enterprise_id", None)
-    for field, value in _values(payload, existing=row).items():
+    values = _values(payload, existing=row)
+    _check_duplicate(
+        db,
+        owner_id=row.owner_id,
+        enterprise_id=row.enterprise_id,
+        cert_no=values.get("cert_no", row.cert_no),
+        name=values.get("name", row.name),
+        holder=values.get("holder", row.holder),
+        exclude_id=row.id,
+    )
+    for field, value in values.items():
         setattr(row, field, value)
     db.flush()
     return row
@@ -451,8 +548,17 @@ def create_qualification(db, user, data: dict, *, enterprise_id: str | None = No
         eid = enterprise_id
     if eid:
         eid = _require_shared_owner(db, user, str(eid))
+    values = _values(payload, existing=None)
+    _check_duplicate(
+        db,
+        owner_id=_user_id(user),
+        enterprise_id=eid or None,
+        cert_no=values.get("cert_no", ""),
+        name=values.get("name", ""),
+        holder=values.get("holder", ""),
+    )
     row = Qualification(
-        owner_id=_user_id(user), enterprise_id=eid or None, **_values(payload, existing=None)
+        owner_id=_user_id(user), enterprise_id=eid or None, **values
     )
     db.add(row)
     db.flush()
@@ -462,19 +568,22 @@ def create_qualification(db, user, data: dict, *, enterprise_id: str | None = No
 def update_qualification(db, user, qualification_id: str, data: dict) -> Qualification:
     payload = dict(data or {})
     eid = payload.pop("enterprise_id", None)
-    if eid is not None:
-        if not eid:
-            row = get_qualification(db, user, qualification_id)
-            row.enterprise_id = None
-            for field, value in _values(payload, existing=row).items():
-                setattr(row, field, value)
-            db.flush()
-            return row
-        eid = _require_shared_owner(db, user, str(eid))
     row = get_qualification(db, user, qualification_id)
-    if eid is not None:
-        row.enterprise_id = eid
-    for field, value in _values(payload, existing=row).items():
+    if eid is not None and eid:
+        eid = _require_shared_owner(db, user, str(eid))
+    target_eid = row.enterprise_id if eid is None else (eid or None)
+    values = _values(payload, existing=row)
+    _check_duplicate(
+        db,
+        owner_id=row.owner_id,
+        enterprise_id=target_eid,
+        cert_no=values.get("cert_no", row.cert_no),
+        name=values.get("name", row.name),
+        holder=values.get("holder", row.holder),
+        exclude_id=row.id,
+    )
+    row.enterprise_id = target_eid
+    for field, value in values.items():
         setattr(row, field, value)
     db.flush()
     return row
@@ -513,15 +622,20 @@ def add_evidence(db, row: Qualification, filename: str | None, content: bytes) -
         raise ValueError("证据文件不能超过 10MB")
     validate_declared_type(data, suffix, allow_text_fallback=True)
 
+    digest = hashlib.sha256(data).hexdigest()
+    for entry in row.evidence or []:
+        if isinstance(entry, dict) and str(entry.get("sha256") or "") == digest:
+            raise DuplicateRecord(row.id, "evidence_sha256")
+
     root = evidence_dir(row.owner_id)
     target = _unique_path(root, name)
-    digest = stage_file(db, target, data)
+    staged = stage_file(db, target, data)
     entry = {
         "filename": target.name,
         "path": str(target),
         "size": len(data),
         "mime": mimetypes.guess_type(name)[0] or "",
-        "sha256": digest,
+        "sha256": staged,
         "uploaded_at": _iso(utcnow()),
     }
     row.evidence = list(row.evidence or []) + [entry]

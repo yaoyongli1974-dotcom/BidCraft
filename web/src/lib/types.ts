@@ -1726,6 +1726,35 @@ export interface QualificationEvidence {
   size: number
   mime: string
   uploaded_at: string | null
+  /** 可选的内容指纹；后端返回时会带上，前端当前不依赖它。 */
+  sha256?: string
+  /** 后端的落盘相对路径；前端打开文件时使用证据 URL，不直接使用该字段。 */
+  path?: string
+}
+
+/** 证书 OCR 识别接口的目标台账。 */
+export type CertificateTarget = 'qualification' | 'personnel'
+
+/**
+ * `POST /my/certificates/recognize` 的识别草稿；仅用于预填表单，
+ * 仍需用户核对后调用对应的创建接口落库。
+ */
+export interface CertificateDraft {
+  target: CertificateTarget
+  kind: QualificationKind
+  name: string
+  holder: string
+  cert_no: string
+  issuer: string
+  valid_from: string | null
+  valid_to: string | null
+  title: string
+  specialty: string
+  social_months: number | null
+  /** 识别置信度，归一化到 0–1。 */
+  confidence: number
+  warnings: string[]
+  raw_text_preview: string
 }
 
 /** 当前用户的一条资质记录（`GET /my/qualifications` 平铺数组的一项）。 */
@@ -1795,6 +1824,14 @@ export interface Personnel {
   title: string
   specialty: string
   cert_no: string
+  /** 证书名称（例如：二级建造师注册证书）。 */
+  cert_name: string
+  /** 发证机关。 */
+  issuer: string
+  valid_from: string | null
+  valid_to: string | null
+  /** 人员证书扫描件，与资质证据使用相同的结构。 */
+  evidence: QualificationEvidence[]
   /** 社保连续缴纳月数，0–600。 */
   social_months: number
   /** 在建项目锁定：锁定期间不参与新的投标配置。 */
@@ -1810,6 +1847,10 @@ export interface PersonnelInput {
   title?: string
   specialty?: string
   cert_no?: string
+  cert_name?: string
+  issuer?: string
+  valid_from?: string | null
+  valid_to?: string | null
   social_months?: number
   locked?: boolean
   note?: string
