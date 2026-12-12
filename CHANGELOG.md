@@ -2,6 +2,27 @@
 
 按版本倒序。对外口径以 `docs/release-notes/` 下对应文件为准；本文件是仓库内的简明索引。
 
+## v0.34.9 — 修复 (2026-12-12)
+
+大纲字数、静态缓存与上传上限收口（v0.34.9 发布后修复，不单独发版）：
+
+- `OutlineRequest.words` 改为可选（`int | None`）：缺省沿用规则包默认篇幅，显式传值按总字数等比缩放各章目标字数（保留相对权重，单章夹在 100–50000）；`build_outline` 的 `total_words` 同步改为可空，`scoring` 模式缺省 30000，其余模式仅在显式给定字数时缩放。
+- 生成完成消息按当前大纲中实际有正文的章节统计章数，`result["written"]` 取回填后的真实章节列表，修正续跑场景下只统计本次写入章节的偏差。
+- `index.html` 以 `Cache-Control: no-cache` 回源，避免重新部署后浏览器继续加载旧 bundle（例如旧版「源文件只读」界面）。
+- 默认注册赠送积分 5 → 20（`schemas.BillingSettingsPayload` 与 `config.signup_credits` 同步）。
+- `deploy/nginx.conf.example` 增加 `client_max_body_size 60m`，确保应用层 50MB 招标文件上限生效，而不是反代先返回 HTML 413。
+- 新增 `tests/test_fix_outline_words.py`。
+
+## v0.34.9 (2026-12-03) · 资质证书 OCR 与共享证据
+
+资质证书 OCR 自动填表、证书重复硬拦截与企业共享证书证据写权限调整，对外说明见 [docs/release-notes/v0.34.9.md](docs/release-notes/v0.34.9.md)。
+
+- 新增 `POST /my/certificates/recognize`（multipart `file` + `target=qualification|personnel`），图片 OCR / PDF 文本（含扫描页 OCR）→ 规则抽取 →（可选）LLM 校正，只返回草稿不写库。
+- 人员证书新增结构化字段与扫描件（`cert_name`/`issuer`/`valid_from`/`valid_to`/`evidence`）与 `/my/personnel/{id}/evidence` 上传/下载/删除。
+- 资质/人员创建或更新判重，命中 409（附 `duplicate_id` 与原因）；证据文件按 SHA-256 判重。
+- 企业共享证书证据允许企业成员上传/查看/删除（私有记录仍仅本人可见，共享资产元数据修改仍限创建者）。
+- 新增迁移 `0024_personnel_cert_fields`，Alembic 单 head 上移；OCR 依赖沿用镜像内 tesseract 与 poppler。
+
 ## v0.34.8 (2026-11-30)
 
 Reranker 真实推理闭环与异常分数安全隔离：新增专用推理探针 `POST /admin/models/{id}/rerank-probe`（真实 query + 两篇文档，校验结构/候选数/index/分数区间/排序方向，不含凭据或文档正文）；严格拒绝 NaN/Inf/非数值/越界或重复 index/缺失候选/非法响应，任何异常整批回退算法排序并保留算法分与模型分；长文本按 Unicode 字符与请求字节预算截断、分批、限并发、分离连接/读取超时；诊断固定九字段与稳定回退原因；新增可重复的 A/B/C 三模式对比脚本，缺真实语料/独立重排端点时明确 `NOT VERIFIED`。详见 `docs/release-notes/v0.34.8.md` 与 `docs/development/BIDCRAFT_V0348_RERANK_INFERENCE_HARDENING_REPORT.md`。

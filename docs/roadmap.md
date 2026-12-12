@@ -2,7 +2,7 @@
 
 > 评估原文：`/media/yao/Data/workbuddy/zhibiao/bid-system-redev-assessment.html`
 > 原则：只借规格、不复制代码；上游 AGPL 源码仅作行为参考。
-> 最近更新：v0.29.0（2026-11-24）。下表为已落地能力；未做与延后项见文末。
+> 最近更新：v0.34.9（2026-12-03）。下表为已落地能力；未做与延后项见文末；版本演进见「版本演进」节。
 
 | 模块 | 状态 | 落地位置 | 说明 |
 |---|---|---|---|
@@ -29,7 +29,7 @@
 | C7 可插拔 Agent / API | ✅ | `generation/agent.py`、`bidcraft/api/app.py`、`bidcraft/mcp.py` | OpenAI 兼容端点；FastAPI + 后台生成任务；MCP stdio 服务 |
 | C8 行业包 | ✅ 8 个行业包 + 通用基包 | `bidcraft/resources/packages/*.yaml` | 弱电（综合布线/安防/BA）+ 消防、安装、土建、暖通、装修；管理员可在 `/admin` 维护 YAML 覆盖包 |
 | 规则包管理 | ✅ | `rules/store.py`、`/admin/rule-packages`、`web/` | 超级管理员创建/修改/隐藏/恢复规则包；新建时可填写名称、唯一包名并选择工程类型；内置包只读，用户覆盖写入 `BIDCRAFT_HOME/packages`；保存前校验继承、字段、大纲与核对表达式 |
-| C9 回归/部署 | ✅ 基本 | `tests/`、`Dockerfile`、`web/` | 后端全量 1499 passed / 14 skipped，前端 288 tests，typecheck/lint/build 通过；具体数字见 docs/development/BIDCRAFT_YIBIAO_REFACTOR_REPORT.md；Docker 多阶段构建 Web（含 OCR 依赖）；本地/局域网两种部署 |
+| C9 回归/部署 | ✅ 基本 | `tests/`、`Dockerfile`、`web/` | 后端全量 2426 passed / 1008 skipped / 1 warning，前端 71 files / 510 tests，typecheck/lint/build 通过；具体数字见 docs/development/ 下各版本报告；Docker 多阶段构建 Web（含 OCR 依赖）；本地/局域网两种部署 |
 | SSE 流式进度 | ✅ | `bidcraft/jobs.py`、`/jobs/{id}/events`、`web/` | 章节/逐字事件持久化；Last-Event-ID 断线续传；SSE 失败回退轮询；刷新后重新挂接任务 |
 | Excel 清单双向对齐 | ✅ | `boq.py`、`export/boq_xlsx.py`、`/projects/{ref}/boq`、`web/` | 清单导入与表头识别、材料模糊匹配、缺项/多项/数量·单位·规格差异、差异回写、响应表导出 |
 | 清单报价 | ✅ | `boq.py`、`/projects/{ref}/boq/price`、`export/boq_xlsx.py`、`web/` | 逐行单价录入/清除、按清单数量计算合价、已报价/未报价/缺数量统计、报价汇总与响应表价格列；不自动生成价格 |
@@ -91,6 +91,38 @@
 2. **真实招标件持续回归基线扩充**：基线工具链已完善（`--save-baseline/--compare-baseline` 外，
    新增 `--label/--note/--manifest/--baseline-index`、`baselines` 目录命令、指纹核对与目录索引，
    见 `docs/calibration.md`），仿真夹具基线已入库并做门禁；真实件仍需用户自行提供并持续积累。
+
+## 版本演进（v0.30 → v0.34.9）
+
+> 下表只列版本主题与关键落地，逐版本细节以 `CHANGELOG.md` 与 `docs/release-notes/` 为准。
+> Alembic 迁移链截至 v0.34.9 为单 head `0024_personnel_cert_fields`（0001–0024 共 24 个迁移）。
+
+| 版本 | 主题 | 关键落地 |
+|---|---|---|
+| v0.30–v0.31.x | 老版本量产与资金/任务队列一致性 | 报价、计费、任务队列基础；账务一致性、Worker fencing、租约与心跳 |
+| v0.32.0 | AI 技术标引擎 | 章节规划、知识资产、RRF 混合检索、Agent 工具、事实确认、质量评估闭环（迁移 0013–0015） |
+| v0.32.1–v0.32.2 | 审批与质量概览 | 审批链 AND 规则命中条件；质量评估中心跨版本概览 |
+| v0.33.0–v0.33.2 | AI 可靠性与本地实战收口 | 工具结果验证/脱敏、章节规划失效判废、PG `SKIP LOCKED`；章节规划批量确认、迁移 0016 事实来源类型；本地全量 2426 passed / Web 487 tests |
+| v0.34.0 | 商业化安全 | 支付回调强校验、原子入账/退款、迁移 0017 交易号唯一 + 0018 文件校验和、上传原子落盘 |
+| v0.34.1 | 质量门禁收口（第二轮） | 支付主动对账、账务对账报告、迁移兼容矩阵、Prometheus 指标与告警、AI 用量 append-only |
+| v0.34.2 | 可靠性专项（第三轮） | CI fail-closed、备份 ZIP 安全解压、交易号冲突 SAVEPOINT 隔离、固定桶 Histogram |
+| v0.34.3 | 资金统计真实性/分布式告警 | 对账统计只计已提交账变、IntegrityError 精确分类、持久化 keyset 扫描游标、PG16/17 备份恢复矩阵（迁移 0020） |
+| v0.34.4 | 持久化可靠性（第五轮） | 对账失败退避落库、扫描租约原子抢占 + fencing、告警 durable Outbox/归档、发布证据 fail-closed（迁移 0021–0023） |
+| v0.34.5–v0.34.6 | 发布门禁可信性 | 两阶段原子提交、GitHub Actions Run/Job/Artifact 真实身份闭环、故障注入证明不误放行 |
+| v0.34.7 | 知识库模型级重排（第一级） | 可选 `rerank` 模型、候选扩大 + 精排 + 截断，未配置/失败回退算法排序 |
+| v0.34.8 | Reranker 真实推理闭环 | 专用 `rerank-probe` 探针、NaN/Inf/越界严格隔离、长文本预算截断、诊断固定九字段与 A/B/C 对比 |
+| v0.34.9 | 资质证书 OCR 与共享证据 | 证书上传 OCR 自动填表、重复硬拦截（409）、企业成员共享证书证据写权限、迁移 0024 人员证书结构化字段 |
+
+### 未随版本进入 roadmap 表格的增量能力
+
+以下能力已在主线代码落地，此前未单列于上方能力表，此处补记：
+
+- **资质/人员证书 OCR 识别**：`certificate_ocr.py`、`POST /my/certificates/recognize`（只返回草稿不写库）。
+- **证书重复硬拦截**：资质“证书号/名称+持有人”、人员“姓名+证书号”、证据按 SHA-256 判重，命中 409。
+- **知识库模型级重排（rerank）**：`knowledge.py` 两级重排，`BIDCRAFT_KB_RERANK*` 控制，失败回退算法排序。
+- **发布门禁可观测**：`/admin/models/{id}/rerank-probe`、`/admin/health` 完整运行状态、`/admin/metrics` 指标、告警 Outbox 管理与对账健康。
+- **上传体积一致性**：反代 `client_max_body_size 60m` 与应用层 50MB 招标文件上限对齐，避免反代先于应用返回 HTML 413。
+- **前端静态缓存**：`index.html` 以 `Cache-Control: no-cache` 回源，避免重新部署后浏览器加载旧 bundle。
 
 ## 建议的下一迭代
 
