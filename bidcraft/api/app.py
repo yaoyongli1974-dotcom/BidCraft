@@ -1027,7 +1027,9 @@ def create_app():
             candidate = (dist / path).resolve()
             if candidate.is_file() and dist.resolve() in candidate.parents:
                 return FileResponse(candidate)
-            return FileResponse(dist / "index.html")
+            # index.html 引用带 hash 的静态资源；一旦被缓存，重新部署后浏览器
+            # 仍会加载旧 bundle（例如旧版「源文件只读」界面），必须每次回源。
+            return FileResponse(dist / "index.html", headers={"Cache-Control": "no-cache"})
     else:
 
         @app.get("/", include_in_schema=False)

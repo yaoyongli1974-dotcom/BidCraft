@@ -146,7 +146,8 @@ class FactUpdate(BaseModel):
 
 class OutlineRequest(BaseModel):
     mode: str = "auto"
-    words: int = Field(default=30000, ge=1000, le=200000)
+    # None 表示沿用规则包默认篇幅；显式传 words 时按总字数等比缩放各章目标字数。
+    words: int | None = Field(default=None, ge=1000, le=200000)
 
 
 class OutlineChapter(BaseModel):
@@ -408,7 +409,7 @@ class RedeemGenerate(BaseModel):
 
 
 class BillingSettingsPayload(BaseModel):
-    signup_credits: int = 5
+    signup_credits: int = 20
     chapter_cost: int = 1
     packages: list[dict[str, Any]] = Field(default_factory=list)
     vip_packages: list[dict[str, Any]] | None = None

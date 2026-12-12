@@ -220,12 +220,25 @@ def _tender_format_outline(ledger: FactLedger, package: Package) -> list[Outline
     return items
 
 
+def _scale_target_words(
+    items: list[OutlineItem], total_words: int
+) -> list[OutlineItem]:
+    """按用户给定的总字数等比缩放各章目标字数（保留规则包的相对权重）。"""
+    current = sum(max(0, int(item.target_words or 0)) for item in items)
+    if current <= 0 or total_words <= 0:
+        return items
+    ratio = total_words / current
+    for item in items:
+        item.target_words = max(100, min(50000, int(round(item.target_words * ratio))))
+    return items
+
+
 def build_outline(
     ledger: FactLedger,
     package: Package,
     *,
     mode: str = "auto",
-    total_words: int = 30000,
+    total_words: int | None = None,
 ) -> OutlineSpec:
     if mode == "auto":
         # The industry package skeleton is the product's moat: it is already
@@ -234,12 +247,16 @@ def build_outline(
         mode = "package"
 
     if mode == "scoring":
-        items = _scoring_outline(ledger, package, total_words)
+        items = _scoring_outline(ledger, package, total_words or 30000)
     elif mode == "tender-format":
         items = _tender_format_outline(ledger, package)
     else:
         items = _package_items(package)
         mode = "package"
+
+    # 规则包模式不依赖字数；显式传 words 时按比例缩放，保证总篇幅参数真正生效。
+    if total_words is not None and mode != "scoring":
+        items = _scale_target_words(items, total_words)
 
     return OutlineSpec(
         title=ledger.value("project.name") or "投标文件",

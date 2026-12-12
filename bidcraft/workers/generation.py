@@ -442,10 +442,18 @@ def _run_generation_job(job_id: str, project_id: str, force: bool) -> None:
             work_db.flush()
 
         with commit_fenced_result(job_id) as (done_db, row):
+            # 续跑场景下 report.written 只含本次尝试写入的章节，已完成章节会被
+            # 跳过；用户可见的"正文完成"应按当前大纲里实际有正文的章节统计。
+            written_headings = [
+                str(node["heading"])
+                for node in load_outline(done_db, project_id)
+                if (node.get("body") or "").strip()
+            ] or list(report.written or [])
             row.status = "done"
             row.progress = 100
-            row.message = f"正文完成：{len(report.written)} 章"
+            row.message = f"正文完成：{len(written_headings)} 章"
             result = _report_payload(report)
+            result["written"] = written_headings
             row.result = result
             # AI 用量以 append-only JobEvent 留痕；写入失败被隔离，绝不影响
             # 任务完成与计费结算（不产生重复扣费/退款）。

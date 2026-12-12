@@ -27,7 +27,10 @@ limit_req_zone $binary_remote_addr zone=bidcraft_auth_all:10m rate=5r/s;
 server {
     # listen 443 ssl;
     # server_name bid.example.com;
-    # 省略证书、HSTS、client_max_body_size 等既有配置……
+    # 省略证书、HSTS 等既有配置……
+    # 上传体积上限必须大于应用层 50MB 招标文件上限，否则反代会先于应用返回
+    # HTML 413（默认仅 1m），前端拿不到应用的结构化错误信息。
+    client_max_body_size 60m;
 
     # 登录：按 IP + 认证端点全局双层限流，超出返回 429（与应用一致）。
     location = /auth/login {
