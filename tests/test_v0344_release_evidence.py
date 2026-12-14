@@ -49,8 +49,8 @@ def _manifest(docs_root: Path | None = None) -> dict:
                 encoding="utf-8",
             )
     return {
-        "version": "0.34.5", "base_version": "0.34.4", "base_commit": BASE,
-        "release_commit": SHA, "tag": "v0.34.5",
+        "version": "0.34.9", "base_version": "0.34.8", "base_commit": BASE,
+        "release_commit": SHA, "tag": "v0.34.9",
         "git": {"tag_sha": SHA, "release_commit_sha": SHA, "ci_commit_sha": SHA,
                 "head_sha": SHA},
         "ci_run_id": "12345678901", "ci_overall_status": "PASS",
