@@ -205,6 +205,7 @@ def test_export_includes_enterprise_membership_and_shared_assets(db, ids):
 
 def _api_client(username: str):
     from fastapi.testclient import TestClient
+
     from bidcraft.api import create_app
 
     client = TestClient(create_app())
@@ -226,8 +227,8 @@ def test_member_can_upload_shared_qualification_and_personnel_evidence(db):
     from bidcraft.db import session_scope
     from bidcraft.enterprise import assets
 
-    owner_client, owner_user = _api_client("ev-owner")
-    member_client, member_user = _api_client("ev-member")
+    _owner_client, owner_user = _api_client("ev-owner")
+    member_client, _member_user = _api_client("ev-member")
     outsider_client, _outsider_user = _api_client("ev-outsider")
 
     with session_scope() as session:

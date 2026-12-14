@@ -229,7 +229,7 @@ def _scale_target_words(
         return items
     ratio = total_words / current
     for item in items:
-        item.target_words = max(100, min(50000, int(round(item.target_words * ratio))))
+        item.target_words = max(100, min(50000, round(item.target_words * ratio)))
     return items
 
 

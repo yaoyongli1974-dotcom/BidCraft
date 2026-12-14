@@ -89,7 +89,7 @@ def test_admin_reliability_summary_reports_revision():
     response = _admin_client().get("/admin/reliability/summary")
     assert response.status_code == 200
     body = response.json()
-    assert body["migration_current_revision"].startswith("0023")
+    assert body["migration_current_revision"].startswith("0024")
     assert isinstance(body["reliability_metrics"], dict)
 
 
