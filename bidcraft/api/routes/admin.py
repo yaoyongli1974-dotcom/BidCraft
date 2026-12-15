@@ -987,7 +987,7 @@ async def import_plugin_package(
     require_super(request)
     if on_conflict not in {"replace", "skip"}:
         raise HTTPException(status_code=400, detail="on_conflict 只能是 replace/skip")
-    data = await file.read()
+    data = await file.read(plugin_pack.MAX_PACKAGE_BYTES + 1)
     await file.close()
     if len(data) > plugin_pack.MAX_PACKAGE_BYTES:
         raise HTTPException(status_code=400, detail="插件包过大（超过 5MB）")
@@ -2153,7 +2153,7 @@ async def admin_invoice_issue(
     file: UploadFile = File(...),
 ) -> dict[str, Any]:
     require_super(request)
-    content = await file.read()
+    content = await file.read(invoices.MAX_INVOICE_BYTES + 1)
     if len(content) > invoices.MAX_INVOICE_BYTES:
         raise HTTPException(status_code=400, detail="发票文件不能超过 10MB")
     with session_scope() as db:

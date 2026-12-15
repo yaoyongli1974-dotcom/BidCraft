@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import importlib
-import os
 import shutil
 import subprocess
 
@@ -16,14 +14,12 @@ SOFFICE = shutil.which("soffice") or shutil.which("libreoffice")
 
 
 def test_pdf_timeout_env_override(monkeypatch):
+    # 只验证默认超时解析函数，不 reload 模块：reload 会重建 PdfExportError 类，
+    # 使本模块顶部导入的异常类不再匹配 export_pdf 实际抛出的类。
     monkeypatch.setenv("BIDCRAFT_PDF_TIMEOUT", "600")
-    try:
-        module = importlib.reload(pdf_module)
-        assert module.PDF_EXPORT_TIMEOUT == 600
-    finally:
-        if "BIDCRAFT_PDF_TIMEOUT" in os.environ:
-            monkeypatch.delenv("BIDCRAFT_PDF_TIMEOUT", raising=False)
-        importlib.reload(pdf_module)
+    assert pdf_module._default_timeout() == 600
+    monkeypatch.setenv("BIDCRAFT_PDF_TIMEOUT", "not-a-number")
+    assert pdf_module._default_timeout() == 240
 
 
 @pytest.mark.skipif(SOFFICE is None, reason="LibreOffice 未安装")

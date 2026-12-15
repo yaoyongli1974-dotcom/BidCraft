@@ -16,3 +16,29 @@ def test_outline_words_scales_package_targets() -> None:
 
     default = build_outline(ledger, package, mode="package")
     assert sum(item.target_words for item in default.items) > 30000
+
+
+def test_outline_words_scales_nested_children() -> None:
+    """Nested chapters (children) must be counted and scaled too."""
+    from bidcraft.generation.outline import _scale_target_words
+    from bidcraft.schemas import OutlineItem
+
+    items = [
+        OutlineItem(
+            heading="第一章",
+            target_words=1000,
+            children=[
+                OutlineItem(heading="1.1", target_words=500),
+                OutlineItem(heading="1.2", target_words=500),
+            ],
+        ),
+        OutlineItem(heading="第二章", target_words=2000),
+    ]
+    _scale_target_words(items, 2000)
+    assert [i.heading for i in items[0].children] == ["1.1", "1.2"]
+    total = (
+        items[0].target_words
+        + sum(c.target_words for c in items[0].children)
+        + items[1].target_words
+    )
+    assert 1900 <= total <= 2100

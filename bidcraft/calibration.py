@@ -264,8 +264,8 @@ def assert_regression(cases: list[VerdictCase], deadline=None) -> dict[str, Any]
 
     report = run_regression(cases, deadline=deadline)
     misses = [r["id"] for r in report["cases"] if not r["hit"]]
-    assert not misses, f"判定回归未命中样本: {misses}"
-    assert not report["star_false_acceptances"], (
-        f"★ 条款严重误放行: {report['star_false_acceptances']}"
-    )
+    if misses:
+        raise AssertionError(f"判定回归未命中样本: {misses}")
+    if report["star_false_acceptances"]:
+        raise AssertionError(f"★ 条款严重误放行: {report['star_false_acceptances']}")
     return report

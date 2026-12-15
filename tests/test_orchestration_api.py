@@ -94,9 +94,14 @@ def test_approval_endpoint_lifecycle(db, monkeypatch):
     assert r.json()["status"] == "approved"
 
 
-def test_tool_calls_trace_persists_in_task_and_run_payload(db):
+def test_tool_calls_trace_persists_in_task_and_run_payload(db, monkeypatch):
     """轨迹走既有 JSON 字段落库，不经新增表或新接口。"""
 
+    # 关闭 submit 拉起的后台 worker：否则 worker 会认领并改写同一任务，
+    # 与本用例写入的轨迹竞争，导致断言偶发失败。
+    from bidcraft.config import settings
+
+    monkeypatch.setattr(settings, "embedded_workers", False)
     from bidcraft.models import WorkflowTask
     from bidcraft.orchestration.orchestrator import run_payload, task_payload
 

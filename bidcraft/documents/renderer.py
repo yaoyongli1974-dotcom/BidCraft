@@ -708,6 +708,8 @@ def render_document(
         template_path = Path(base_template)
         if not template_path.exists():
             raise FileNotFoundError(f"基础模板不存在：{template_path}")
+        if not template_path.is_file() or template_path.suffix.lower() != ".docx":
+            raise ValueError(f"无效的基础模板路径: {template_path}")
         document = Document(str(template_path))
     else:
         document = Document()

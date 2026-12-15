@@ -98,9 +98,18 @@ def authorize_url(next_path: str = "/", db=None) -> str:
 
 def _safe_next(value: str) -> str:
     value = (value or "/").strip()
-    if not value.startswith("/") or value.startswith("//"):
+    # 拒绝 //host（协议相对）与 /\host（浏览器会归一化为 //host）形式的重定向。
+    if (
+        not value.startswith("/")
+        or value.startswith("//")
+        or "\\" in value
+        or any(ch in value for ch in "\r\n")
+    ):
         return "/"
     return value[:500]
+
+
+safe_next = _safe_next
 
 
 def verify_state_token(token: str) -> str:

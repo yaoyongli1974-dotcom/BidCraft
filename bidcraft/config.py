@@ -684,6 +684,10 @@ class Settings:
         if self.env not in ENVIRONMENTS:
             warnings.append(f"BIDCRAFT_ENV={self.env!r} 无效，已按 {DEFAULT_ENV} 处理")
         if self.env == "prod":
+            if self.wechat_mock:
+                errors.append("生产环境禁止开启 BIDCRAFT_WECHAT_MOCK")
+            if self.wechat_pay_mock:
+                errors.append("生产环境禁止开启 BIDCRAFT_WECHAT_PAY_MOCK")
             if not self.offline and not (self.model_base_url and self.model_name):
                 errors.append("生产环境未配置模型（BIDCRAFT_MODEL_BASE_URL / BIDCRAFT_MODEL_NAME）")
             if not self.admin_password:

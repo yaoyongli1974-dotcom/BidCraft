@@ -224,11 +224,12 @@ def _scale_target_words(
     items: list[OutlineItem], total_words: int
 ) -> list[OutlineItem]:
     """按用户给定的总字数等比缩放各章目标字数（保留规则包的相对权重）。"""
-    current = sum(max(0, int(item.target_words or 0)) for item in items)
+    flat = [item for _path, item, _parent in _flatten_outline_items(items)]
+    current = sum(max(0, int(item.target_words or 0)) for item in flat)
     if current <= 0 or total_words <= 0:
         return items
     ratio = total_words / current
-    for item in items:
+    for item in flat:
         item.target_words = max(100, min(50000, round(item.target_words * ratio)))
     return items
 

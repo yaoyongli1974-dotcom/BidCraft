@@ -77,9 +77,21 @@ def test_prod_partial_pay_config_is_error(monkeypatch):
     assert any("微信支付参数不全" in message for message in errors)
 
 
+def test_prod_forbids_mock_flags(monkeypatch):
+    config = _prod(monkeypatch, BIDCRAFT_WECHAT_MOCK="1")
+    errors, _warnings = config.validate()
+    assert any("BIDCRAFT_WECHAT_MOCK" in message for message in errors)
+
+    config = _prod(monkeypatch, BIDCRAFT_WECHAT_PAY_MOCK="1")
+    errors, _warnings = config.validate()
+    assert any("BIDCRAFT_WECHAT_PAY_MOCK" in message for message in errors)
+
+
 def test_pay_mock_skips_payment_requirement(monkeypatch):
-    config = _prod(monkeypatch)
+    # 支付 mock 仅在非 prod 允许；prod 下必须报错（见 test_prod_forbids_mock_flags）。
+    monkeypatch.delenv("BIDCRAFT_ENV", raising=False)
     monkeypatch.setenv("BIDCRAFT_WECHAT_PAY_MOCK", "1")
+    monkeypatch.setenv("BIDCRAFT_WECHAT_PAY_MCH_ID", "1900000001")
     config = Settings()
     errors, _warnings = config.validate()
     assert errors == []
@@ -110,3 +122,12 @@ def test_safe_dict_never_leaks_plaintext(monkeypatch):
     assert "appsecret-abcdefgh" not in str(safe)
     assert config.model_api_key.startswith("sk-")  # 原值未被改写
     assert safe["env"] == config.env
+
+
+def test_wechat_safe_next_rejects_backslash_and_protocol_relative():
+    from bidcraft.wechat import _safe_next
+
+    assert _safe_next("") == "/"
+    assert _safe_next("//evil.com") == "/"
+    assert _safe_next("/\\evil.com") == "/"
+    assert _safe_next("/ok/path?x=1") == "/ok/path?x=1"
