@@ -2656,6 +2656,16 @@ export interface QualityFinding {
   resolution_note?: string
   resolved_by?: string
   resolved_at?: string | null
+  /** v0.35.0 P0-03 整改闭环字段（历史行可缺省）。 */
+  assignee_id?: string | null
+  assignee_name?: string
+  assignee_username?: string
+  due_at?: string | null
+  evidence_files?: FindingEvidenceFile[]
+  history?: QualityFindingHistoryEntry[]
+  reopened_at?: string | null
+  reopened_by?: string
+  overdue?: boolean
 }
 
 /**
@@ -2766,6 +2776,11 @@ export interface QualityReport {
   created_by: string
   created_at: string | null
   findings: QualityFinding[]
+  /** v0.35.0 P0-02/P0-03：报告谱系与文件指纹（历史报告缺省）。 */
+  previous_report_id?: string | null
+  source?: string | null
+  artifact_id?: string | null
+  artifact_sha256?: string | null
 }
 
 export interface QualityRunInput {
@@ -2788,4 +2803,329 @@ export interface EvaluationSummaryItem {
 
 export interface EvaluationSummary {
   items: EvaluationSummaryItem[]
+}
+
+// ---------------------------------------------------------------- v0.35.0
+
+export interface AnonymizationFinding {
+  id?: string
+  finding_id?: string
+  category: string
+  risk: string
+  action: string
+  matched_text: string
+  placeholder: string
+  location: string
+  occurrences: number
+  rule_label?: string
+  context?: string
+  verdict: string
+  note?: string
+  confirmed_by?: string
+  confirmed_at?: string | null
+  unchecked?: boolean
+}
+
+export interface AnonymizationJob {
+  id: string
+  project_id: string
+  status: string
+  message: string
+  source_filename: string
+  source_sha256: string
+  sanitized_filename?: string
+  sanitized_sha256?: string
+  counts: Record<string, number>
+  unchecked: Array<Record<string, unknown>>
+  rules_version: string
+  residual: Array<Record<string, unknown>>
+  validation: Record<string, unknown>
+  passed: boolean
+  created_by: string
+  applied_by?: string
+  applied_at?: string | null
+  created_at?: string | null
+  updated_at?: string | null
+  high_risk_unconfirmed?: number
+  findings?: AnonymizationFinding[]
+  report?: Record<string, unknown>
+}
+
+export interface DeliveryQaArtifact {
+  id: string
+  project_id: string
+  filename: string
+  sha256: string
+  size: number
+  file_format: string
+  uploaded_by: string
+  created_at?: string | null
+}
+
+export interface DeliveryQaFinding {
+  id: string
+  rule_id: string
+  level: string
+  category: string
+  title: string
+  description: string
+  tender_basis: string
+  evidence_quote: string
+  sha256: string
+  page: number | null
+  location: string
+  confidence: number | null
+  needs_manual: boolean
+  recommendation: string
+  status: string
+}
+
+export interface DeliveryQaCheck {
+  id: string
+  project_id: string
+  artifact_id: string
+  artifact_sha256: string
+  status: string
+  state: string
+  stale: boolean
+  stale_reason: string
+  report_type: string
+  report_id: string | null
+  error: string
+  created_by: string
+  created_at?: string | null
+  waiver: { id: string; reason: string; waived_by: string; waived_at?: string | null } | null
+  artifact: DeliveryQaArtifact | null
+  findings?: DeliveryQaFinding[]
+  report?: Record<string, unknown> | null
+  recommendation?: Record<string, unknown>
+}
+
+export interface DeliveryQaStatus {
+  state: string
+  engaged: boolean
+  check_id?: string | null
+  report_id?: string | null
+  artifact_id?: string | null
+  artifact_sha256?: string | null
+  stale?: boolean
+  stale_reason?: string
+  reason?: string
+  waiver?: Record<string, unknown> | null
+  counts?: Record<string, number>
+  can_waive?: boolean
+}
+
+export interface BidTemplateVersion {
+  id: string
+  template_id?: string
+  version: number
+  filename?: string
+  file_sha256?: string
+  size?: number
+  note?: string
+  created_by?: string
+  created_at?: string | null
+}
+
+export interface BidTemplate {
+  id: string
+  name: string
+  scope: string
+  enterprise_id?: string | null
+  owner_id?: string | null
+  industry?: string
+  category?: string
+  tender_type?: string
+  region?: string
+  scoring_method?: string
+  source?: string
+  version: number
+  created_by?: string
+  review_status?: string
+  applicable_scope?: string
+  use_count?: number
+  enabled?: boolean
+  filename?: string
+  size?: number
+  file_sha256?: string
+  created_at?: string | null
+  updated_at?: string | null
+  [key: string]: unknown
+}
+
+export interface TemplateMatch {
+  template_id: string
+  id?: string
+  name?: string
+  score?: number
+  reasons?: string[]
+  basis?: Array<Record<string, unknown>>
+  [key: string]: unknown
+}
+
+export interface BidMilestone {
+  id: string
+  project_id?: string
+  key?: string
+  name: string
+  position?: number
+  status: string
+  owner_id?: string | null
+  due_at?: string | null
+  note?: string
+  completed_at?: string | null
+  [key: string]: unknown
+}
+
+export interface BidTaskAttachment {
+  filename: string
+  stored_name?: string
+  size?: number
+  sha256?: string
+  uploaded_by?: string
+  uploaded_at?: string | null
+}
+
+export interface BidTask {
+  id: string
+  project_id?: string
+  milestone_id?: string | null
+  title: string
+  description?: string
+  assignee_id?: string | null
+  assignee_name?: string
+  collaborators?: string[]
+  due_at?: string | null
+  due_date?: string | null
+  status: string
+  priority?: string
+  overdue?: boolean
+  attachments?: BidTaskAttachment[]
+  rectifications?: Array<Record<string, unknown>>
+  [key: string]: unknown
+}
+
+export interface EnterpriseBidMetrics {
+  enterprise_id?: string
+  enterprise_name?: string
+  scope?: Record<string, unknown>
+  projects?: { total?: number; compiled?: number; delivered?: number }
+  outcomes?: {
+    recorded?: number
+    unrecorded?: number
+    won?: number
+    lost?: number
+    failed?: number
+    cancelled?: number
+    decided?: number
+    win_rate?: number | null
+    measured?: boolean
+  }
+  by_industry?: Array<Record<string, unknown>>
+  by_project_type?: Array<Record<string, unknown>>
+  by_region?: Array<Record<string, unknown>>
+  by_customer?: Array<Record<string, unknown>>
+  by_month?: Array<Record<string, unknown>>
+  loss_reasons?: Array<Record<string, unknown>>
+  efficiency?: Record<string, unknown>
+  measured?: Record<string, boolean>
+  generated_at?: string | null
+  [key: string]: unknown
+}
+
+export interface ProjectOutcome {
+  id?: string
+  project_id?: string
+  result?: string
+  result_label?: string
+  reason_code?: string
+  reason_text?: string
+  note?: string
+  recorded_by?: string
+  recorded_at?: string | null
+  [key: string]: unknown
+}
+
+export interface AuthoringMode {
+  id: string
+  title: string
+  description: string
+  kind?: string
+  requires_chapters?: boolean
+  ready?: boolean
+  hints?: string[]
+  recommended_structure?: Array<Record<string, unknown>>
+  chapter_count?: number
+}
+
+export interface AuthoringModesPayload {
+  project_id?: string
+  mode?: string
+  current_chapters?: number
+  readiness?: {
+    ready?: boolean
+    missing_required?: Array<{ key?: string; label?: string }>
+    scoring_items?: number
+    scoring_total?: number
+    [key: string]: unknown
+  }
+  scoring_item_count?: number
+  modes: AuthoringMode[]
+}
+
+export interface QualityFindingHistoryEntry {
+  at?: string
+  by?: string
+  action?: string
+  from?: string
+  to?: string
+  note?: string
+  [key: string]: unknown
+}
+
+export interface FindingEvidenceFile {
+  id?: string
+  filename: string
+  stored_name: string
+  size: number
+  sha256: string
+  mime?: string
+  uploaded_by?: string
+  uploaded_at?: string
+}
+
+export interface QualityReportDiffItem {
+  from_finding?: QualityFinding
+  to_finding?: QualityFinding
+  finding?: QualityFinding
+  match_basis?: string
+  level_from?: string
+  level_to?: string
+  status_from?: string
+  status_to?: string
+  side?: string
+  reason?: string
+  title?: string
+  [key: string]: unknown
+}
+
+export interface QualityReportDiff {
+  project_id: string
+  from: Record<string, unknown>
+  to: Record<string, unknown>
+  summary: Record<string, number | boolean>
+  dimensions: Array<Record<string, unknown>>
+  findings: {
+    added: QualityReportDiffItem[]
+    fixed: QualityReportDiffItem[]
+    persisting: QualityReportDiffItem[]
+    reopened: QualityReportDiffItem[]
+    escalated: QualityReportDiffItem[]
+    deescalated: QualityReportDiffItem[]
+    unmatched: QualityReportDiffItem[]
+  }
+  lineage?: Record<string, unknown>
+  same_source?: boolean
+  digest?: string
 }

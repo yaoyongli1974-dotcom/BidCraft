@@ -1,9 +1,11 @@
-import { request, requestBlob } from '../lib/http'
+import { request, requestBlob, uploadForm } from '../lib/http'
 import type {
   EvaluationSummary,
   EvaluationSummaryItem,
+  FindingEvidenceFile,
   QualityFinding,
   QualityReport,
+  QualityReportDiff,
   QualityRunInput,
 } from '../lib/types'
 
@@ -177,6 +179,10 @@ export function normalizeQualityReport(value: unknown): QualityReport | null {
     findings: Array.isArray(raw.findings)
       ? raw.findings.map(normalizeQualityFinding).filter(Boolean) as QualityFinding[]
       : [],
+    previous_report_id: asNullableText(raw.previous_report_id),
+    source: asNullableText(raw.source),
+    artifact_id: asNullableText(raw.artifact_id),
+    artifact_sha256: asNullableText(raw.artifact_sha256),
   }
 }
 
@@ -219,6 +225,19 @@ export function normalizeQualityFinding(value: unknown): QualityFinding {
         : typeof evidence.resolved_at === 'string' && evidence.resolved_at.trim()
           ? evidence.resolved_at
           : null,
+    assignee_id: raw.assignee_id ? String(raw.assignee_id) : null,
+    assignee_name: String(raw.assignee_name ?? ''),
+    assignee_username: String(raw.assignee_username ?? ''),
+    due_at: typeof raw.due_at === 'string' && raw.due_at.trim() ? raw.due_at : null,
+    evidence_files: Array.isArray(raw.evidence_files)
+      ? (raw.evidence_files.filter((item) => item && typeof item === 'object') as QualityFinding['evidence_files'])
+      : [],
+    history: Array.isArray(raw.history)
+      ? (raw.history.filter((item) => item && typeof item === 'object') as QualityFinding['history'])
+      : [],
+    reopened_at: typeof raw.reopened_at === 'string' && raw.reopened_at.trim() ? raw.reopened_at : null,
+    reopened_by: String(raw.reopened_by ?? ''),
+    overdue: raw.overdue === true,
   }
 }
 
@@ -354,3 +373,62 @@ export async function updateQualityFinding(
   )
   return normalizeQualityFinding(data)
 }
+
+
+// ---------------------------------------------------------------- v0.35.0 P0-03
+
+export async function getQualityReportDiff(
+  ref: string,
+  fromReportId: string,
+  toReportId: string,
+): Promise<QualityReportDiff> {
+  const query = new URLSearchParams({ from: fromReportId, to: toReportId }).toString()
+  return request<QualityReportDiff>(`${projectBase(ref)}/evaluation/reports/diff?${query}`)
+}
+
+export async function getQualityFindingDetail(
+  ref: string,
+  findingId: string,
+): Promise<QualityFinding> {
+  const data = await request<unknown>(
+    `${projectBase(ref)}/evaluation/findings/${encodeURIComponent(findingId)}`,
+  )
+  return normalizeQualityFinding(data)
+}
+
+export async function assignQualityFinding(
+  ref: string,
+  findingId: string,
+  input: { assignee: string; due_at?: string | null; note?: string },
+): Promise<QualityFinding> {
+  const data = await request<unknown>(
+    `${projectBase(ref)}/evaluation/findings/${encodeURIComponent(findingId)}/assignment`,
+    { method: 'POST', body: JSON.stringify(input) },
+  )
+  return normalizeQualityFinding(data)
+}
+
+export function uploadFindingEvidence(
+  ref: string,
+  findingId: string,
+  file: File,
+): Promise<QualityFinding> {
+  const form = new FormData()
+  form.append('file', file)
+  return uploadForm<unknown>(
+    `${projectBase(ref)}/evaluation/findings/${encodeURIComponent(findingId)}/evidence`,
+    form,
+  ).then(normalizeQualityFinding)
+}
+
+export function findingEvidenceUrl(
+  ref: string,
+  findingId: string,
+  storedName: string,
+): string {
+  return `${projectBase(ref)}/evaluation/findings/${encodeURIComponent(
+    findingId,
+  )}/evidence/${encodeURIComponent(storedName)}`
+}
+
+export type { FindingEvidenceFile }

@@ -29,6 +29,7 @@ import { Badge } from '../../components/Badge'
 import { Button, IconButton } from '../../components/Button'
 import { EmptyState, ErrorState, Skeleton } from '../../components/Feedback'
 import { TabHeading } from '../../components/Workbench'
+import { BidWorkflowPanel } from '../../components/BidWorkflowPanel'
 import { AssignmentPanel } from '../../components/AssignmentPanel'
 import { useConfirm } from '../../context/useConfirm'
 import { useToast } from '../../context/useToast'
@@ -469,6 +470,9 @@ export function CollabTab() {
           <AssignmentPanel projectRef={ref} members={members} canWrite={canManage} />
         </section>
       </div>
+        <section className="panel collab-card" aria-labelledby="collab-workflow">
+          <BidWorkflowPanel projectRef={ref} canWrite={canManage} />
+        </section>
     </div>
   )
 }

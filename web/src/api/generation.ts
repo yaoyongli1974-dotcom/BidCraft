@@ -25,10 +25,25 @@ export async function getOutline(ref: string): Promise<OutlineChapter[]> {
   return asArray<OutlineChapter>(data, 'chapters')
 }
 
-export const generateOutline = (ref: string, mode: string, words: number) =>
+export const generateOutline = (
+  ref: string,
+  mode: string,
+  words: number,
+  extra: {
+    custom_chapters?: Array<{
+      heading: string
+      intent?: string
+      target_words?: number
+      requirements?: string[]
+      technical_focus?: string
+      constraints?: string
+    }>
+    instructions?: string
+  } = {},
+) =>
   request<OutlineResponse>(
     `/projects/${encodeURIComponent(ref)}/outline`,
-    jsonBody({ mode, words }),
+    jsonBody({ mode, words, ...extra }),
   )
 
 /** 评分点覆盖矩阵（只读）：每个评分点是否映射到带正文的章节。 */

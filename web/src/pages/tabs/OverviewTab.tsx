@@ -34,6 +34,7 @@ import { Badge } from '../../components/Badge'
 import { Button } from '../../components/Button'
 import { EmptyState, ErrorState, Skeleton } from '../../components/Feedback'
 import { StatTile, TabHeading } from '../../components/Workbench'
+import { EnterpriseMetricsPanel } from '../../components/EnterpriseMetricsPanel'
 
 type StepState = 'done' | 'current' | 'warn' | 'pending'
 
@@ -520,6 +521,7 @@ export function OverviewTab() {
           </span>
         </div>
       )}
+      <EnterpriseMetricsPanel projectRef={ref} />
     </div>
   )
 }

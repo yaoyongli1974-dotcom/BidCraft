@@ -18,6 +18,7 @@ import {
   type LucideIcon,
 } from 'lucide-react'
 import { useWorkspace } from '../useWorkspace'
+import { AnonymizationPanel } from '../../components/AnonymizationPanel'
 import { getRiskOverview } from '../../api/compliance'
 import type { ExportForceOptions } from '../../api/generation'
 import { downloadBlob, exportProject } from '../../api/generation'
@@ -261,6 +262,7 @@ export function ExportTab() {
 
   return (
     <div className="tab-content export-tab">
+      <AnonymizationPanel projectRef={ref} canWrite={canWrite} />
       <TabHeading
         eyebrow="导出交付"
         title="导出交付文件"
