@@ -32,6 +32,13 @@ from .quality_calibration import (
     spearman_correlation,
 )
 from .quality_metrics import collect_quality_metrics
+from .remediation import (
+    RemediationError,
+    add_finding_evidence,
+    assign_finding,
+    evidence_file,
+    finding_detail,
+)
 from .report import (
     FINDING_STATUSES,
     build_quality_report,
@@ -68,6 +75,7 @@ from .scorer import (
 )
 from .tender_dataset import DATASET_SCHEMA, dataset_status, load_dataset
 from .tender_quality import collect_tender_quality
+from .version_diff import report_diff
 
 __all__ = [
     "DATASET_SCHEMA",
@@ -75,6 +83,9 @@ __all__ = [
     "FINDING_STATUSES",
     "LESSON_LABEL",
     "MAX_LESSONS",
+    "RemediationError",
+    "add_finding_evidence",
+    "assign_finding",
     "binned_calibration",
     "brier_score",
     "build_quality_report",
@@ -100,8 +111,10 @@ __all__ = [
     "dataset_status",
     "evaluate_benchmark",
     "evaluate_project_quality",
+    "evidence_file",
     "expert_status",
     "find_report_for_job",
+    "finding_detail",
     "finding_for_project",
     "finding_payload",
     "lesson_items",
@@ -117,6 +130,7 @@ __all__ = [
     "pearson_correlation",
     "precision_at_k",
     "recall_at_k",
+    "report_diff",
     "report_payload",
     "retrieval_status",
     "spearman_correlation",

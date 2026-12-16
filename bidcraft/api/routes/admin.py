@@ -29,6 +29,7 @@ from ..shared import (  # noqa: F401
     HTTPException,
     InvoiceReject,
     Job,
+    KbAssetMetadata,
     KbAssetReview,
     KbChunk,
     KbCreate,
@@ -749,6 +750,124 @@ def kb_asset_review(
             },
         )
         return result
+
+
+# --- v0.35.0 P1-03：资产分类登记与生命周期（additive，语义与 /enterprise 一致） ---
+@router.post("/admin/kbs/{kb_id}/assets/{document_id}/metadata")
+def kb_asset_metadata(
+    kb_id: str, document_id: str, payload: KbAssetMetadata, request: Request
+) -> dict[str, Any]:
+    """登记 10 类资产分类 / 适用行业 / 适用范围（不改审核状态）。"""
+
+    require_super(request)
+    with session_scope() as db:
+        kb = db.get(KnowledgeBase, kb_id)
+        if kb is None:
+            raise HTTPException(status_code=404, detail="知识库不存在")
+        actor = (current_user() or {}).get("username", "")
+        try:
+            result = knowledge_assets.declare_asset_metadata(
+                db,
+                kb.id,
+                document_id,
+                asset_type=payload.asset_type,
+                industry=payload.industry,
+                applicable_scope=payload.applicable_scope,
+                actor=actor,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, knowledge.KnowledgeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        _admin_audit(
+            db,
+            "kb.asset_metadata",
+            {
+                "kb_id": kb.id,
+                "document_id": document_id,
+                "asset_type": result.get("asset_type") or "",
+                "actor": actor,
+            },
+        )
+        return result
+
+
+@router.get("/admin/kbs/{kb_id}/assets/{document_id}/lifecycle")
+def kb_asset_lifecycle(
+    kb_id: str, document_id: str, request: Request
+) -> dict[str, Any]:
+    """资产生命周期视图：状态机、实时过期与可用跃迁（超管只读）。"""
+
+    require_super(request)
+    with session_scope() as db:
+        kb = db.get(KnowledgeBase, kb_id)
+        if kb is None:
+            raise HTTPException(status_code=404, detail="知识库不存在")
+        row = db.get(KbDocument, str(document_id or ""))
+        if row is None or row.kb_id != kb.id:
+            raise HTTPException(status_code=404, detail="文档不存在")
+        current_state = knowledge_assets.lifecycle_state(row)
+        return {
+            "kb_id": kb.id,
+            "document_id": row.id,
+            "asset": knowledge_assets.asset_payload(row, db),
+            "lifecycle_state": current_state,
+            "lifecycle_label": knowledge_assets.STATUS_LABELS.get(
+                current_state, current_state
+            ),
+            "expired": knowledge_assets.is_expired(row),
+            "states": sorted(knowledge_assets.LIFECYCLE_STATES),
+            "state_labels": dict(knowledge_assets.STATUS_LABELS),
+            "transitions": {
+                state: sorted(targets)
+                for state, targets in knowledge_assets.VALID_TRANSITIONS.items()
+            },
+            "allowed_next": sorted(
+                knowledge_assets.VALID_TRANSITIONS.get(current_state, frozenset())
+            ),
+            "asset_types": dict(knowledge_assets.ASSET_TYPES),
+        }
+
+
+@router.post("/admin/kbs/{kb_id}/assets/{document_id}/lifecycle")
+def kb_asset_lifecycle_transition(
+    kb_id: str, document_id: str, payload: KbAssetReview, request: Request
+) -> dict[str, Any]:
+    """生命周期跃迁（与 /review 同一状态机，additive 入口）。"""
+
+    require_super(request)
+    with session_scope() as db:
+        kb = db.get(KnowledgeBase, kb_id)
+        if kb is None:
+            raise HTTPException(status_code=404, detail="知识库不存在")
+        actor = (current_user() or {}).get("username", "")
+        try:
+            result = knowledge_assets.review_asset(
+                db, kb, document_id, payload.decision, payload.note, actor
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, knowledge.KnowledgeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        _admin_audit(
+            db,
+            "kb.asset_lifecycle",
+            {
+                "kb_id": kb.id,
+                "document_id": document_id,
+                "decision": payload.decision,
+                "actor": actor,
+            },
+        )
+        return {
+            "kb_id": kb.id,
+            "document_id": result["document_id"],
+            "lifecycle_state": result["lifecycle_state"],
+            "lifecycle_label": result["lifecycle_label"],
+            "review_status": result["review_status"],
+            "expired": result["expired"],
+            "asset": result,
+        }
 
 
 @router.get("/admin/plugins/catalog")

@@ -18,6 +18,7 @@ from ...evaluation.learning import (  # noqa: E402
     normalize_lesson_policy,
     revoke_lesson,
 )
+from ...generation import authoring  # noqa: E402
 from ...generation.chapter_plan import (  # noqa: E402
     invalidate_stale_plan,
     normalize_retrieval,
@@ -1573,6 +1574,28 @@ def outline(ref: str) -> dict[str, Any]:
         return {"chapters": _outline_payload(db, project.id)}
 
 
+@router.get("/projects/{ref}/authoring/modes")
+def authoring_modes(ref: str) -> dict[str, Any]:
+    """多模式编制元数据（只读，viewer 可读）：模式清单、就绪度与推荐结构预览。"""
+
+    with session_scope() as db:
+        project, _role = _project(db, ref)
+        ledger = load_ledger(db, project.id)
+        package = load_package(project.package)
+        payload = authoring.modes_payload(db, project, ledger, package)
+        audit(
+            db,
+            project.id,
+            "authoring.modes",
+            {
+                "ready": payload["readiness"]["ready"],
+                "scoring_items": payload["scoring_item_count"],
+                "mode": payload["mode"],
+            },
+        )
+        return payload
+
+
 @router.post("/projects/{ref}/outline")
 def make_outline(ref: str, payload: OutlineRequest) -> dict[str, Any]:
     with session_scope() as db:
@@ -1580,13 +1603,47 @@ def make_outline(ref: str, payload: OutlineRequest) -> dict[str, Any]:
         _require_write(_role)
         ledger = load_ledger(db, project.id)
         package = load_package(project.package)
-        spec = build_outline(ledger, package, mode=payload.mode, total_words=payload.words)
+        mode = str(payload.mode or "auto")
+        custom_chapters = [item.model_dump() for item in payload.custom_chapters]
+        references: list[dict[str, Any]] = []
+        user = current_user() or {}
+        if mode == "history":
+            # 历史复用只推荐企业知识资产（带溯源与可信度），绝不并入事实台账。
+            references = authoring.history_references(
+                db, project, ledger, user_id=user.get("id")
+            )
+        spec = build_outline(
+            ledger,
+            package,
+            mode=mode,
+            total_words=payload.words,
+            custom_chapters=custom_chapters,
+            instructions=payload.instructions,
+            references=references,
+        )
         nodes = save_outline(db, project.id, spec)
         audit(
             db,
             project.id,
             "outline.save",
-            {"mode": spec.mode, "count": len(nodes)},
+            {
+                "mode": spec.mode,
+                "count": len(nodes),
+                "custom_chapters": len(custom_chapters),
+                "instructions": bool(payload.instructions),
+                "references": len(references),
+                "reference_traces": [
+                    {
+                        "id": row.get("id") or "",
+                        "source": row.get("source") or "",
+                        "document_id": row.get("document_id") or "",
+                        "trust_tier": row.get("trust_tier") or "",
+                        "valid_to": (row.get("validity") or {}).get("valid_to") or "",
+                        "trace": (row.get("citation") or {}).get("trace") or "",
+                    }
+                    for row in spec.references[:10]
+                ],
+            },
         )
         return {
             "mode": spec.mode,
@@ -1594,6 +1651,8 @@ def make_outline(ref: str, payload: OutlineRequest) -> dict[str, Any]:
                 {"id": node.id, "heading": node.heading, "target_words": node.target_words}
                 for node in nodes
             ],
+            "notes": list(spec.notes),
+            "references": list(spec.references),
         }
 
 

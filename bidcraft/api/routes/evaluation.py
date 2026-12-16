@@ -6,26 +6,37 @@ v0.32 Phase 6 在这里补齐报告 Markdown 只读导出与单/跨项目质量�
 
 import sys
 
-from fastapi import APIRouter
+from fastapi import APIRouter, File, Query, UploadFile
 
 _core = sys.modules['bidcraft.api.app']  # 运行期查找，保持 monkeypatch 生效
 
 from sqlalchemy import select  # noqa: F401
 
 from ...evaluation import (  # noqa: F401
+    RemediationError,
+    add_finding_evidence,
+    assign_finding,
     build_quality_report,
+    evidence_file,
+    finding_detail,
     finding_payload,
     list_reports,
     load_report,
+    report_diff,
     report_payload,
     update_finding,
 )
 from ...evaluation.report import finding_for_project  # noqa: F401
 from ...models import Job, QualityFinding, QualityReport  # noqa: F401
-from ..schemas import QualityFindingUpdate, QualityRunRequest  # noqa: F401
+from ..schemas import (  # noqa: F401
+    QualityFindingAssign,
+    QualityFindingUpdate,
+    QualityRunRequest,
+)
 from ..shared import (  # noqa: F401
     BATCH_STALE_SECONDS,
     Any,
+    FileResponse,
     HTTPException,
     Response,
     User,
@@ -273,6 +284,23 @@ def evaluation_reports(ref: str, limit: int = 20) -> list[dict[str, Any]]:
         return [report_payload(row, findings=[]) for row in list_reports(db, project.id, limit=limit)]
 
 
+
+@router.get("/projects/{ref}/evaluation/reports/diff")
+def evaluation_report_diff(
+    ref: str,
+    from_id: str = Query(alias="from"),
+    to_id: str = Query(alias="to"),
+) -> dict[str, Any]:
+    """比较同一项目的两份不可变报告（版本 A → 版本 B），只读。"""
+
+    with session_scope() as db:
+        project, _role = _project(db, ref)
+        try:
+            return report_diff(db, project.id, from_id, to_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.get("/projects/{ref}/evaluation/reports/{report_id}")
 def evaluation_report_detail(ref: str, report_id: str) -> dict[str, Any]:
     with session_scope() as db:
@@ -387,3 +415,103 @@ def evaluation_finding_update(
         # 审计使用真实归属项目（finding_for_project 已校验），不用 ref 猜测。
         audit(db, found[1].project_id, "quality.finding.http", {"finding_id": finding_id, "status": row.status})
         return finding_payload(row)
+
+@router.get("/projects/{ref}/evaluation/findings/{finding_id}")
+def evaluation_finding_detail(ref: str, finding_id: str) -> dict[str, Any]:
+    """单条 finding 详情（含指派/期限/证据文件/整改历史）。"""
+
+    with session_scope() as db:
+        project, _role = _project(db, ref)
+        found = finding_for_project(db, finding_id, project.id)
+        if found is None:
+            raise LookupError("质量问题不存在")
+        return finding_detail(db, found[0])
+
+
+@router.post("/projects/{ref}/evaluation/findings/{finding_id}/assignment")
+def evaluation_finding_assign(
+    ref: str, finding_id: str, payload: QualityFindingAssign
+) -> dict[str, Any]:
+    """指派整改负责人并设置整改期限（只能指派给项目成员）。"""
+    from ..shared import _require_write
+
+    with session_scope() as db:
+        project, role = _project(db, ref)
+        _require_write(role)
+        try:
+            row = assign_finding(
+                db,
+                project=project,
+                finding_id=finding_id,
+                assignee=payload.assignee,
+                due_at=payload.due_at,
+                note=payload.note or "",
+                actor=_actor(),
+            )
+        except RemediationError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+        if row is None:
+            raise LookupError("质量问题不存在")
+        audit(
+            db,
+            project.id,
+            "quality.finding_assign.http",
+            {"finding_id": finding_id, "assignee_id": row.assignee_id},
+        )
+        return finding_detail(db, row)
+
+
+@router.post("/projects/{ref}/evaluation/findings/{finding_id}/evidence", status_code=201)
+async def evaluation_finding_evidence_upload(
+    ref: str, finding_id: str, file: UploadFile = File(...)
+) -> dict[str, Any]:
+    """上传整改证据（≤20MB，白名单扩展名，原子落盘 + sha256）。"""
+    from ..shared import _require_write
+
+    data = await file.read()
+    with session_scope() as db:
+        project, role = _project(db, ref)
+        _require_write(role)
+        try:
+            entry = add_finding_evidence(
+                db,
+                project=project,
+                finding_id=finding_id,
+                filename=file.filename or "",
+                data=data,
+                actor=_actor(),
+            )
+        except RemediationError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+        if entry is None:
+            raise LookupError("质量问题不存在")
+        found = finding_for_project(db, finding_id, project.id)
+        audit(
+            db,
+            project.id,
+            "quality.finding_evidence.http",
+            {"finding_id": finding_id, "filename": entry["filename"], "sha256": entry["sha256"]},
+        )
+        return finding_detail(db, found[0])
+
+
+@router.get("/projects/{ref}/evaluation/findings/{finding_id}/evidence/{stored_name}")
+def evaluation_finding_evidence_download(
+    ref: str, finding_id: str, stored_name: str
+) -> FileResponse:
+    """下载已上传的整改证据（仅限该 finding 登记的文件名）。"""
+
+    with session_scope() as db:
+        project, _role = _project(db, ref)
+        resolved = evidence_file(
+            db,
+            project_id=project.id,
+            finding_id=finding_id,
+            stored_name=stored_name,
+        )
+        if resolved is None:
+            raise LookupError("证据文件不存在")
+        path, entry = resolved
+        filename = str(entry.get("filename") or stored_name)
+        media = str(entry.get("mime") or "application/octet-stream")
+    return FileResponse(path, filename=filename, media_type=media)

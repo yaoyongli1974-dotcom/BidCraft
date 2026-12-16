@@ -7,14 +7,18 @@
 from __future__ import annotations
 
 import re
+from datetime import UTC
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from .. import clock
 from ..audit import record_audit
-from ..models import QualityFinding, QualityReport
+from ..models import (
+    QualityFinding,
+    QualityReport,
+)
 from .commercial import collect_commercial_completeness
 from .coverage import (
     calculate_chapter_coverage,
@@ -47,6 +51,27 @@ def _next_version(db: Session, project_id: str) -> int:
         .order_by(QualityReport.report_version.desc())
     )
     return (current or 0) + 1
+
+
+def _lineage_condition(source: Any):
+    """同一报告谱系的过滤条件：delivery=文件级质检；其余按「项目过程质量」。"""
+
+    if str(source or "").strip().lower() == "delivery":
+        return QualityReport.source == "delivery"
+    return or_(QualityReport.source.is_(None), QualityReport.source == "project")
+
+
+def _prior_process_report_id(db: Session, project_id: str) -> str | None:
+    """同一项目「过程质量」谱系的上一份报告 id（首份/历史库为 None）。"""
+
+    return db.scalar(
+        select(QualityReport.id)
+        .where(
+            QualityReport.project_id == project_id,
+            _lineage_condition(None),
+        )
+        .order_by(QualityReport.report_version.desc())
+    )
 
 
 #: 已处置状态（含界面中文写法）；重新评估时这些处置结论必须被沿用。
@@ -234,6 +259,9 @@ def build_quality_report(
         risk_summary=risk_summary,
         created_by=created_by or "system",
         created_at=clock.utc_now(),
+        # 版本链：只链接同一「项目过程质量」谱系的上一份报告（文件级交付质检
+        # 报告 source='delivery' 不参与），历史行/首份报告为 NULL。
+        previous_report_id=_prior_process_report_id(db, project_id),
     )
     db.add(report)
     db.flush()
@@ -325,8 +353,24 @@ def report_payload(report: QualityReport, findings: list[QualityFinding] | None 
         "risk_summary": report.risk_summary or {},
         "created_by": report.created_by,
         "created_at": clock.iso_beijing(report.created_at),
+        # v0.35.0 P0-02/P0-03：谱系与文件指纹（历史行为 NULL，读取端按空值兼容）。
+        "previous_report_id": getattr(report, "previous_report_id", None),
+        "source": getattr(report, "source", None),
+        "artifact_id": getattr(report, "artifact_id", None),
+        "artifact_sha256": getattr(report, "artifact_sha256", None),
         "findings": [finding_payload(row) for row in (findings or [])],
     }
+
+
+def _finding_overdue(row: QualityFinding) -> bool:
+    """未处置且已过整改期限的 finding 视为逾期（历史行 due_at=NULL → False）。"""
+
+    if row.status != "open" or row.due_at is None:
+        return False
+    due = row.due_at
+    if due.tzinfo is not None:
+        due = due.astimezone(UTC).replace(tzinfo=None)
+    return due < clock.utc_now()
 
 
 def finding_payload(row: QualityFinding) -> dict[str, Any]:
@@ -343,6 +387,16 @@ def finding_payload(row: QualityFinding) -> dict[str, Any]:
         "evidence": row.evidence or {},
         "recommendation": row.recommendation,
         "status": row.status,
+        # v0.35.0 P0-03：整改闭环字段（历史行 NULL/空列表）。
+        "assignee_id": row.assignee_id,
+        "due_at": clock.iso_beijing(row.due_at),
+        "evidence_files": (
+            list(row.evidence_files) if isinstance(row.evidence_files, list) else []
+        ),
+        "reopened_at": clock.iso_beijing(row.reopened_at),
+        "reopened_by": row.reopened_by or "",
+        "history": list(row.history) if isinstance(row.history, list) else [],
+        "overdue": _finding_overdue(row),
     }
 
 
@@ -395,19 +449,47 @@ def update_finding(
     if found is None:
         return None
     row, report = found
+    previous = row.status or "open"
     row.status = status or "handled"
     evidence = dict(row.evidence or {})
+    now = clock.utc_now()
+    history = list(row.history) if isinstance(row.history, list) else []
     if row.status == "open":
         # 重开：处置结论必须整体清空，避免旧意见/盖章「复活」。
         for field in ("resolution_note", "resolved_by", "resolved_at", "disposition_from_finding_id"):
             evidence.pop(field, None)
+        # v0.35.0 P0-03：重开留痕（历史 append-only，不覆盖既有结论）。
+        if previous != "open":
+            row.reopened_at = now
+            row.reopened_by = actor
+        history.append(
+            {
+                "at": clock.iso_beijing(now),
+                "by": actor,
+                "action": "reopen",
+                "from": previous,
+                "to": "open",
+                "note": note or "",
+            }
+        )
     else:
         # 处置：盖章时间只取服务端当前时间，不接受调用方传入。
         if note:
             evidence["resolution_note"] = note
         evidence["resolved_by"] = actor
-        evidence["resolved_at"] = clock.iso_beijing(clock.utc_now())
+        evidence["resolved_at"] = clock.iso_beijing(now)
+        history.append(
+            {
+                "at": clock.iso_beijing(now),
+                "by": actor,
+                "action": "status",
+                "from": previous,
+                "to": row.status,
+                "note": note or "",
+            }
+        )
     row.evidence = evidence
+    row.history = history
     db.flush()
     record_audit(
         db,
@@ -417,6 +499,7 @@ def update_finding(
             "finding_id": finding_id,
             "report_id": report.id,
             "status": row.status,
+            "previous_status": previous,
             "note": note,
             "resolved_at": evidence.get("resolved_at"),
             "reopened": row.status == "open",

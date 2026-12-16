@@ -198,6 +198,7 @@ from .shared import (  # noqa: F401 - 门面：保持 api.<name> 名字空间与
     _rule_package_admin_payload,
     _run_batch_check_job,
     _run_batch_export_job,
+    _run_delivery_qa_job,
     _run_generation_job,
     _run_image_batch_job,
     _run_kb_reindex_job,
@@ -698,6 +699,9 @@ def create_app():
         admin as _routes_admin,
     )
     from .routes import (
+        anonymization as _routes_anonymization,
+    )
+    from .routes import (
         approvals as _routes_approvals,
     )
     from .routes import (
@@ -716,7 +720,13 @@ def create_app():
         commercial as _routes_commercial,
     )
     from .routes import (
+        delivery_quality as _routes_delivery_quality,
+    )
+    from .routes import (
         enterprise as _routes_enterprise,
+    )
+    from .routes import (
+        enterprise_metrics as _routes_enterprise_metrics,
     )
     from .routes import (
         evaluation as _routes_evaluation,
@@ -745,6 +755,12 @@ def create_app():
     from .routes import (
         similarity as _routes_similarity,
     )
+    from .routes import (
+        templates as _routes_templates,
+    )
+    from .routes import (
+        workflow as _routes_workflow,
+    )
     app.include_router(_routes_auth.router)
     app.include_router(_routes_billing.router)
     app.include_router(_routes_account.router)
@@ -758,11 +774,16 @@ def create_app():
     app.include_router(_routes_legal.router)
     app.include_router(_routes_approvals.router)
     app.include_router(_routes_enterprise.router)
+    app.include_router(_routes_enterprise_metrics.router)
     app.include_router(_routes_commercial.router)
     app.include_router(_routes_similarity.router)
     app.include_router(_routes_evaluation.router)
     app.include_router(_routes_orchestration.router)
     app.include_router(_routes_collaboration.router)
+    app.include_router(_routes_anonymization.router)
+    app.include_router(_routes_delivery_quality.router)
+    app.include_router(_routes_templates.router)
+    app.include_router(_routes_workflow.router)
 
     # --------------------------------------------------------------- billing
 

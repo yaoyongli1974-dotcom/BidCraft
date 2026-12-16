@@ -54,6 +54,7 @@ def build_chapter_context(
     max_tokens: int = DEFAULT_MAX_TOKENS,
     chapter_plan: Any = None,
     plan_text: str = "",
+    advisory_text: str = "",
 ) -> str:
     """Assemble the chapter user prompt within a model context budget.
 
@@ -107,6 +108,15 @@ def build_chapter_context(
 
         plan_text = plan_context_text(chapter_plan)
     plan_block = f"{plan_text}\n" if plan_text else ""
+    # v0.35.0 P1-01：多模式编制的显式提示（编制模式说明 / 历史复用参考）。
+    # 放在显式 advisory 段里，明确「非核实事实」，绝不并入事实台账或引用白名单。
+    advisory_block = (
+        "【编制模式提示（非核实事实，仅供参考；与事实台账冲突时以台账为准）】\n"
+        f"{advisory_text}\n"
+        "以上提示结束；属于参考信息，正文中不得当作已核实事实引用。"
+        if advisory_text
+        else ""
+    )
 
     # (text, priority) - lower priority number is protected first.
     blocks: list[tuple[str, int]] = [
@@ -117,6 +127,7 @@ def build_chapter_context(
         (f"【全书大纲】\n{outline_text or ''}", 3),
         (f"【已写章节摘要（避免重复）】\n{previous_summary or '（本章为开篇）'}", 4),
         (f"\n{knowledge_text}\n" if knowledge_text else "", 5),
+        (advisory_block, 5),
     ]
 
     fixed_len = len(header) + len(requirements) + 2 * (len(blocks) + 1)
@@ -187,6 +198,7 @@ def chapter_messages(
     max_tokens: int = DEFAULT_MAX_TOKENS,
     chapter_plan: Any = None,
     plan_text: str = "",
+    advisory_text: str = "",
 ) -> list[dict[str, str]]:
     user = build_chapter_context(
         project_name=project_name,
@@ -204,6 +216,7 @@ def chapter_messages(
         max_tokens=max_tokens,
         chapter_plan=chapter_plan,
         plan_text=plan_text,
+        advisory_text=advisory_text,
     )
     return [
         {"role": "system", "content": SYSTEM_WRITER},

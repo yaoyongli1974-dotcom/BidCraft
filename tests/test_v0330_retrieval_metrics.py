@@ -225,7 +225,7 @@ def test_report_summary_injects_unmeasured_retrieval_benchmark(monkeypatch) -> N
         assert bench["measured"] is False
         assert all(value is None for value in bench["metrics"].values())
         assert summary["calibration"]["status"] == "未测量"
-        # report_payload 结构未发生任何变化。
+        # v0.35.0 P0-03：报告谱系/文件指纹字段为新增可空键，其余结构未变。
         assert set(report_module.report_payload(report)) == {
             "id",
             "project_id",
@@ -239,5 +239,9 @@ def test_report_summary_injects_unmeasured_retrieval_benchmark(monkeypatch) -> N
             "created_by",
             "created_at",
             "findings",
+            "previous_report_id",
+            "source",
+            "artifact_id",
+            "artifact_sha256",
         }
         assert report_module.report_payload(report)["summary"]["retrieval_benchmark"] == bench
