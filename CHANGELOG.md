@@ -2,6 +2,22 @@
 
 按版本倒序。对外口径以 `docs/release-notes/` 下对应文件为准；本文件是仓库内的简明索引。
 
+## v0.35.0 (2026-12-16) · 产品竞争力提升与差异化能力
+
+对标小晓 AI 标书精灵，打通「解析 → 方案编制 → 商务 → 审核质检 → 暗标 → 交付」闭环；对外说明见 [docs/release-notes/v0.35.0.md](docs/release-notes/v0.35.0.md)。
+
+- **P0-01 暗标智能脱敏**：新增 `bidcraft/documents/anonymize*.py` 与 `bidcraft/anonymization.py`，真实 DOCX 扫描（正文/表格/嵌套表格/页眉页脚/封面/文本框/超链接/图片线索/核心与自定义属性/批注/修订/隐藏文本/people.xml），支持替换/删除/保留复核三种处理、企业/项目自定义词、原文件只读 + 原子脱敏副本 + 二次残留扫描 + 格式校验；OCR 不可用登记为「未检查」；API `/projects/{ref}/anonymization/*`，Job kind `anonymize`。
+- **P0-02 最终交付文件独立质检**：新增 `evaluation/delivery_quality.py`，解析真实 DOCX/PDF 字节流产出规则化 finding（rule_id/证据引文/文件 SHA256/页码未知不伪造），文件变更后旧报告与旧豁免失效；`export_gate.py` 接入交付质检门禁，owner/admin 强制导出与豁免写完整审计；API `/projects/{ref}/delivery-quality/*`，Job kind `delivery_qa`。
+- **P0-03 质检多版本差异与整改闭环**：新增 `evaluation/version_diff.py`（稳定指纹/位置键匹配，区分新增/修复/持续/重开/升降级/无法对应，可复现 digest）与 `evaluation/remediation.py`（指派/期限/整改证据上传下载/历史/重开留痕/逾期），`quality_reports` 与 `quality_findings` 扩展列；API `/evaluation/reports/diff` 与 finding 整改接口。
+- **P1-01 多模式编制**：新增 `quick/scoring-driven/custom/history` 四种入口与 `GET /projects/{ref}/authoring/modes`，复用事实台账、评分覆盖、知识检索、Reranker、章节规划与生成预算。
+- **P1-02 企业模板中心**：个人/企业/受控平台模板、版本与比较、启用停用、审核发布、智能匹配与实例化；迁移 0027。
+- **P1-03 知识资产复用**：10 类资产、生命周期（过期派生不落库）、按评分点/章节/设备/案例推荐（`reference_only`）与可追溯材料包。
+- **P1-04 里程碑与任务**：10 个默认投标阶段、前置条件校验、回退原因审计、任务/附件/整改记录与乐观锁；迁移 0028。
+- **P1-05 经营分析**：企业投标统计（未录入不推断）、行业/地区/类型/客户/时间分布、效率分析、项目投标结果登记；迁移 0029。
+- **数据库迁移**：新增 Alembic `0025_anonymization`、`0026_delivery_quality`、`0027_template_center`、`0028_bid_workflow`、`0029_bid_outcomes`、`0030_quality_remediation`（单 head `0030_quality_remediation`）。
+- **前端**：ExportTab 暗标入口、QualityTab 交付质检/版本比较/整改面板、OutlineTab 多模式入口、EnterpriseTab 模板中心、CollabTab 里程碑任务、OverviewTab 经营分析面板及 4 个新测试文件。
+- **验证**：后端全量 pytest 3199 passed / 19 skipped（PostgreSQL opt-in 缺本地服务）；新增专项 20 文件 139 用例；ruff 通过；迁移单 head 与回环测试通过；前端 vitest 75 文件 521 用例、tsc、eslint、vite build 通过。详见 `docs/development/v0.35.0/FINAL_ACCEPTANCE_REPORT.md`。
+
 ## v0.34.9 — 修复 (2026-12-12)
 
 大纲字数、静态缓存与上传上限收口（v0.34.9 发布后修复，不单独发版）：
