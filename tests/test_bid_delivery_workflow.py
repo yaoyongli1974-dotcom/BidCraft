@@ -83,35 +83,64 @@ def _conditions(response) -> dict[str, dict]:
     return {item["code"]: item for item in detail["conditions"]}
 
 
-def _seed_delivery_qa(project_id: str, *, status: str = "passed", waiver: bool = False):
-    """直接落库一条交付质检记录（镜像质检模块持久化后的状态）。"""
+def _seed_delivery_qa(
+    project_id: str, *, status: str = "passed", waiver: bool = False, digest: str | None = None
+):
+    """直接落库一条交付质检记录（镜像质检模块持久化后的状态）。
+
+    同时落一份 ``source='delivery'`` 的 QualityReport 绑定 artifact_id 与
+    artifact_sha256——P0-02 要求交付质检报告必须对应当前交付文件的指纹。
+    """
 
     from bidcraft.config import settings
     from bidcraft.db import session_scope
-    from bidcraft.models import DeliveryArtifact, DeliveryQaCheck, DeliveryQaWaiver
+    from bidcraft.models import (
+        DeliveryArtifact,
+        DeliveryQaCheck,
+        DeliveryQaWaiver,
+        QualityReport,
+    )
 
     path = settings.project_dir(project_id) / "output" / "final.docx"
     path.parent.mkdir(parents=True, exist_ok=True)
     data = b"PK\x03\x04fake-docx-bytes"
     path.write_bytes(data)
-    digest = hashlib.sha256(data).hexdigest()
+    computed = hashlib.sha256(data).hexdigest()
+    when = digest or computed
     with session_scope() as session:
         artifact = DeliveryArtifact(
             project_id=project_id,
             filename="final.docx",
             stored_path=str(path),
-            sha256=digest,
+            sha256=when,
             size=len(data),
             file_format="docx",
         )
         session.add(artifact)
         session.flush()
+        report = QualityReport(
+            project_id=project_id,
+            report_version=1,
+            overall_score=90.0,
+            grade="A",
+            verdict="pass",
+            dimensions=[],
+            summary={"kind": "delivery_qa"},
+            risk_summary={},
+            created_by="tester",
+            source="delivery",
+            artifact_id=artifact.id,
+            artifact_sha256=when,
+        )
+        session.add(report)
+        session.flush()
         check = DeliveryQaCheck(
             project_id=project_id,
             artifact_id=artifact.id,
-            artifact_sha256=digest,
+            artifact_sha256=when,
             status=status,
             report_type="full",
+            report_id=report.id,
         )
         session.add(check)
         session.flush()
@@ -127,10 +156,28 @@ def _seed_delivery_qa(project_id: str, *, status: str = "passed", waiver: bool =
         return artifact.id
 
 
-def _seed_anonymization(project_id: str, *, passed: bool = True):
+def _seed_anonymization(
+    project_id: str, *, passed: bool = True, digest: str | None = None, create_file: bool = False
+):
+    """落库一条暗标任务。P0-02 起必须带 sanitized_sha256 且与交付文件一致。
+
+    ``digest=None`` 时使用 ``_seed_delivery_qa`` 相同样本文件的哈希，并按需
+    把脱敏副本文件写到任务目录（默认不写文件，只做哈希绑定）。
+    """
+
+    from bidcraft.config import settings
     from bidcraft.db import session_scope
     from bidcraft.models import AnonymizationJob
 
+    sample = b"PK\x03\x04fake-docx-bytes"
+    computed = hashlib.sha256(sample).hexdigest()
+    when = digest or computed
+    stored_path = ""
+    if create_file:
+        path = settings.project_dir(project_id) / "anonymized" / "seeded" / "final-sanitized.docx"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(sample)
+        stored_path = str(path)
     with session_scope() as session:
         session.add(
             AnonymizationJob(
@@ -140,6 +187,8 @@ def _seed_anonymization(project_id: str, *, passed: bool = True):
                 status="applied" if passed else "scanned",
                 passed=passed,
                 sanitized_filename="final-sanitized.docx" if passed else "",
+                sanitized_sha256=when if passed else "",
+                sanitized_stored_path=stored_path,
             )
         )
 

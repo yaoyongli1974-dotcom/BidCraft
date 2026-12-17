@@ -2904,6 +2904,7 @@ def export(ref: str, payload: ExportRequest) -> FileResponse:
                 force=payload.force,
                 force_reason=payload.force_reason,
                 authorize_force=lambda: _require_owner(role),
+                purpose=getattr(payload, "purpose", "draft"),
             )
         except ExportGateError as exc:
             raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
@@ -2972,7 +2973,12 @@ def export(ref: str, payload: ExportRequest) -> FileResponse:
     }[fmt if fmt != "markdown" else "md"]
     # 3) 渲染成功后再写审计（与原"同事务提交"的语义一致：失败不留痕）。
     with session_scope() as db:
-        audit(db, project_id, "export.run", {"format": fmt})
+        audit(
+            db,
+            project_id,
+            "export.run",
+            {"format": fmt, "purpose": getattr(payload, "purpose", "draft")},
+        )
     return FileResponse(path, filename=f"{safe[:60]}-{label}{path.suffix}")
 
 

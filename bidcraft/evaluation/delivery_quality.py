@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 import zipfile
 from pathlib import Path
@@ -43,6 +44,7 @@ from ..models import (
 REPORT_TYPES = ("full", "critical", "scoring", "commercial", "format", "anonymization")
 #: 文件级质检的 finding 稳定键前缀（与项目过程报告的 stable_key 命名空间隔离）。
 DELIVERY_STABLE_KEY_PREFIX = "delivery_qa"
+logger = logging.getLogger("bidcraft.delivery_qa")
 #: anonymization 报告类型依赖暗标检查（P0-01 并行车道）；未接入时按未测量处理。
 ANONYMIZATION_UNMEASURED_NOTE = "暗标检查模块尚未接入：本类报告暂无独立规则，请以 full 报告为准"
 
@@ -192,7 +194,60 @@ class _DocxDocument:
             for row in table.rows:
                 for cell in row.cells:
                     parts.append(cell.text)
+        # v0.35.0 RC1 P1-04：文本框（w:txbxContent）与嵌套表格
+        # （表格单元格内表格）的文本也要纳入，否则占位符/一致性会漏检。
+        try:
+            from xml.etree import ElementTree as ET
+
+            w_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            for name in sorted(self.part_names):
+                if not (
+                    name == "word/document.xml"
+                    or name.startswith(("word/header", "word/footer"))
+                ) or not name.endswith(".xml"):
+                    continue
+                try:
+                    root = ET.fromstring(self.zip.read(name))
+                except Exception:  # noqa: BLE001
+                    logger.debug("delivery_qa textbox parse skipped: %s", name)
+                    continue
+                for txbx in root.iter(f"{{{w_ns}}}txbxContent"):
+                    text = "".join(
+                        node.text or "" for node in txbx.iter(f"{{{w_ns}}}t")
+                    )
+                    if text.strip():
+                        parts.append(text)
+        except Exception:  # noqa: BLE001 - 失败不阻断非文本框规则
+            logger.debug("delivery_qa textbox scan failed", exc_info=True)
         return "\n".join(parts)
+
+    def header_footer_text(self) -> str:
+        """页眉页脚文本（含文本框内文本）；用于一致性/暗标文本检查覆盖面。"""
+        parts: list[str] = []
+        for section in self.document.sections:
+            for part in (section.header, section.footer):
+                for paragraph in part.paragraphs:
+                    if paragraph.text.strip():
+                        parts.append(paragraph.text)
+                for table in part.tables:
+                    for row in table.rows:
+                        for cell in row.cells:
+                            if cell.text.strip():
+                                parts.append(cell.text)
+        return "\n".join(parts)
+
+    def nested_tables(self) -> list:
+        """返回所有嵌套表格（单元格内 table）。"""
+        out = []
+        for table in self.tables:
+            for row in table.rows:
+                for cell in row.cells:
+                    for inner in cell.tables:
+                        out.append(inner)
+                        for r in inner.rows:
+                            for c in r.cells:
+                                out.extend(c.tables)
+        return out
 
     def heading_levels(self) -> list[tuple[int, str, int]]:
         """[(level, text, paragraph_index)]；只取 Heading 样式段落。"""
@@ -790,20 +845,52 @@ def _pdf_check_consistency(
 
 
 def _pdf_check_text_quality(pdf: _PdfDocument) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """PDF 文本层质量：整册无文本层（扫描件）时按 needs_manual 提示。"""
+    """PDF 文本层质量：无文本层（扫描件）不能判为合规，按未测量/需人工复核处理。
+
+    P1-04 要求区分「已检查且通过 / 发现问题 / 未检查 / 需人工确认」：
+    整册或页面几乎没有文本层时，占位符/一致性/评分/商务等基于文本的规则都无法
+    可靠执行——必须产出阻断级 finding 且标记 ``measured=False``，不能因为提取
+    文本为空而“没有 finding → 通过”。
+    """
     text_chars = sum(len(t) for t in pdf.texts)
     page_count = len(pdf.pages)
+    per_page = [len(t.strip()) for t in pdf.texts]
+    empty_pages = [i + 1 for i, n in enumerate(per_page) if n < 10]
     findings: list[dict[str, Any]] = []
-    stats = {"page_count": page_count, "text_chars": text_chars, "measured": bool(page_count)}
-    if page_count and text_chars < page_count * 10:
+    measured = bool(page_count) and text_chars >= max(20, page_count * 10)
+    stats = {
+        "page_count": page_count,
+        "text_chars": text_chars,
+        "measured": measured,
+        "text_layer_pages": page_count - len(empty_pages),
+        "no_text_pages": empty_pages[:20],
+    }
+    if page_count and not measured:
         findings.append(
             _finding(
                 "DQ-PDF-NO-TEXT",
-                "critical",
-                "PDF 缺少文本层",
-                "整册 PDF 几乎没有文本层，评审系统无法检索内容，疑似纯扫描件",
-                "从 DOCX 重新导出（不要用扫描图片拼接）",
-                confidence=0.85,
+                "blocking",
+                "PDF 缺少文本层（无法完成规则质检）",
+                (
+                    f"整册 PDF 共 {page_count} 页仅提取到 {text_chars} 个字符，"
+                    "疑似扫描件；文本规则无法可靠执行，不能判为合格"
+                ),
+                "从 DOCX 重新导出可检索 PDF，或人工逐页复核后走豁免流程",
+                page=None,
+                confidence=0.95,
+                needs_manual=True,
+            )
+        )
+    elif page_count and empty_pages:
+        findings.append(
+            _finding(
+                "DQ-PDF-NO-TEXT",
+                "major",
+                "PDF 部分页面缺少文本层",
+                f"共 {len(empty_pages)} 页几乎无文本层（第 {empty_pages[:5]} 页等），这些页内容未检查",
+                "人工复核这些页面，或重新从 DOCX 导出",
+                page=empty_pages[0],
+                confidence=0.9,
                 needs_manual=True,
             )
         )
@@ -850,18 +937,28 @@ def load_scoring_names(db: Session, project_id: str) -> list[str]:
     return [row.name for row in rows if _text(row.name)]
 
 
-def _anonymization_findings(
-    db: Session, project_id: str, artifact_sha256: str = ""
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """anonymization 报告类型：关联暗标检查（P0-01）已落库的 job/finding。
+#: 可作为有效暗标证据的状态。
+ANONYMIZATION_APPLIED_STATUS = "applied"
 
-    只汇总真实行（``AnonymizationJob`` / ``AnonymizationFinding``），不重复
-    实现脱敏规则，也不编造通过/不通过：没有暗标任务时按「未测量」处理。
-    优先匹配与本次交付文件指纹一致的脱敏任务（``source_sha256 == artifact_sha256``），
-    找不到再看项目最近一次任务并在证据里注明其指纹，确保可追溯且不冒充。
+
+def match_anonymization_job(
+    db: Session, project_id: str, artifact_sha256: str
+) -> tuple[Any | None, list[dict[str, Any]]]:
+    """按最终交付文件 SHA256 精确匹配脱敏副本（sanitized_sha256）。
+
+    规则（P0-02）：
+    * ``artifact_sha256 == sanitized_sha256`` 才允许关联；source_sha256 只用于
+      证明原始文件来源，绝不能被当作「最终文件已脱敏」。
+    * 只接受 ``status == 'applied'`` 且 ``passed == True`` 的任务；取消/失败/
+      未完成的任务不参与匹配。
+    * 找不到精确匹配时返回 (None, 候选排查信息)，绝不回退到「最近一次任务」
+      或其它项目/版本的任务兜底。
     """
-    from ..models import AnonymizationFinding, AnonymizationJob
 
+    from ..models import AnonymizationJob
+
+    if not artifact_sha256:
+        return None, [{"reason": "缺少交付文件 SHA256，无法匹配暗标任务"}]
     jobs = list(
         db.scalars(
             select(AnonymizationJob)
@@ -869,19 +966,90 @@ def _anonymization_findings(
             .order_by(AnonymizationJob.created_at.desc(), AnonymizationJob.id.desc())
         )
     )
-    if not jobs:
-        return [], {"anonymization": ANONYMIZATION_UNMEASURED_NOTE, "measured": False}
-    matched = next(
-        (job for job in jobs if artifact_sha256 and job.source_sha256 == artifact_sha256),
-        jobs[0],
-    )
-    stats = {
+    exact = [
+        job
+        for job in jobs
+        if job.sanitized_sha256
+        and job.sanitized_sha256 == artifact_sha256
+        and job.status == ANONYMIZATION_APPLIED_STATUS
+    ]
+    if exact:
+        # 多个任务产生同一脱敏副本时取最新且 passed=true 的。
+        exact.sort(key=lambda job: (bool(job.passed), job.applied_at or job.created_at), reverse=True)
+        chosen = exact[0]
+        return chosen, []
+    candidates: list[dict[str, Any]] = []
+    for job in jobs[:5]:
+        reason = ""
+        if job.sanitized_sha256 and job.sanitized_sha256 == artifact_sha256:
+            reason = f"任务状态为 {job.status}，未完成脱敏"
+        elif job.source_sha256 == artifact_sha256:
+            reason = "交付文件等于原始文件指纹（尚未脱敏，不能用 source_sha256 匹配）"
+        elif job.sanitized_sha256:
+            reason = "脱敏副本指纹与交付文件不一致（可能是旧版本或其它文件）"
+        else:
+            reason = "任务没有脱敏副本指纹"
+        candidates.append(
+            {
+                "job_id": job.id,
+                "status": job.status,
+                "passed": bool(job.passed),
+                "source_sha256": job.source_sha256 or "",
+                "sanitized_sha256": job.sanitized_sha256 or "",
+                "reason": reason,
+            }
+        )
+    return None, candidates
+
+
+def _anonymization_findings(
+    db: Session, project_id: str, artifact_sha256: str = ""
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """anonymization 报告类型：按最终交付文件 SHA256 精确关联脱敏任务。
+
+    只汇总真实行（``AnonymizationJob`` / ``AnonymizationFinding``），不重复
+    实现脱敏规则，也不编造通过/不通过：没有精确匹配的有效任务时按「未测量」
+    并产出阻断项，绝不因为 finding 为空就给出通过结论。
+    """
+
+    from ..models import AnonymizationFinding
+
+    matched, candidates = match_anonymization_job(db, project_id, artifact_sha256)
+    if matched is None:
+        finding = _finding(
+            "DQ-ANONYMIZATION-UNCHECKED",
+            "critical",
+            "未找到与交付文件匹配的暗标脱敏证据",
+            (
+                "最终交付文件 SHA256 与任何已通过暗标任务生成的脱敏副本（sanitized_sha256）"
+                "均不一致；无法证明该文件已完成暗标脱敏"
+            ),
+            "对最终交付文件先执行暗标扫描、确认并生成脱敏副本，再用脱敏副本作为交付文件并重新质检",
+            evidence=(candidates[0]["reason"] if candidates else "项目没有暗标任务"),
+            page=None,
+            needs_manual=True,
+        )
+        return [finding], {
+            "anonymization": "未找到匹配脱敏副本的暗标任务（未测量）",
+            "measured": False,
+            "anonymization_sha256_match": False,
+            "anonymization_expected_sha256": artifact_sha256,
+            "anonymization_candidates": candidates,
+        }
+    stats: dict[str, Any] = {
         "anonymization_job_id": matched.id,
         "anonymization_status": matched.status,
         "anonymization_passed": bool(matched.passed),
+        "anonymization_rules_version": matched.rules_version or "",
+        "anonymization_source_sha256": matched.source_sha256 or "",
+        "anonymization_sanitized_sha256": matched.sanitized_sha256 or "",
+        "anonymization_artifact_sha256": artifact_sha256,
         "anonymization_sha256_match": bool(
-            artifact_sha256 and matched.source_sha256 == artifact_sha256
+            artifact_sha256 and matched.sanitized_sha256 == artifact_sha256
         ),
+        "anonymization_applied_by": matched.applied_by or "",
+        "anonymization_applied_at": clock.iso_beijing(matched.applied_at),
+        "anonymization_created_by": matched.created_by or "",
         "measured": True,
     }
     findings: list[dict[str, Any]] = []
@@ -889,7 +1057,9 @@ def _anonymization_findings(
     unchecked = list(matched.unchecked or [])
     pending = int(counts.get("pending") or 0)
     residual = list(matched.residual or [])
-    if pending or unchecked or residual or not matched.passed:
+    images_unchecked = int(counts.get("images_unchecked") or 0)
+    image_pending = int(counts.get("image_pending") or counts.get("images_pending_replace") or 0)
+    if pending or unchecked or residual or image_pending or images_unchecked or not matched.passed:
         rows = list(
             db.scalars(
                 select(AnonymizationFinding)
@@ -914,7 +1084,7 @@ def _anonymization_findings(
                         f"暗标检查任务 {matched.id[:8]} 仍有 {max(pending, len(open_rows))} 处"
                         "高风险身份信息未确认处置，交付前必须处理"
                     ),
-                    "在暗标检查页确认处置全部高风险身份信息后重新导出",
+                    "在暗标检查页确认处置全部高风险身份信息后重新生成脱敏副本",
                     evidence=sample[:160],
                     location=location,
                     needs_manual=True,
@@ -928,20 +1098,47 @@ def _anonymization_findings(
                     "脱敏副本仍有残留身份信息",
                     f"脱敏后复扫仍有 {len(residual)} 处残留命中",
                     "核对残留项并重新应用脱敏",
-                    evidence=str(residual[0].get("matched_text") if isinstance(residual[0], dict) else residual[0])[:160],
+                    evidence=str(
+                        residual[0].get("matched_text")
+                        if isinstance(residual[0], dict)
+                        else residual[0]
+                    )[:160],
                     page=None,
                     needs_manual=True,
                 )
             )
-        if unchecked:
+        if unchecked or images_unchecked:
+            total_unchecked = max(len(unchecked), images_unchecked)
             findings.append(
                 _finding(
                     "DQ-ANONYMIZATION-UNCHECKED",
-                    "major",
+                    "critical",
                     "存在未检查的图片",
-                    f"暗标检查有 {len(unchecked)} 张图片未能检查（OCR 不可用）",
-                    "确保 OCR 可用后重新扫描，或人工核对图片",
-                    evidence=str(unchecked[0])[:160],
+                    f"暗标检查有 {total_unchecked} 张图片未能检查（OCR 不可用或失败）",
+                    "确保 OCR 可用后重新扫描，或人工替换图片后重新生成脱敏副本",
+                    evidence=str((unchecked or [matched.id])[0])[:160],
+                    needs_manual=True,
+                )
+            )
+        if image_pending:
+            findings.append(
+                _finding(
+                    "DQ-ANONYMIZATION-UNCHECKED",
+                    "critical",
+                    "图片内身份信息尚未完成替换脱敏",
+                    f"有 {image_pending} 张图片识别出身份信息或 Logo，但尚未人工替换图片",
+                    "在暗标检查页上传替换后的图片并重新生成脱敏副本",
+                    needs_manual=True,
+                )
+            )
+        if not findings:
+            findings.append(
+                _finding(
+                    "DQ-ANONYMIZATION-UNCHECKED",
+                    "critical",
+                    "暗标任务未通过",
+                    f"暗标任务 {matched.id[:8]} 状态为 {matched.status} / passed={bool(matched.passed)}",
+                    "完成暗标确认与脱敏并对生成的副本重新质检",
                     needs_manual=True,
                 )
             )

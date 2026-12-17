@@ -210,3 +210,184 @@ def test_cross_project_check_isolation(ctx, db):
         == 404
     )
     _ = admin
+
+
+# --------------------------------------------------------------------------- #
+# v0.35.0 RC1：purpose=draft / final 语义分离与四状态一致性
+# --------------------------------------------------------------------------- #
+
+
+def _compliant_docx_bytes() -> bytes:
+    """违规点最少、足以通过交付质检的 DOCX 内容。"""
+    from docx import Document
+
+    document = Document()
+    document.add_heading("第一章 技术方案", level=1)
+    document.add_paragraph(
+        "投标人名称：某某建设有限公司，项目名称：园区智能化工程（一期）。"
+        "本方案技术完整、施工组织合理、质量保证措施到位、安全文明施工措施完善。"
+    )
+    buffer = io.BytesIO()
+    document.save(buffer)
+    return buffer.getvalue()
+
+
+def test_draft_purpose_allows_export_but_final_requires_delivery_evidence(ctx):
+    from bidcraft.db import session_scope as _scope
+    from bidcraft.models import AuditLog
+
+    p, owner, editor = ctx["project"], ctx["owner"], ctx["editor"]
+    # 未登记交付件：默认（draft）导出与历史一致
+    draft = owner.post(f"/projects/{p}/export", json={"format": "docx"})
+    assert draft.status_code == 200, draft.text
+    # 显式 purpose=final：必须满足交付证据链 → 409
+    final_blocked = owner.post(
+        f"/projects/{p}/export", json={"format": "docx", "purpose": "final"}
+    )
+    assert final_blocked.status_code == 409
+    detail = final_blocked.json()["detail"]
+    assert "最终交付" in detail or "交付" in detail
+
+    # editor 不能用 force 绕过 final 门禁；owner 强制需原因并写 delivery.final_force 审计
+    forced_editor = editor.post(
+        f"/projects/{p}/export",
+        json={"format": "docx", "purpose": "final", "force": True, "force_reason": "赶工期"},
+    )
+    assert forced_editor.status_code == 403
+    short = owner.post(
+        f"/projects/{p}/export",
+        json={"format": "docx", "purpose": "final", "force": True, "force_reason": "急"},
+    )
+    assert short.status_code == 400
+    forced_owner = owner.post(
+        f"/projects/{p}/export",
+        json={
+            "format": "docx",
+            "purpose": "final",
+            "force": True,
+            "force_reason": "业主书面同意按草稿先行提交",
+        },
+    )
+    assert forced_owner.status_code == 200, forced_owner.text
+    with _scope() as s:
+        logs = list(
+            s.scalars(select(AuditLog).where(AuditLog.action == "delivery.final_force"))
+        )
+    assert logs, "final 强制导出必须写独立审计"
+    assert "conditions" in logs[0].detail and logs[0].detail["reason"]
+    # 默认 purpose 的导出审计标注 draft
+    with _scope() as s:
+        runs = list(s.scalars(select(AuditLog).where(AuditLog.action == "export.run")))
+    assert any((row.detail or {}).get("purpose") == "draft" for row in runs)
+
+
+def test_final_purpose_passes_with_matching_anonymization_qa_and_milestone(ctx):
+    from bidcraft.collaboration import workflow as wf
+    from bidcraft.config import settings
+    from bidcraft.db import session_scope as _scope
+    from bidcraft.evaluation.delivery_quality import sha256_file
+    from bidcraft.models import (
+        AnonymizationJob,
+        AuditLog,
+        BidMilestone,
+        DeliveryArtifact,
+        DeliveryQaCheck,
+        Project,
+        QualityReport,
+    )
+
+    p, owner = ctx["project"], ctx["owner"]
+    data = _compliant_docx_bytes()
+    # 写一份真实交付文件 + artifact + 脱敏任务（与 artifact 指纹一致）+ 已通过质检
+    path = settings.project_dir(p) / "output" / "final-delivery.docx"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    digest = sha256_file(path)
+    with _scope() as s:
+        project = s.get(Project, p)
+        assert project is not None
+        s.add(
+            AnonymizationJob(
+                project_id=p,
+                source_kind="upload",
+                source_filename="original.docx",
+                source_sha256="f" * 64,
+                status="applied",
+                passed=True,
+                sanitized_filename="final-sanitized.docx",
+                sanitized_sha256=digest,
+                sanitized_stored_path=str(path),
+                rules_version="anonymize-v1",
+                applied_by="dg-owner",
+            )
+        )
+        artifact = DeliveryArtifact(
+            project_id=p,
+            filename="final-delivery.docx",
+            stored_path=str(path),
+            sha256=digest,
+            size=len(data),
+            file_format="docx",
+            uploaded_by="dg-owner",
+        )
+        s.add(artifact)
+        s.flush()
+        report = QualityReport(
+            project_id=p,
+            report_version=1,
+            overall_score=95.0,
+            grade="A",
+            verdict="pass",
+            dimensions=[],
+            summary={"kind": "delivery_qa"},
+            risk_summary={"by_level": {}},
+            created_by="dg-owner",
+            source="delivery",
+            artifact_id=artifact.id,
+            artifact_sha256=digest,
+        )
+        s.add(report)
+        s.flush()
+        s.add(
+            DeliveryQaCheck(
+                project_id=p,
+                artifact_id=artifact.id,
+                artifact_sha256=digest,
+                status="passed",
+                report_type="full",
+                report_id=report.id,
+                created_by="dg-owner",
+            )
+        )
+        # 里程碑：初始化并把「文件交付」推进到 done（前置条件此刻全部满足）
+        wf.seed_default_milestones(s, p, actor={"username": "dg-owner"})
+        s.flush()
+        # 把前置阶段置 done
+        for key in ("registration", "analysis", "decision", "scheme", "commercial", "review", "blind_check", "final_qa"):
+            row = s.scalar(
+                select(BidMilestone).where(BidMilestone.project_id == p, BidMilestone.key == key)
+            )
+            if row is not None:
+                row.status = "done"
+        delivery_row = s.scalar(
+            select(BidMilestone).where(BidMilestone.project_id == p, BidMilestone.key == "delivery")
+        )
+        assert delivery_row is not None
+        delivery_row.status = "done"
+
+    final = owner.post(f"/projects/{p}/export", json={"format": "docx", "purpose": "final"})
+    assert final.status_code == 200, final.text
+    assert final.content[:2] == b"PK"
+
+    # 文件被改一个字节后：final 必须立即 409
+    path.write_bytes(data + b"\x00")
+    changed = owner.post(f"/projects/{p}/export", json={"format": "docx", "purpose": "final"})
+    assert changed.status_code == 409
+    status = owner.get(f"/projects/{p}/delivery-quality/status").json()
+    assert status["state"] == "blocked"
+    assert status["stale"] is True
+    # 草稿导出仍可按既有门禁（不受交付质检阻断；项目接入交付质检后仍拦）
+    draft_after = owner.post(f"/projects/{p}/export", json={"format": "docx"})
+    assert draft_after.status_code == 409  # 已接入交付质检：保持一致状态
+    with _scope() as s:
+        assert s.scalar(select(AuditLog).where(AuditLog.action == "export.run")) is not None

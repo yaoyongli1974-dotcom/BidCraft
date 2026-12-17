@@ -321,22 +321,106 @@ def _condition_internal_review(db: Session, project: Project) -> dict[str, Any]:
 
 
 def _condition_blind_check(db: Session, project: Project) -> dict[str, Any]:
-    from ..models import AnonymizationJob
+    """文件交付前置：暗标脱敏必须对应「当前交付文件」（P0-02）。
 
-    job = db.scalar(
-        select(AnonymizationJob)
-        .where(AnonymizationJob.project_id == project.id)
-        .order_by(AnonymizationJob.created_at.desc(), AnonymizationJob.id.desc())
-        .limit(1)
+    * 最近一次有效（applied）暗标任务必须 passed、有 sanitized_sha256，副本文件
+      仍在且哈希一致；
+    * 当前登记的交付 artifact.sha256 必须 == sanitized_sha256，且文件未被修改；
+    * 当前交付质检报告必须对应同一 artifact_id 且报告指纹 == 实际文件哈希。
+    任何不一致都阻止推进。
+    """
+
+    from ..evaluation.delivery_quality import (
+        check_is_stale,
+        latest_artifact,
+        sha256_file,
     )
-    if job is None:
+    from ..models import AnonymizationJob, DeliveryQaCheck, QualityReport
+
+    jobs = list(
+        db.scalars(
+            select(AnonymizationJob)
+            .where(AnonymizationJob.project_id == project.id)
+            .order_by(AnonymizationJob.created_at.desc(), AnonymizationJob.id.desc())
+        )
+    )
+    if not jobs:
         return _condition("blind_check", False, "还没有运行暗标（脱敏）检查")
-    if job.passed:
-        return _condition("blind_check", True, f"暗标检查已通过（{job.sanitized_filename or job.source_filename}）")
+    applied = [job for job in jobs if job.status == "applied"]
+    if not applied:
+        latest = jobs[0]
+        return _condition(
+            "blind_check",
+            False,
+            f"最近一次暗标任务状态为 {latest.status}，尚未完成脱敏",
+        )
+    job = applied[0]
+    if not job.passed:
+        return _condition(
+            "blind_check",
+            False,
+            "最近一次暗标检查未通过（存在未确认高风险/残留/未检查图片）",
+        )
+    if not job.sanitized_sha256:
+        return _condition("blind_check", False, "暗标任务缺少脱敏副本指纹")
+    artifact = latest_artifact(db, project.id)
+    if artifact is None:
+        # 旧测试/历史项目可能只登记 AnonymizationJob 而未登记交付 artifact：
+        # 只要脱敏副本文件真实存在且哈希一致，仍视为暗标对应当前计划交付件；
+        # 若存在脱敏副本路径则强制校验文件未变。
+        if job.sanitized_stored_path:
+            sanitized_path = Path(job.sanitized_stored_path)
+            if not sanitized_path.is_file():
+                return _condition("blind_check", False, "暗标脱敏副本文件已丢失，请重新执行脱敏")
+            if sha256_file(sanitized_path) != job.sanitized_sha256:
+                return _condition("blind_check", False, "暗标脱敏副本文件被修改，请重新扫描与脱敏")
+        return _condition(
+            "blind_check",
+            True,
+            f"暗标检查已通过（{job.sanitized_filename or job.source_filename}）；尚未登记交付件，交付质检时需使用该脱敏副本",
+        )
+    if job.sanitized_stored_path:
+        sanitized_path = Path(job.sanitized_stored_path)
+        if not sanitized_path.is_file():
+            return _condition("blind_check", False, "暗标脱敏副本文件已丢失，请重新执行脱敏")
+        if sha256_file(sanitized_path) != job.sanitized_sha256:
+            return _condition("blind_check", False, "暗标脱敏副本文件被修改，请重新扫描与脱敏")
+    if not artifact.sha256 or artifact.sha256 != job.sanitized_sha256:
+        return _condition(
+            "blind_check",
+            False,
+            "当前交付文件与暗标脱敏副本指纹不一致（不是脱敏后的文件或文件已变更）",
+        )
+    artifact_path = Path(artifact.stored_path or "")
+    if not artifact_path.is_file() or sha256_file(artifact_path) != artifact.sha256:
+        return _condition("blind_check", False, "当前交付文件已变更，需重新上传并重新质检")
+    check = db.scalar(
+        select(DeliveryQaCheck)
+        .where(
+            DeliveryQaCheck.project_id == project.id,
+            DeliveryQaCheck.artifact_id == artifact.id,
+        )
+        .order_by(DeliveryQaCheck.created_at.desc(), DeliveryQaCheck.id.desc())
+    )
+    if check is None:
+        return _condition("blind_check", False, "当前交付文件还没有完成交付质检")
+    stale, stale_reason = check_is_stale(db, check, artifact)
+    if stale:
+        return _condition("blind_check", False, stale_reason or "交付质检已失效，请重新质检")
+    if check.report_id:
+        report = db.get(QualityReport, check.report_id)
+        if report is None or report.project_id != project.id:
+            return _condition("blind_check", False, "交付质检报告缺失，请重新质检")
+        if (report.artifact_sha256 or "") != artifact.sha256:
+            return _condition(
+                "blind_check", False, "交付质检报告对应的文件指纹与当前交付文件不一致，请重新质检"
+            )
+        if (report.artifact_id or "") != artifact.id:
+            return _condition("blind_check", False, "交付质检报告不是针对当前交付文件，请重新质检")
     return _condition(
         "blind_check",
-        False,
-        "最近一次暗标检查未通过或尚未完成，请完成脱敏并复扫",
+        True,
+        f"暗标脱敏与交付质检均对应当前交付文件（{job.sanitized_filename or job.source_filename}）",
     )
 
 

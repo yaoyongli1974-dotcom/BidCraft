@@ -469,6 +469,8 @@ export interface ExportForceOptions {
   force?: boolean
   /** 强制导出原因；force 时去空白后至少 4 个字符，否则服务端拒绝。 */
   force_reason?: string
+  /** v0.35.0 P0-03：draft（默认）/ preview / final（最终交付需交付质检+暗标绑定） */
+  purpose?: 'draft' | 'preview' | 'final'
 }
 
 export async function exportProject(
@@ -480,6 +482,7 @@ export async function exportProject(
   if (options.force) payload.force = true
   const reason = (options.force_reason || '').trim()
   if (options.force && reason) payload.force_reason = reason
+  if (options.purpose && options.purpose !== 'draft') payload.purpose = options.purpose
   let response: Response
   try {
     response = await fetch(`/projects/${encodeURIComponent(ref)}/export`, {

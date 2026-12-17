@@ -205,6 +205,8 @@ class ExportRequest(BaseModel):
     format: str = "docx"
     force: bool = False
     force_reason: str = ""
+    #: v0.35.0 P0-03：draft（默认，兼容历史请求）/ preview / final（最终交付）。
+    purpose: Literal["draft", "preview", "final"] = "draft"
 
 
 class IssueStatusUpdate(BaseModel):

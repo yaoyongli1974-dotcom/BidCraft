@@ -36,6 +36,15 @@ CHAPTER_STATUS_LABELS = {
 FORCE_REASON_MIN_CHARS = 4
 FORCE_REASON_REQUIRED = "强制导出必须填写不少于 4 个字的原因"
 
+#: 导出用途（P0-03）：区分草稿/内部预览/最终交付。
+#: * ``draft``   —— 草稿导出：只走既有章节门禁与风险门禁（不要求交付质检/暗标绑定）。
+#: * ``preview`` —— 内部预览：同草稿（未登记交付件时与历史行为一致）。
+#: * ``final``   —— 最终交付：必须同时满足交付质检通过 + 暗标副本指纹绑定 + 交付里程碑。
+EXPORT_PURPOSES = ("draft", "preview", "final")
+DEFAULT_EXPORT_PURPOSE = "draft"
+#: 需要交付证据链（交付质检 + 暗标副本绑定）的用途。
+FINAL_PURPOSES = frozenset({"final"})
+
 # --------------------------------------------------------------------------- #
 # v0.35.0 P0-02：最终交付文件质检门禁（delivery QA）
 # 状态机：unchecked → checking → passed / needs_fix / blocked；owner/admin 可 waived。
@@ -398,6 +407,114 @@ def stale_gate_message(stale: list[dict[str, Any]]) -> str:
     )
 
 
+def _delivery_final_gate(
+    db: Session,
+    project_id: str,
+    fmt: str,
+    *,
+    force: bool,
+    force_reason: str,
+    source: str | None,
+    authorize_force: Callable[[], None] | None,
+) -> None:
+    """最终交付门禁（P0-03）：暗标副本绑定 + 交付质检 + 交付里程碑。
+
+    所有证据都基于真实业务数据，与 DeliveryQA/Anonymization/BidMilestone 共用
+    同一口径：
+    1. 最近登记交付 artifact 的文件哈希必须等于最近 applied+passed 暗标任务的
+       ``sanitized_sha256``（source_sha256 不算脱敏证据）；
+    2. 交付质检当前状态必须为 passed 或有效 waived（文件变化后自动失效）；
+    3. 若项目已初始化里程碑，「文件交付」阶段必须满足全部前置条件（除非未做
+       里程碑管理）。
+    失败时：未 force → 409；force 需 owner/admin（authorize_force）+ 原因 + 审计
+    ``delivery.final_force``（记录被越过的条件与文件指纹）。
+    """
+
+    from .collaboration.workflow import _condition_blind_check, _condition_delivery_qa
+    from .models import BidMilestone, Project
+
+    project = db.get(Project, project_id)
+    conditions: list[dict[str, Any]] = []
+    qa_state = delivery_qa_state(db, project_id)
+    if not qa_state.get("engaged"):
+        conditions.append(
+            {
+                "code": "delivery_qa",
+                "ok": False,
+                "detail": "还没有登记最终交付文件（请上传或引用导出文件进行交付质检）",
+            }
+        )
+    elif str(qa_state.get("state") or "") not in {"passed", "waived"}:
+        conditions.append(
+            {
+                "code": "delivery_qa",
+                "ok": False,
+                "detail": delivery_qa_blocked_message(qa_state),
+                "state": qa_state.get("state"),
+            }
+        )
+    if project is not None:
+        blind = _condition_blind_check(db, project)
+        if not blind.get("ok"):
+            conditions.append(
+                {
+                    "code": "blind_check",
+                    "ok": False,
+                    "detail": blind.get("detail") or "暗标脱敏未通过",
+                }
+            )
+        qa_condition = _condition_delivery_qa(db, project)
+        # 该条件对"未登记交付件"的文案与 qa_state 一致，不重复追加。
+        if not qa_condition.get("ok") and not any(
+            item["code"] == "delivery_qa" for item in conditions
+        ):
+            conditions.append(
+                {
+                    "code": "delivery_qa",
+                    "ok": False,
+                    "detail": qa_condition.get("detail") or "交付质检未通过",
+                }
+            )
+    delivery_milestone = db.scalar(
+        select(BidMilestone).where(
+            BidMilestone.project_id == project_id,
+            BidMilestone.key == "delivery",
+        )
+    )
+    if delivery_milestone is not None and delivery_milestone.status != "done":
+        conditions.append(
+            {
+                "code": "delivery_milestone",
+                "ok": False,
+                "detail": "「文件交付」里程碑尚未完成全部前置条件并推进",
+            }
+        )
+    if not conditions:
+        return
+    message = "最终交付门禁未通过：" + "；".join(str(item["detail"]) for item in conditions)
+    if not force:
+        raise ExportGateError(409, message)
+    if authorize_force is not None:
+        authorize_force()
+    reason = (force_reason or "").strip()
+    if len(reason) < FORCE_REASON_MIN_CHARS:
+        raise ExportGateError(400, FORCE_REASON_REQUIRED)
+    artifact_sha = qa_state.get("artifact_sha256") or ""
+    detail = {
+        "format": fmt,
+        "reason": reason,
+        "conditions": conditions,
+        "qa_state": qa_state.get("state"),
+        "artifact_sha256": artifact_sha,
+        "check_id": qa_state.get("check_id"),
+        "report_id": qa_state.get("report_id"),
+        "overridden_findings": _qa_overridden_findings(db, qa_state.get("report_id")),
+    }
+    if source:
+        detail["source"] = source
+    record_audit(db, project_id, "delivery.final_force", detail)
+
+
 def enforce_export_gate(
     db: Session,
     project_id: str,
@@ -408,6 +525,7 @@ def enforce_export_gate(
     source: str | None = None,
     authorize_force: Callable[[], None] | None = None,
     require_confirmed_chapters: bool = True,
+    purpose: str | None = None,
 ) -> int:
     """执行导出硬门禁；通过时返回未处置 blocking 数。
 
@@ -423,10 +541,17 @@ def enforce_export_gate(
 
     正文里仍引用旧台账取值的章节由 provenance 报告：普通导出直接拦截；
     强制导出允许越过，但逐条证据必须写入 ``export.force`` 审计。
+
+    ``purpose``（v0.35.0 P0-03）：``draft``（默认，兼容历史请求）只执行过程门禁，
+    已接入交付质检的项目在存在未通过/失效交付质检时仍会被拦截（P0-02 行为不变）；
+    ``final`` 额外要求暗标副本指纹绑定、交付质检 passed/waived 与「文件交付」里程碑完成。
     """
 
     if fmt not in EXPORT_GATE_FORMATS:
         return 0
+    normalized_purpose = (purpose or DEFAULT_EXPORT_PURPOSE).strip().lower()
+    if normalized_purpose not in EXPORT_PURPOSES:
+        raise ExportGateError(400, "export purpose 只能是 draft/preview/final")
     blocking_open = count_open_blocking(db, project_id)
     stale = stale_section_evidence(db, project_id)
     if not blocking_open and not stale:
@@ -435,6 +560,16 @@ def enforce_export_gate(
             pending = unconfirmed_chapters(db, project_id)
             if pending:
                 raise ExportGateError(409, chapter_gate_message(pending))
+        if normalized_purpose in FINAL_PURPOSES:
+            _delivery_final_gate(
+                db,
+                project_id,
+                fmt,
+                force=force,
+                force_reason=force_reason,
+                source=source,
+                authorize_force=authorize_force,
+            )
         # v0.35.0 P0-02：最终交付文件质检门禁（项目接入交付质检后生效）。
         # 放在「所有过程门禁已通过」之后，失败不会留下 export.force 审计。
         enforce_delivery_qa_gate(
@@ -463,6 +598,16 @@ def enforce_export_gate(
         pending = unconfirmed_chapters(db, project_id)
         if pending:
             raise ExportGateError(409, chapter_gate_message(pending))
+    if normalized_purpose in FINAL_PURPOSES:
+        _delivery_final_gate(
+            db,
+            project_id,
+            fmt,
+            force=force,
+            force_reason=force_reason,
+            source=source,
+            authorize_force=authorize_force,
+        )
     enforce_delivery_qa_gate(
         db,
         project_id,
