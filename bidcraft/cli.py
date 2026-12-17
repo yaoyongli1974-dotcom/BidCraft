@@ -717,14 +717,45 @@ def export(
     force_reason: str = typer.Option(
         "", "--force-reason", help="强制导出原因（去空白后不少于 4 个字）"
     ),
+    purpose: str = typer.Option(
+        "draft",
+        "--purpose",
+        help="导出用途：draft（草稿，默认）| preview（内部预览）| final（正式最终交付）",
+    ),
 ) -> None:
-    """导出 DOCX / Markdown / PDF / Excel。"""
+    """导出 DOCX / Markdown / PDF / Excel。
+
+    ``--purpose final`` 走统一最终交付服务（候选→质检→门禁→原子发布），
+    返回的文件与已质检/已门禁校验的候选文件 SHA256 完全一致。
+    """
     from .export import templates as export_templates
     from .export.docx import export_docx, export_markdown
     from .images import get_policy
 
+    purpose = (purpose or "draft").strip().lower()
+    if purpose not in ("draft", "preview", "final"):
+        console.print("[red]--purpose 只能是 draft、preview 或 final[/red]")
+        raise typer.Exit(1)
     with _db() as db:
         project = _project_or_exit(db, ref)
+        if purpose == "final":
+            # 统一最终交付服务（与 HTTP purpose=final 同一实现，不另写绕过逻辑）。
+            from .final_delivery import FinalDeliveryError, deliver_final
+
+            try:
+                result = deliver_final(
+                    project_id=project.id,
+                    fmt=fmt,
+                    actor="system",
+                    source="cli",
+                    force=force,
+                    force_reason=force_reason,
+                )
+            except FinalDeliveryError as exc:
+                console.print(f"[red]{exc.message}[/red]")
+                raise typer.Exit(1) from exc
+            console.print(f"[green]已发布最终交付件[/green] {result['path']} sha256={result['sha256']}")
+            return
         # 交付硬门禁与 HTTP/MCP/CLI 共用 export_gate；CLI 按本地操作者（等同 owner）处理。
         try:
             enforce_export_gate(
@@ -734,6 +765,7 @@ def export(
                 force=force,
                 force_reason=force_reason,
                 source="cli",
+                purpose=purpose,
             )
         except ExportGateError as exc:
             console.print(f"[red]{exc}[/red]")
@@ -984,6 +1016,7 @@ def run(
                 force_reason=force_reason,
                 source="cli",
                 require_confirmed_chapters=False,
+                purpose="draft",
             )
         except ExportGateError as exc:
             console.print(f"[red]{exc}[/red]")

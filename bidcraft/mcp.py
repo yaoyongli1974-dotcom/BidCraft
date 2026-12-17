@@ -67,9 +67,12 @@ TOOL_SPECS: list[dict[str, Any]] = [
     {
         "name": "export_document",
         "description": (
-            "导出投标文件到项目 output 目录，支持 docx、md、xlsx（PDF 请用 API）。"
-            "存在未处置的废标/阻断风险时禁止导出 docx/md；确需导出须传 "
-            "force=true 并填写不少于 4 个字的 force_reason。xlsx 不受限制。"
+            "导出投标文件：默认 purpose=draft（草稿，写项目 output 目录），支持 docx、md、xlsx"
+            "（PDF 请用 API）。purpose=final 为正式最终交付：走统一最终交付服务"
+            "（候选→交付质检→暗标/里程碑门禁→原子发布），仅支持 docx/pdf，返回 "
+            "sha256 与已质检文件一致，且必须显式声明 purpose=final。存在未处置的废标/"
+            "阻断风险时禁止导出 docx/md；确需导出须传 force=true 并填写不少于 4 个字的 "
+            "force_reason。xlsx 不受限制。"
         ),
         "inputSchema": {
             "type": "object",
@@ -93,6 +96,12 @@ TOOL_SPECS: list[dict[str, Any]] = [
                     "type": "string",
                     "default": "",
                     "description": "强制导出原因（去空白后不少于 4 个字）",
+                },
+                "purpose": {
+                    "type": "string",
+                    "enum": ["draft", "preview", "final"],
+                    "default": "draft",
+                    "description": "导出用途：draft（草稿，默认）| preview（内部预览）| final（正式最终交付）",
                 },
             },
             "required": ["ref"],
@@ -246,7 +255,33 @@ def _tool_export_document(db, args: dict[str, Any], readonly: bool) -> dict[str,
     if readonly:
         raise ToolError("只读模式：已禁用导出")
     fmt = _resolve_format(args.get("format"))
+    purpose = str(args.get("purpose") or "draft").strip().lower()
+    if purpose not in ("draft", "preview", "final"):
+        raise ToolError("purpose 只能是 draft、preview 或 final")
     project = resolve_project(db, _require_ref(args))
+    if purpose == "final":
+        # 统一最终交付服务（与 HTTP purpose=final 同一实现；MCP 按本地操作者处理）。
+        from .final_delivery import FinalDeliveryError, deliver_final
+
+        try:
+            result = deliver_final(
+                project_id=project.id,
+                fmt=fmt,
+                actor="system",
+                source="mcp",
+                force=bool(args.get("force", False)),
+                force_reason=str(args.get("force_reason") or ""),
+            )
+        except FinalDeliveryError as exc:
+            raise ToolError(exc.message) from exc
+        return {
+            "path": result["path"],
+            "format": fmt,
+            "purpose": "final",
+            "sha256": result["sha256"],
+            "delivery_id": result["id"],
+            "version": result.get("version"),
+        }
     # 交付硬门禁与 HTTP/MCP/CLI 共用 export_gate；MCP 无角色上下文，按本地操作者处理。
     try:
         enforce_export_gate(
@@ -256,6 +291,7 @@ def _tool_export_document(db, args: dict[str, Any], readonly: bool) -> dict[str,
             force=bool(args.get("force", False)),
             force_reason=str(args.get("force_reason") or ""),
             source="mcp",
+            purpose=purpose,
         )
     except ExportGateError as exc:
         raise ToolError(str(exc)) from exc
