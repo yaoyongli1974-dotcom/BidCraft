@@ -2,6 +2,12 @@
 
 按版本倒序。对外口径以 `docs/release-notes/` 下对应文件为准；本文件是仓库内的简明索引。
 
+## v0.35.2 (2026-12-17) · 发布证据门禁迁移
+
+- 发布证据门禁（`scripts/validate_release_evidence.py`）常量自 v0.34.9 迁移至 v0.35.2（BASE_VERSION=0.35.1），修复 main 与专项分支自 v0.34.9 之后所有推送上 `release evidence validation (fail-closed)` 因 `tag v0.34.9 SHA mismatch` 误报失败的既有问题（沿用 a0c2d17 同类迁移惯例）。
+- 版本号统一切换 0.35.2：pyproject/`bidcraft.__version__`/web package.json+lock/uv.lock/docker-compose 镜像标签。
+- 同步更新 `tests/test_v0344_release_evidence.py` fixture（49 用例通过）。
+
 ## v0.35.1 (2026-12-17) · RC1 专项硬化修复
 
 v0.35.0 复审五项缺陷修复与一致性加固（详见 [docs/release-notes/v0.35.1.md](docs/release-notes/v0.35.1.md)）：
