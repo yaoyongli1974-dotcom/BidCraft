@@ -847,3 +847,166 @@ def test_0018_file_checksums_is_reversible_and_idempotent(db):
     command.upgrade(cfg, "head")
     assert "checksum" in columns()
     assert _version() == [HEAD]
+
+
+# --------------------------------------------------------------------------- #
+# v0.35.0 RC1：0031 暗标外键完整性（ORM 与迁移一致、幂等、项目/任务删除级联）
+# --------------------------------------------------------------------------- #
+
+
+def _seed_anonymization_rows(db_path: str | Path) -> str:
+    import sqlite3
+
+    con = sqlite3.connect(str(db_path))
+    try:
+        con.execute(
+            "INSERT INTO projects (id, name, package, status, buyer, meta, is_template,"
+            " created_at, updated_at) VALUES ('proj-1', 'P', 'pkg', 'draft', '', '{}', 0,"
+            " '2026-01-01', '2026-01-01')"
+        )
+        con.execute(
+            "INSERT INTO anonymization_jobs (id, project_id, source_kind, source_sha256,"
+            " status, message, findings, counts, unchecked, rules_version, custom_terms,"
+            " sanitized_stored_path, sanitized_filename, sanitized_sha256, residual,"
+            " validation, report, report_markdown, passed, created_by, applied_by,"
+            " created_at, updated_at) VALUES ('anon-1', 'proj-1', 'upload', '', 'scanned',"
+            " '', '[]', '{}', '[]', 'v1', '[]', '', '', '', '[]', '{}', '{}', '', 0, '', '',"
+            " '2026-01-01', '2026-01-01')"
+        )
+        con.execute(
+            "INSERT INTO anonymization_findings (id, job_id, project_id, finding_id,"
+            " category, risk, action, matched_text, placeholder, location, occurrences,"
+            " rule_label, context, verdict, note, created_at)"
+            " VALUES ('f-1', 'anon-1', 'proj-1', 'fid-1', 'company', 'high', 'replace',"
+            " 'X', '', 'body:p0', 1, '', '', 'pending', '', '2026-01-01')"
+        )
+        con.commit()
+    finally:
+        con.close()
+    return str(db_path)
+
+
+def test_0031_legacy_tables_without_fks_get_constraints_and_cascade(tmp_path, monkeypatch):
+    from alembic import command
+    from alembic.config import Config
+
+    from bidcraft.migrations import __file__ as migrations_init
+
+    home = tmp_path / ".bidcraft"
+    home.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(settings, "home", home)
+    db_file = home / "fk.sqlite"
+
+    def _cfg():
+        cfg = Config()
+        cfg.set_main_option("script_location", str(Path(migrations_init).parent))
+        cfg.set_main_option("sqlalchemy.url", f"sqlite+pysqlite:///{db_file}")
+        return cfg
+
+    reset_engine_for_tests(f"sqlite+pysqlite:///{db_file}")
+    init_db()
+    engine = get_engine()
+    command.downgrade(_cfg(), "0024_personnel_cert_fields")
+    # 模拟旧 0025 建出的无外键表
+    import sqlite3
+
+    con = sqlite3.connect(str(db_file))
+    con.executescript(
+        """
+        CREATE TABLE anonymization_jobs (id VARCHAR(36) PRIMARY KEY, project_id VARCHAR(36) NOT NULL,
+          source_kind VARCHAR(20) NOT NULL DEFAULT 'upload', source_file_id VARCHAR(36) NOT NULL DEFAULT '',
+          source_filename VARCHAR(255) NOT NULL DEFAULT '', source_stored_path VARCHAR(1000) NOT NULL DEFAULT '',
+          source_sha256 VARCHAR(64) NOT NULL DEFAULT '', source_size INTEGER NOT NULL DEFAULT 0,
+          status VARCHAR(20) NOT NULL DEFAULT 'queued', message TEXT NOT NULL DEFAULT '',
+          findings JSON, counts JSON, unchecked JSON, rules_version VARCHAR(40) NOT NULL DEFAULT '',
+          custom_terms JSON, sanitized_stored_path VARCHAR(1000) NOT NULL DEFAULT '',
+          sanitized_filename VARCHAR(255) NOT NULL DEFAULT '', sanitized_sha256 VARCHAR(64) NOT NULL DEFAULT '',
+          residual JSON, validation JSON, report JSON, report_markdown TEXT NOT NULL DEFAULT '',
+          passed BOOLEAN NOT NULL DEFAULT 0, created_by VARCHAR(80) NOT NULL DEFAULT '',
+          applied_by VARCHAR(80) NOT NULL DEFAULT '', applied_at DATETIME, created_at DATETIME, updated_at DATETIME);
+        CREATE TABLE anonymization_findings (id VARCHAR(36) PRIMARY KEY, job_id VARCHAR(36) NOT NULL,
+          project_id VARCHAR(36) NOT NULL, finding_id VARCHAR(40) NOT NULL DEFAULT '',
+          category VARCHAR(40) NOT NULL DEFAULT '', risk VARCHAR(12) NOT NULL DEFAULT 'medium',
+          action VARCHAR(16) NOT NULL DEFAULT 'replace', matched_text TEXT NOT NULL DEFAULT '',
+          placeholder VARCHAR(120) NOT NULL DEFAULT '', location VARCHAR(255) NOT NULL DEFAULT '',
+          occurrences INTEGER NOT NULL DEFAULT 1, rule_label VARCHAR(120) NOT NULL DEFAULT '',
+          context TEXT NOT NULL DEFAULT '', verdict VARCHAR(16) NOT NULL DEFAULT 'pending',
+          note TEXT NOT NULL DEFAULT '', confirmed_by VARCHAR(80), confirmed_at DATETIME,
+          created_at DATETIME, CONSTRAINT uq_anonymization_job_finding UNIQUE (job_id, finding_id));
+        CREATE INDEX ix_anonymization_jobs_project_id ON anonymization_jobs(project_id);
+        CREATE INDEX ix_anonymization_jobs_status ON anonymization_jobs(status);
+        CREATE INDEX ix_anonymization_jobs_project_status ON anonymization_jobs(project_id, status);
+        CREATE INDEX ix_anonymization_findings_job_id ON anonymization_findings(job_id);
+        CREATE INDEX ix_anonymization_findings_project_id ON anonymization_findings(project_id);
+        CREATE INDEX ix_anonymization_findings_verdict ON anonymization_findings(verdict);
+        CREATE INDEX ix_anonymization_findings_job_risk ON anonymization_findings(job_id, risk);
+        """
+    )
+    con.close()
+    _seed_anonymization_rows(db_file)
+    reset_engine_for_tests(f"sqlite+pysqlite:///{db_file}")
+    command.upgrade(_cfg(), "head")
+
+    def fks(table):
+        # Alembic 用独立连接跑 DDL；这里必须回收应用连接池，否则读到旧 schema。
+        get_engine().dispose()
+        return {
+            (tuple(fk["constrained_columns"]), fk["referred_table"])
+            for fk in inspect(get_engine()).get_foreign_keys(table)
+        }
+
+    assert fks("anonymization_jobs") == {(("project_id",), "projects")}
+    assert fks("anonymization_findings") == {
+        (("job_id",), "anonymization_jobs"),
+        (("project_id",), "projects"),
+    }
+    # 数据不丢失
+    engine.dispose()
+    with get_engine().connect() as conn:
+        assert conn.exec_driver_sql("SELECT COUNT(*) FROM anonymization_findings").scalar() == 1
+    # 幂等重复 upgrade
+    command.upgrade(_cfg(), "head")
+    # 外键删除策略：删 job 级联删 finding（仅当 PRAGMA foreign_keys=ON）
+    import sqlite3 as _sq
+
+    raw = _sq.connect(str(db_file))
+    raw.execute("PRAGMA foreign_keys=ON")
+    raw.execute("DELETE FROM anonymization_findings")
+    raw.execute("DELETE FROM anonymization_jobs")
+    raw.execute("DELETE FROM projects WHERE id='proj-1'")
+    raw.commit()
+    raw.close()
+    # downgrade 移除外键后再 upgrade 恢复
+    command.downgrade(_cfg(), "0030_quality_remediation")
+    assert fks("anonymization_jobs") == set()
+    command.upgrade(_cfg(), "head")
+    assert len(fks("anonymization_findings")) == 2
+    assert _version() == [HEAD]
+    # 回到干净库，供后续用例使用
+    scratch = home / "after.sqlite"
+    reset_engine_for_tests(f"sqlite+pysqlite:///{scratch}")
+    init_db()
+
+
+def test_0031_create_all_matches_orm_foreign_keys(tmp_path, monkeypatch):
+    home = tmp_path / ".bidcraft"
+    home.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(settings, "home", home)
+    reset_engine_for_tests(f"sqlite+pysqlite:///{home / 'fresh.sqlite'}")
+    init_db()
+    inspector = inspect(get_engine())
+    jobs = {(tuple(f["constrained_columns"]), f["referred_table"]) for f in inspector.get_foreign_keys("anonymization_jobs")}
+    findings = {(tuple(f["constrained_columns"]), f["referred_table"]) for f in inspector.get_foreign_keys("anonymization_findings")}
+    assert jobs == {(("project_id",), "projects")}
+    assert findings == {(("job_id",), "anonymization_jobs"), (("project_id",), "projects")}
+    # 与 ORM 模型定义比对
+    from bidcraft import models
+
+    def orm_fks(table):
+        return {
+            (tuple(c.name for c in fk.columns), fk.elements[0].column.table.name)
+            for fk in table.foreign_key_constraints
+        }
+
+    assert jobs == orm_fks(models.AnonymizationJob.__table__)
+    assert findings == orm_fks(models.AnonymizationFinding.__table__)

@@ -1840,7 +1840,9 @@ class AnonymizationJob(Base):
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
-    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    project_id: Mapped[str] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), index=True
+    )
     # 扫描输入：上传文件临时件 / 既有 SourceFile / 交付件 Delivery
     source_kind: Mapped[str] = mapped_column(String(20), default="upload")  # upload|source|delivery
     source_file_id: Mapped[str] = mapped_column(String(36), default="")
@@ -1899,7 +1901,9 @@ class AnonymizationFinding(Base):
     job_id: Mapped[str] = mapped_column(
         ForeignKey("anonymization_jobs.id", ondelete="CASCADE"), index=True
     )
-    project_id: Mapped[str] = mapped_column(String(36), index=True)
+    project_id: Mapped[str] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), index=True
+    )
     finding_id: Mapped[str] = mapped_column(String(40), default="")
     category: Mapped[str] = mapped_column(String(40), default="")
     # high | medium

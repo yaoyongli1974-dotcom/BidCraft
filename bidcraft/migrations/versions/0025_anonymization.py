@@ -24,7 +24,13 @@ FINDINGS_TABLE = "anonymization_findings"
 
 JOBS_COLUMNS = (
     sa.Column("id", sa.String(36), primary_key=True),
-    sa.Column("project_id", sa.String(36), nullable=False, index=True),
+    sa.Column(
+        "project_id",
+        sa.String(36),
+        sa.ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    ),
     sa.Column("source_kind", sa.String(20), nullable=False, server_default="upload"),
     sa.Column("source_file_id", sa.String(36), nullable=False, server_default=""),
     sa.Column("source_filename", sa.String(255), nullable=False, server_default=""),
@@ -55,8 +61,20 @@ JOBS_COLUMNS = (
 
 FINDING_COLUMNS = (
     sa.Column("id", sa.String(36), primary_key=True),
-    sa.Column("job_id", sa.String(36), nullable=False, index=True),
-    sa.Column("project_id", sa.String(36), nullable=False, index=True),
+    sa.Column(
+        "job_id",
+        sa.String(36),
+        sa.ForeignKey("anonymization_jobs.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    ),
+    sa.Column(
+        "project_id",
+        sa.String(36),
+        sa.ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    ),
     sa.Column("finding_id", sa.String(40), nullable=False, server_default=""),
     sa.Column("category", sa.String(40), nullable=False, server_default=""),
     sa.Column("risk", sa.String(12), nullable=False, server_default="medium"),
@@ -107,15 +125,19 @@ def _reorder(columns: tuple[sa.Column, ...]) -> list[sa.Column]:
 
     cloned: list[sa.Column] = []
     for column in columns:
-        clone = sa.Column(
-            column.name,
-            column.type,
-            nullable=column.nullable,
-            primary_key=column.primary_key,
-            server_default=column.server_default,
-            index=column.index,
-        )
-        cloned.append(clone)
+        # 复用列对象会导致同一个 Column 被多次 attach 到不同 Table（SQLAlchemy 1.4+
+        # 废弃 Column.copy）。改用 _copy() 克隆列并保留外键目标，保持与 ORM 一致。
+        copy = column._copy()  # noqa: SLF001 - 迁移脚本内部使用官方克隆实现
+        for fk in column.foreign_keys:
+            copy.append_foreign_key(
+                sa.ForeignKey(
+                    fk.target_fullname,
+                    name=fk.name,
+                    ondelete=fk.ondelete,
+                    onupdate=fk.onupdate,
+                )
+            )
+        cloned.append(copy)
     return cloned
 
 
