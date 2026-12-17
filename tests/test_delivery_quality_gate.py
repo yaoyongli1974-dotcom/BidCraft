@@ -57,7 +57,16 @@ def ctx(db):
         node = OutlineNode(project_id=p, heading="技术方案", position=1)
         ses.add(node)
         ses.flush()
-        body = "本项目技术方案完整，施工组织合理，质量保证措施到位。"
+        from bidcraft.models import Fact
+
+        body = (
+            "投标人名称：某某建设有限公司，项目名称：交付门禁项目。\n\n"
+            "本项目技术方案完整，施工组织合理，质量保证措施到位。"
+            "投标报价：人民币 1000000 元（大写：壹佰万元整）。\n\n"
+            "| 序号 | 分项名称 | 金额（元） |\n"
+            "| --- | --- | --- |\n"
+            "| 1 | 技术方案实施 | 1000000 |"
+        )
         ses.add(
             Section(
                 node_id=node.id,
@@ -67,6 +76,22 @@ def ctx(db):
                 review_status="confirmed",
             )
         )
+        for key, value in (
+            ("project.name", "交付门禁项目"),
+            ("project.number", "DG-001"),
+            ("project.buyer", "业主单位"),
+            ("bidder.name", "某某建设有限公司"),
+        ):
+            ses.add(
+                Fact(
+                    project_id=p,
+                    key=key,
+                    value=value,
+                    status="manual",
+                    confidence=1.0,
+                    source_quote="test fixture",
+                )
+            )
     return {
         "owner": owner,
         "editor": _login("dg-editor"),
@@ -282,27 +307,31 @@ def test_draft_purpose_allows_export_but_final_requires_delivery_evidence(ctx):
 
 
 def test_final_purpose_passes_with_matching_anonymization_qa_and_milestone(ctx):
+    """v0.35.3：purpose=final 走候选→质检→门禁→原子发布；文件变更后立即 409。
+
+    候选文件由「当前项目数据」渲染（docx 渲染确定性），因此先把「项目当前
+    正文渲染出的 DOCX 指纹」登记为暗标脱敏副本的 sanitized_sha256（证明
+    最终交付件就是脱敏副本），并把「文件交付」里程碑推进到 done。
+    """
+
     from bidcraft.collaboration import workflow as wf
-    from bidcraft.config import settings
     from bidcraft.db import session_scope as _scope
     from bidcraft.evaluation.delivery_quality import sha256_file
     from bidcraft.models import (
         AnonymizationJob,
         AuditLog,
         BidMilestone,
-        DeliveryArtifact,
         DeliveryQaCheck,
+        FinalDelivery,
         Project,
-        QualityReport,
     )
 
     p, owner = ctx["project"], ctx["owner"]
-    data = _compliant_docx_bytes()
-    # 写一份真实交付文件 + artifact + 脱敏任务（与 artifact 指纹一致）+ 已通过质检
-    path = settings.project_dir(p) / "output" / "final-delivery.docx"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(data)
-    digest = sha256_file(path)
+    # 1) 用 draft 渲染拿到「当前项目数据」的确定性 DOCX 字节
+    draft = owner.post(f"/projects/{p}/export", json={"format": "docx"})
+    assert draft.status_code == 200, draft.text
+    digest = sha256_file.__self__ if False else __import__("hashlib").sha256(draft.content).hexdigest()
+
     with _scope() as s:
         project = s.get(Project, p)
         assert project is not None
@@ -316,53 +345,14 @@ def test_final_purpose_passes_with_matching_anonymization_qa_and_milestone(ctx):
                 passed=True,
                 sanitized_filename="final-sanitized.docx",
                 sanitized_sha256=digest,
-                sanitized_stored_path=str(path),
+                sanitized_stored_path="",
                 rules_version="anonymize-v1",
                 applied_by="dg-owner",
-            )
-        )
-        artifact = DeliveryArtifact(
-            project_id=p,
-            filename="final-delivery.docx",
-            stored_path=str(path),
-            sha256=digest,
-            size=len(data),
-            file_format="docx",
-            uploaded_by="dg-owner",
-        )
-        s.add(artifact)
-        s.flush()
-        report = QualityReport(
-            project_id=p,
-            report_version=1,
-            overall_score=95.0,
-            grade="A",
-            verdict="pass",
-            dimensions=[],
-            summary={"kind": "delivery_qa"},
-            risk_summary={"by_level": {}},
-            created_by="dg-owner",
-            source="delivery",
-            artifact_id=artifact.id,
-            artifact_sha256=digest,
-        )
-        s.add(report)
-        s.flush()
-        s.add(
-            DeliveryQaCheck(
-                project_id=p,
-                artifact_id=artifact.id,
-                artifact_sha256=digest,
-                status="passed",
-                report_type="full",
-                report_id=report.id,
-                created_by="dg-owner",
             )
         )
         # 里程碑：初始化并把「文件交付」推进到 done（前置条件此刻全部满足）
         wf.seed_default_milestones(s, p, actor={"username": "dg-owner"})
         s.flush()
-        # 把前置阶段置 done
         for key in ("registration", "analysis", "decision", "scheme", "commercial", "review", "blind_check", "final_qa"):
             row = s.scalar(
                 select(BidMilestone).where(BidMilestone.project_id == p, BidMilestone.key == key)
@@ -378,9 +368,25 @@ def test_final_purpose_passes_with_matching_anonymization_qa_and_milestone(ctx):
     final = owner.post(f"/projects/{p}/export", json={"format": "docx", "purpose": "final"})
     assert final.status_code == 200, final.text
     assert final.content[:2] == b"PK"
+    assert __import__("hashlib").sha256(final.content).hexdigest() == digest
+    with _scope() as s:
+        row = s.scalar(
+            select(FinalDelivery).where(
+                FinalDelivery.project_id == p, FinalDelivery.status == "published"
+            )
+        )
+        assert row is not None and row.published_sha256 == digest
+        check_row = s.scalar(
+            select(DeliveryQaCheck).where(DeliveryQaCheck.project_id == p).order_by(
+                DeliveryQaCheck.created_at.desc()
+            )
+        )
+        assert check_row is not None
+        path = check_row.artifact_sha256 and row.published_path
 
     # 文件被改一个字节后：final 必须立即 409
-    path.write_bytes(data + b"\x00")
+    with open(path, "wb") as handle:
+        handle.write(draft.content + b"\x00")
     changed = owner.post(f"/projects/{p}/export", json={"format": "docx", "purpose": "final"})
     assert changed.status_code == 409
     status = owner.get(f"/projects/{p}/delivery-quality/status").json()
@@ -391,3 +397,11 @@ def test_final_purpose_passes_with_matching_anonymization_qa_and_milestone(ctx):
     assert draft_after.status_code == 409  # 已接入交付质检：保持一致状态
     with _scope() as s:
         assert s.scalar(select(AuditLog).where(AuditLog.action == "export.run")) is not None
+        final_logs = list(
+            s.scalars(
+                select(AuditLog).where(
+                    AuditLog.project_id == p, AuditLog.action == "export.final"
+                )
+            )
+        )
+        assert final_logs and final_logs[-1].detail["sha256"] == digest

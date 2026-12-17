@@ -2079,3 +2079,67 @@ class BidTask(Base):
     milestone: Mapped[BidMilestone | None] = relationship(
         foreign_keys=[milestone_id], lazy="joined"
     )
+
+
+class FinalDelivery(Base):
+    """最终交付候选 → 发布记录（v0.35.3 P1-02）。
+
+    一次 ``purpose=final`` 交付对应一行：先生成不可变候选文件（只写
+    ``final_delivery/<id>/candidate.*``，绝不覆盖既有正式交付件），对候选
+    本身执行交付质检并绑定指纹，通过最终门禁后原子发布到
+    ``deliverables/<sha12>-<filename>`` 并登记 ``DeliveryArtifact``。
+
+    状态机：generating → candidate → validating → approved → published；
+    rejected（门禁拒绝）/ failed（生成或发布 IO 失败）/
+    recovery_required（发布后 DB↔文件不一致，待对账恢复）。
+
+    并发保护：``(project_id, active_key)`` 唯一约束 —— active_key 只在非终态
+    为 'active'，同一项目同时只允许一条进行中的最终交付；``(project_id,
+    version)`` 唯一约束保证交付版本号不重复。
+    """
+
+    __tablename__ = "final_deliveries"
+    __table_args__ = (
+        UniqueConstraint("project_id", "active_key", name="uq_final_delivery_active"),
+        UniqueConstraint("project_id", "version", name="uq_final_delivery_version"),
+        Index("ix_final_deliveries_project_status", "project_id", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), index=True
+    )
+    # generating|candidate|validating|approved|published|rejected|failed|recovery_required
+    status: Mapped[str] = mapped_column(String(20), default="generating", index=True)
+    file_format: Mapped[str] = mapped_column(String(12), default="docx")
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    #: 非终态 = 'active'（并发 claim）；终态置 NULL。
+    active_key: Mapped[str | None] = mapped_column(String(12), nullable=True)
+    filename: Mapped[str] = mapped_column(String(255), default="")
+    #: 候选文件指纹（质检报告与发布件都以此为准）
+    sha256: Mapped[str] = mapped_column(String(64), default="")
+    size: Mapped[int] = mapped_column(Integer, default=0)
+    candidate_path: Mapped[str] = mapped_column(String(500), default="")
+    published_path: Mapped[str] = mapped_column(String(500), default="")
+    published_sha256: Mapped[str] = mapped_column(String(64), default="")
+    artifact_id: Mapped[str | None] = mapped_column(
+        ForeignKey("delivery_artifacts.id", ondelete="SET NULL"), nullable=True
+    )
+    quality_report_id: Mapped[str | None] = mapped_column(
+        ForeignKey("quality_reports.id", ondelete="SET NULL"), nullable=True
+    )
+    qa_check_id: Mapped[str | None] = mapped_column(
+        ForeignKey("delivery_qa_checks.id", ondelete="SET NULL"), nullable=True
+    )
+    #: 适用暗标时必须等于候选 sha256（来自最近 applied+passed 暗标任务）
+    anonymization_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    forced: Mapped[bool] = mapped_column(Boolean, default=False)
+    force_reason: Mapped[str] = mapped_column(Text, default="")
+    rejection_reason: Mapped[str] = mapped_column(Text, default="")
+    actor: Mapped[str] = mapped_column(String(80), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=utcnow, onupdate=utcnow
+    )

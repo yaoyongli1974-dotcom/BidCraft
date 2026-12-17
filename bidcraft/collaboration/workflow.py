@@ -196,8 +196,11 @@ def _sha256_bytes(data: bytes) -> str:
 # --------------------------------------------------------------------------- #
 # 前置条件（绑定真实项目状态）
 # --------------------------------------------------------------------------- #
-def _condition(code: str, ok: bool, detail: str) -> dict[str, Any]:
-    return {"code": code, "ok": bool(ok), "detail": detail}
+def _condition(code: str, ok: bool, detail: str, **extra: Any) -> dict[str, Any]:
+    out: dict[str, Any] = {"code": code, "ok": bool(ok), "detail": detail}
+    if extra:
+        out.update(extra)
+    return out
 
 
 def _condition_tender_parsed(db: Session, project: Project) -> dict[str, Any]:
@@ -361,6 +364,19 @@ def _condition_blind_check(db: Session, project: Project) -> dict[str, Any]:
             False,
             "最近一次暗标检查未通过（存在未确认高风险/残留/未检查图片）",
         )
+    # 图片未检查/待替换的暗标任务不得作为最终交付依据（v0.35.3 P1）：
+    # job.passed 只反映任务自身判定，这里对报告中的图片统计做二次校验，
+    # 防止历史任务在规则升级后仍以旧结论通过。
+    job_report = job.report if isinstance(job.report, dict) else {}
+    job_images = job_report.get("images") if isinstance(job_report.get("images"), dict) else {}
+    unchecked_images = int(job_images.get("unchecked") or 0) + int(job_images.get("image_pending") or 0)
+    if unchecked_images > 0:
+        return _condition(
+            "blind_check",
+            False,
+            f"暗标图片存在 {unchecked_images} 个未检查/待替换项，请先完成图片检查或替换",
+            sanitized_sha256=job.sanitized_sha256,
+        )
     if not job.sanitized_sha256:
         return _condition("blind_check", False, "暗标任务缺少脱敏副本指纹")
     artifact = latest_artifact(db, project.id)
@@ -378,6 +394,7 @@ def _condition_blind_check(db: Session, project: Project) -> dict[str, Any]:
             "blind_check",
             True,
             f"暗标检查已通过（{job.sanitized_filename or job.source_filename}）；尚未登记交付件，交付质检时需使用该脱敏副本",
+            sanitized_sha256=job.sanitized_sha256,
         )
     if job.sanitized_stored_path:
         sanitized_path = Path(job.sanitized_stored_path)
@@ -421,6 +438,7 @@ def _condition_blind_check(db: Session, project: Project) -> dict[str, Any]:
         "blind_check",
         True,
         f"暗标脱敏与交付质检均对应当前交付文件（{job.sanitized_filename or job.source_filename}）",
+        sanitized_sha256=job.sanitized_sha256,
     )
 
 
