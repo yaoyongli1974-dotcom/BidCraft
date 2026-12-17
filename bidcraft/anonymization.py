@@ -502,6 +502,10 @@ def confirm_findings(
         snapshot["confirmed"] = row.verdict == "confirmed"
         if row.verdict == "pending":
             pending += 1
+    # v0.35.3：JSON 列不会感知嵌套 dict 的原地修改，必须整体重新赋值，
+    # 否则同一事务内后续 apply 读到的 job.findings 仍是旧 verdict（导致
+    # confirmed 被当作 pending → passed=False）。
+    job.findings = [dict(item) for item in (job.findings or [])]
     counts = dict(job.counts or {})
     counts["pending"] = pending
     counts["confirmed"] = sum(
@@ -583,10 +587,14 @@ def _replacement_bytes(job: AnonymizationJob) -> dict[str, tuple[bytes, str]]:
         data = path.read_bytes()
         if anonymize._sha256_bytes(data) != replacement:
             raise AnonymizationError(409, "替换图片内容与记录不一致，请重新上传")
-        result[str(record.get("part") or "")] = (data, str(record.get("replaced_by") or "system"))
-        media = str(record.get("media") or "")
-        if media:
-            result[media] = (data, str(record.get("replaced_by") or "system"))
+        # v0.35.3 修复：只按 DOCX part 路径登记（如 word/media/image1.png）。
+        # 若同时登记 media 短名（image1.png），_verify_image_relations 会把
+        # media 名误判为缺失的 zip 成员 → apply 必然 500（图片替换闭环断裂）。
+        part = str(record.get("part") or "")
+        if not part and str(record.get("media") or ""):
+            part = f"word/media/{record['media']}"
+        if part:
+            result[part] = (data, str(record.get("replaced_by") or "system"))
     return result
 
 
@@ -620,10 +628,10 @@ def replace_image(
         if finding_id and str(item.get("id") or "") == finding_id:
             target_index = index
             break
-        if (
-            part
-            and (image.get("part") == part or image.get("media") == part)
-            and (item.get("requires_image_replacement") or image)
+        if part and (
+            image.get("part") == part
+            or image.get("media") == part
+            or f"word/media/{image.get('media') or ''}" == part
         ):
             target_index = index
             break
@@ -800,13 +808,20 @@ def apply_sanitization(
     for finding in finding_map.values():
         row = rows.get(finding.finding_id)
         snapshot = stored_snapshot.get(finding.finding_id) or {}
+        verdict_source = snapshot
         if row is not None:
-            finding.verdict = row.verdict
-            finding.action = row.action if row.verdict == "confirmed" else finding.action
-            if row.verdict == "rejected" or row.verdict == "kept":
-                finding.action = ACTION_KEEP_FLAG
+            # v0.35.3：DB 行是 verdict 的权威来源（同一 session 内 job.findings
+            # JSON 快照可能是旧对象，不能被旧快照覆盖刚确认的裁决）。
+            row_verdict = str(row.verdict or snapshot.get("verdict") or "pending")
+            row_action = str(row.action or snapshot.get("action") or finding.action)
+            verdict_source = {"verdict": row_verdict, "action": row_action}
         else:
-            finding.verdict = "pending"
+            verdict_source = {"verdict": "pending", "action": finding.action}
+        finding.verdict = str(verdict_source.get("verdict") or "pending")
+        if finding.verdict == "confirmed" and verdict_source.get("action"):
+            finding.action = str(verdict_source["action"])
+        if finding.verdict in {"rejected", "kept"}:
+            finding.action = ACTION_KEEP_FLAG
         # 人工图片替换信息：回填到重建的 Finding（复扫已跳过被替换图片，但
         # 原始 finding 仍需记录替换证据，保证报告/判定可追溯）。
         if snapshot.get("requires_image_replacement"):
