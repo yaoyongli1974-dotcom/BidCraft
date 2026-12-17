@@ -69,7 +69,7 @@ def upgrade() -> None:
             nullable=True,
         ),
         sa.Column("anonymization_sha256", sa.String(64), nullable=True),
-        sa.Column("forced", sa.Boolean(), nullable=False, server_default=sa.text("0")),
+        sa.Column("forced", sa.Boolean(), nullable=False, server_default=sa.false()),
         sa.Column("force_reason", sa.Text(), nullable=False, server_default=""),
         sa.Column("rejection_reason", sa.Text(), nullable=False, server_default=""),
         sa.Column("actor", sa.String(80), nullable=False, server_default=""),
