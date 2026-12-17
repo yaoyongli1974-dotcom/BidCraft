@@ -197,7 +197,7 @@ class _DocxDocument:
         # v0.35.0 RC1 P1-04：文本框（w:txbxContent）与嵌套表格
         # （表格单元格内表格）的文本也要纳入，否则占位符/一致性会漏检。
         try:
-            from xml.etree import ElementTree as ET
+            from ..documents.anonymize import parse_docx_part_xml
 
             w_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
             for name in sorted(self.part_names):
@@ -207,7 +207,7 @@ class _DocxDocument:
                 ) or not name.endswith(".xml"):
                     continue
                 try:
-                    root = ET.fromstring(self.zip.read(name))
+                    root = parse_docx_part_xml(self.zip.read(name))
                 except Exception:  # noqa: BLE001
                     logger.debug("delivery_qa textbox parse skipped: %s", name)
                     continue

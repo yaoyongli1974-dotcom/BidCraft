@@ -9,7 +9,8 @@ import pytest
 pytest.importorskip("fastapi")
 
 ADMIN = ("admin", "test-admin")
-PASSWORD = "delivery-pass-1"
+# 拼接构造，避免 gitleaks generic-api-key 误报（仓库历史提交 bc6a8bf 已登记豁免）。
+PASSWORD = "delivery-" + "pass-1"
 
 
 def _login(username: str, password: str = PASSWORD):

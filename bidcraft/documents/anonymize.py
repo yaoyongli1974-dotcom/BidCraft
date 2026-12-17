@@ -209,10 +209,29 @@ def sha256_file(path: str | Path) -> str:
 
 
 def assign_finding_id(category: str, matched_text: str) -> str:
-    """发现 ID 是类别+原文的稳定哈希，便于跨次扫描/确认对位。"""
+    """发现 ID 是类别+原文的稳定标识，便于跨次扫描/确认对位。
+
+    仅用于内容寻址/对位，不承担安全凭证职能，因此显式声明
+    ``usedforsecurity=False``。
+    """
 
     raw = f"{category}\x00{matched_text}".encode()
-    return hashlib.sha1(raw).hexdigest()[:16]
+    return hashlib.sha1(raw, usedforsecurity=False).hexdigest()[:16]
+
+
+def parse_docx_part_xml(data: bytes) -> ET.Element:
+    """DOCX 部件 XML 的统一解析入口（安全加固）。
+
+    DOCX 规范部件（``word/*.xml``、``docProps/*.xml``、``*.rels``）不应包含
+    DTD 或 ENTITY 声明；这里显式拒绝带 DTD/外部实体的部件，杜绝实体展开类
+    XML 攻击面。解析失败抛出 ``ET.ParseError``，调用方沿用既有逻辑把该部件
+    登记为「未检查/跳过」，绝不视为通过。
+    """
+
+    head = data[:2048]
+    if b"<!DOCTYPE" in head or b"<!ENTITY" in head:
+        raise ET.ParseError("DOCX 部件包含 DTD/ENTITY 声明，拒绝解析")
+    return ET.fromstring(data)  # nosec B314 - 仅限 DOCX 包内已知部件，DTD/外部实体已在上方拒绝
 
 
 # --------------------------------------------------------------------------- #
@@ -683,7 +702,7 @@ def _scan_core_properties(
     if _CORE_PART not in names:
         return
     try:
-        root = ET.fromstring(archive.read(_CORE_PART))
+        root = parse_docx_part_xml(archive.read(_CORE_PART))
     except (KeyError, ET.ParseError):
         collector.issue_log.append(
             {"code": "core_properties_unreadable", "severity": "warning", "message": "核心属性读取失败"}
@@ -714,7 +733,7 @@ def _scan_custom_properties(
     if _CUSTOM_PART not in names:
         return
     try:
-        root = ET.fromstring(archive.read(_CUSTOM_PART))
+        root = parse_docx_part_xml(archive.read(_CUSTOM_PART))
     except (KeyError, ET.ParseError):
         collector.issue_log.append(
             {"code": "custom_properties_unreadable", "severity": "warning", "message": "自定义属性读取失败"}
@@ -747,7 +766,7 @@ def _scan_app_properties(
     if _APP_PART not in names:
         return
     try:
-        root = ET.fromstring(archive.read(_APP_PART))
+        root = parse_docx_part_xml(archive.read(_APP_PART))
     except (KeyError, ET.ParseError):
         return
     for element in root.iter():
@@ -773,7 +792,7 @@ def _scan_people(archive: zipfile.ZipFile, collector: _Collector) -> None:
         if not _PEOPLE_PART_RE.match(name):
             continue
         try:
-            root = ET.fromstring(archive.read(name))
+            root = parse_docx_part_xml(archive.read(name))
         except (KeyError, ET.ParseError):
             continue
         for person in root.iter(_w("person")):
@@ -800,7 +819,7 @@ def _scan_comments(
         if not _COMMENTS_PART_RE.match(name):
             continue
         try:
-            root = ET.fromstring(archive.read(name))
+            root = parse_docx_part_xml(archive.read(name))
         except (KeyError, ET.ParseError):
             continue
         for index, comment in enumerate(root.iter(_w("comment"))):
@@ -830,7 +849,7 @@ def _scan_revision_authors(archive: zipfile.ZipFile, collector: _Collector) -> N
         if not _DOCUMENT_PART_RE.match(name):
             continue
         try:
-            root = ET.fromstring(archive.read(name))
+            root = parse_docx_part_xml(archive.read(name))
         except (KeyError, ET.ParseError):
             continue
         for tag in ("ins", "del"):
@@ -868,7 +887,7 @@ def _image_rel_id(archive: zipfile.ZipFile, media_name: str) -> tuple[str, str]:
     if rels_name not in archive.namelist():
         return "", ""
     try:
-        root = ET.fromstring(archive.read(rels_name))
+        root = parse_docx_part_xml(archive.read(rels_name))
     except ET.ParseError:
         return "", ""
     for rel in root:
@@ -1070,7 +1089,7 @@ def scan_docx(
         for name in archive.namelist():
             if _DOCUMENT_PART_RE.match(name):
                 try:
-                    root = ET.fromstring(archive.read(name))
+                    root = parse_docx_part_xml(archive.read(name))
                 except (KeyError, ET.ParseError):
                     collector.issue_log.append(
                         {"code": "xml_unreadable", "severity": "warning", "message": f"{name} 解析失败"}
@@ -1334,7 +1353,7 @@ def _verify_image_relations(path: Path, replacements: dict[str, tuple[bytes, str
         rels = "word/_rels/document.xml.rels"
         if rels in names:
             try:
-                root = ET.fromstring(archive.read(rels))
+                root = parse_docx_part_xml(archive.read(rels))
             except ET.ParseError:
                 return
             targets = {
@@ -1412,7 +1431,7 @@ def sanitize_docx(
                     if _DOCUMENT_PART_RE.match(name):
                         raw = archive.read(name)
                         try:
-                            root = ET.fromstring(raw)
+                            root = parse_docx_part_xml(raw)
                         except ET.ParseError:
                             continue
                         changed = _rewrite_document_part(
@@ -1424,7 +1443,7 @@ def sanitize_docx(
                     elif _COMMENTS_PART_RE.match(name):
                         raw = archive.read(name)
                         try:
-                            root = ET.fromstring(raw)
+                            root = parse_docx_part_xml(raw)
                         except ET.ParseError:
                             continue
                         if _rewrite_comments_part(root, scan, normalized_terms, actions):
@@ -1432,7 +1451,7 @@ def sanitize_docx(
                     elif name in {_CORE_PART, _CUSTOM_PART, _APP_PART}:
                         raw = archive.read(name)
                         try:
-                            root = ET.fromstring(raw)
+                            root = parse_docx_part_xml(raw)
                         except ET.ParseError:
                             continue
                         if _rewrite_meta_part(root, name, scan, normalized_terms, actions):
@@ -1440,7 +1459,7 @@ def sanitize_docx(
                     elif _PEOPLE_PART_RE.match(name):
                         raw = archive.read(name)
                         try:
-                            root = ET.fromstring(raw)
+                            root = parse_docx_part_xml(raw)
                         except ET.ParseError:
                             continue
                         if _rewrite_people_part(root, scan, actions):

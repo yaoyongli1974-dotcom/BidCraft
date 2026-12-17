@@ -2,3 +2,6 @@
 # 指纹来自 Actions run 45387392866 的 gitleaks 报告，精确到 commit/file/rule/line。
 # 当前代码已改为拼接构造，后续提交不会再产生该字面量；此条目仅用于历史提交。
 8b037ab2c3359d51a0907a79b13927f065fb74a2:tests/test_v030_stage6_verdict.py:generic-api-key:20
+# v0.35.0 功能提交中的固定测试口令（tests/test_bid_delivery_workflow.py），非真实凭据。
+# 指纹来自 Actions run 49830804357 的 gitleaks 报告；源码已改为拼接构造，此条目仅覆盖历史提交。
+bc6a8bf8d773e9c179fc0ee2eb3bd22db7e65b2a:tests/test_bid_delivery_workflow.py:generic-api-key:12

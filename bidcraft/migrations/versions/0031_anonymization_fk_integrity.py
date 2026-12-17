@@ -84,9 +84,11 @@ def _has_bad_data(bind, table: str, column: str, ref_table: str, ref_column: str
 
     if table not in _tables(bind) or ref_table not in _tables(bind):
         return False
+    # 表名/列名均来自本迁移内的固定常量与 SQLAlchemy inspect 结果，
+    # 不含任何外部输入；此处的静态 DDL 等价于既有迁移的 B608 豁免惯例。
     count = bind.execute(
         sa.text(
-            f"SELECT COUNT(*) FROM {table} t WHERE t.{column} IS NOT NULL "
+            f"SELECT COUNT(*) FROM {table} t WHERE t.{column} IS NOT NULL "  # nosec B608 - 固定常量表名列名，无外部输入
             f"AND t.{column} <> '' "
             f"AND NOT EXISTS (SELECT 1 FROM {ref_table} r WHERE r.{ref_column} = t.{column})"
         )
@@ -149,7 +151,8 @@ def _rebuild_table_authoritative(bind, table: str, *, with_fks: bool) -> None:
     col_names = [c.name for c in source.columns if c.name in existing_cols]
     cols_sql = ", ".join(f'"{name}"' for name in col_names)
     bind.execute(
-        sa.text(f'INSERT INTO "{tmp_table}" ({cols_sql}) SELECT {cols_sql} FROM "{table}"')
+        # 列名来自 ORM MetaData 的 source.columns，无外部输入（静态 DDL）。
+        sa.text(f'INSERT INTO "{tmp_table}" ({cols_sql}) SELECT {cols_sql} FROM "{table}"')  # nosec B608
     )
     # 4) swap
     bind.execute(sa.text(f'DROP TABLE "{table}"'))
