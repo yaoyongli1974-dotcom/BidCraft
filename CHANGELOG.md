@@ -2,6 +2,16 @@
 
 按版本倒序。对外口径以 `docs/release-notes/` 下对应文件为准；本文件是仓库内的简明索引。
 
+## v0.35.3 (2026-12-18) · P1 缺陷修复与最终交付证据链闭环
+
+- **P1-01**：0031 迁移 SQLite/PostgreSQL 孤儿数据语义统一（逐外键检查、跳过有孤儿的外键不删数据、`anon_fk_migration_results` 结果可追溯、`PRAGMA foreign_key_check`、异常清理与 PRAGMA 恢复）；新增 SQLite 4 项 + 真实 PG 1 项测试。
+- **P1-02**：新增 `bidcraft/final_delivery.py` + `final_deliveries`（迁移 `0032_final_deliveries`）：`purpose=final` 导出走候选→质检→门禁→原子发布，下载字节 == 已质检文件 SHA256，并与 `anonymization.sanitized_sha256` 绑定；`/deliveries` 列表/详情/下载/对账端点；并发唯一约束与失败清理；非 owner 强制 403。
+- **P2-01**：HTTP/CLI/MCP 导出 `purpose` 语义统一（draft/preview/final，默认 draft）；CLI `--purpose`，MCP `export_document` 新增 `purpose`；final 共用 `deliver_final`。
+- **P2-02**：`tests/test_v035_e2e_acceptance.py` 新增真实 `purpose=final` 成功链、7 类阻断场景与强制豁免审计。
+- **附带修复**：人工图片替换后 `apply_sanitization` 必失败（media 短名被误判缺失部件）；`confirm_findings` JSON 快照回写与 apply 复扫 verdict 权威来源；0032 `forced` 列 `sa.false()` 兼容 PG。
+- **可靠性**：新增 `scripts/v0353_ocr_environment_check.py`（本机无 Tesseract → BLOCKED 如实报告）、`scripts/v0353_production_soak.py`（实测 10–50MB / 2-4-8 并发 / 故障注入 13/13 通过）、`scripts/v0353_docx_security.py` 与 `tests/test_v0353_docx_security.py`（14 项）。
+- **验证**：后端 3267 passed / 19 skipped；真实 PostgreSQL 集成全通过；前端 vitest 524 / tsc / eslint / build 通过；ruff、bandit gate 通过；Alembic 单 head `0032_final_deliveries`。
+
 ## v0.35.2 (2026-12-17) · 发布证据门禁迁移
 
 - 发布证据门禁（`scripts/validate_release_evidence.py`）常量自 v0.34.9 迁移至 v0.35.2（BASE_VERSION=0.35.1），修复 main 与专项分支自 v0.34.9 之后所有推送上 `release evidence validation (fail-closed)` 因 `tag v0.34.9 SHA mismatch` 误报失败的既有问题（沿用 a0c2d17 同类迁移惯例）。

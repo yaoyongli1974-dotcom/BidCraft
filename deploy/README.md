@@ -6,8 +6,8 @@
 ## 1. 镜像
 
 ```bash
-docker build -t bidcraft:0.35.2 .          # 构建机
-docker save bidcraft:0.35.2 | gzip -1 > bidcraft-0.35.0.tar.gz
+docker build -t bidcraft:0.35.3 .          # 构建机
+docker save bidcraft:0.35.3 | gzip -1 > bidcraft-0.35.0.tar.gz
 # 传到服务器后：
 docker load -i bidcraft-0.35.0.tar.gz
 ```
