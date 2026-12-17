@@ -2,6 +2,19 @@
 
 按版本倒序。对外口径以 `docs/release-notes/` 下对应文件为准；本文件是仓库内的简明索引。
 
+## v0.35.1 (2026-12-17) · RC1 专项硬化修复
+
+v0.35.0 复审五项缺陷修复与一致性加固（详见 [docs/release-notes/v0.35.1.md](docs/release-notes/v0.35.1.md)）：
+
+- **暗标图片闭环**：图片 OCR/Logo 命中未处理或未替换即阻断通过；新增人工图片替换（格式/大小/伪装校验、关系完整性）；OCR 状态显式化（unchecked/failed/ok/no_text/replaced），未检查不计为通过；扫描/复扫 OCR 口径一致。
+- **SHA256 绑定**：交付质检仅关联 `applied` 且 `sanitized_sha256==artifact_sha256` 的暗标任务，取消最近任务兜底；无匹配返回未测量 + DQ-ANONYMIZATION-UNCHECKED；里程碑条件同步收紧。
+- **交付语义**：导出 `purpose=draft|preview|final`（默认 draft 兼容历史），final 需交付质检+暗标绑定+里程碑，豁免须权限+理由+审计。
+- **真实异步**：scan/scan-ref/apply 支持 `?async=true`（>8MB 强制），202 + jobqueue（租约/fencing/幂等/取消/409 互斥）。
+- **模板权限**：平台模板普通用户仅可读 enabled+published（全路径一致）。
+- **迁移**：0025 外键与 ORM 对齐，新增 `0031_anonymization_fk_integrity`（幂等补建，孤儿行跳过不删数据），单 head 0031。
+- **质检可靠性**：PDF 无文本层 BLOCKING（未测量不虚假通过）；DOCX 补页眉页脚/文本框/嵌套表格。
+- **验证**：后端 3229 passed / 19 skipped；PG 1052 passed / 3 skipped；前端 vitest 524、tsc、eslint、build 通过；压测实测 10–54MB 全链路秒级。
+
 ## v0.35.0 (2026-12-16) · 产品竞争力提升与差异化能力
 
 对标小晓 AI 标书精灵，打通「解析 → 方案编制 → 商务 → 审核质检 → 暗标 → 交付」闭环；对外说明见 [docs/release-notes/v0.35.0.md](docs/release-notes/v0.35.0.md)。
