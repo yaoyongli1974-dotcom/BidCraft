@@ -324,3 +324,96 @@ def test_worker_registered_and_runnable(db, tmp_path):
         assert anon_job.status == "scanned"
         assert anon_job.rules_version == RULES_VERSION
         assert anon_job.counts.get("unique", 0) >= 1
+
+
+# --------------------------------------------------------------------------- #
+# v0.35.0 RC1：图片替换接口的安全校验
+# --------------------------------------------------------------------------- #
+
+
+def test_image_replacement_rejects_non_image_and_oversized(ctx, tmp_path):
+    from bidcraft.anonymization import MAX_IMAGE_REPLACEMENT_BYTES
+
+    project = ctx["project"]
+    scan = _upload(ctx, _make_docx(tmp_path / "bid.docx")).json()
+    job_id = scan["id"]
+    url = f"/projects/{project}/anonymization/{job_id}/images/replace"
+    # 可执行文件伪装图片
+    exe = ctx["owner"].post(
+        url,
+        files={"file": ("evil.png", b"MZ\x90\x00binary", "image/png")},
+        data={"part": "word/media/x.png"},
+    )
+    assert exe.status_code == 400
+    # 扩展名不在白名单
+    bad_ext = ctx["owner"].post(
+        url,
+        files={"file": ("evil.svg", b"<svg/>", "image/svg+xml")},
+        data={"part": "word/media/x.png"},
+    )
+    assert bad_ext.status_code == 400
+    # 非图片二进制
+    not_image = ctx["owner"].post(
+        url,
+        files={"file": ("fake.png", b"not-an-image", "image/png")},
+        data={"part": "word/media/x.png"},
+    )
+    assert not_image.status_code == 400
+    # 超限
+    too_big = ctx["owner"].post(
+        url,
+        files={
+            "file": (
+                "big.png",
+                b"\x89PNG\r\n\x1a\n" + b"0" * (MAX_IMAGE_REPLACEMENT_BYTES + 10),
+                "image/png",
+            )
+        },
+        data={"part": "word/media/x.png"},
+    )
+    assert too_big.status_code == 413
+    # 非当前任务/跨项目
+    other = ctx["owner"].post(
+        "/projects", json={"name": "越权项目", "package": "weakcurrent-cabling"}
+    ).json()["id"]
+    cross = ctx["owner"].post(
+        f"/projects/{other}/anonymization/{job_id}/images/replace",
+        files={"file": ("ok.png", _png_bytes(), "image/png")},
+        data={"part": "word/media/x.png"},
+    )
+    assert cross.status_code == 404
+    # 不存在的图片发现
+    missing = ctx["owner"].post(
+        url,
+        files={"file": ("ok.png", _png_bytes(), "image/png")},
+        data={"part": "word/media/nope.png"},
+    )
+    assert missing.status_code == 404
+
+
+def _png_bytes() -> bytes:
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (8, 8), "blue").save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_image_replacement_requires_write_role(ctx, tmp_path):
+    project = ctx["project"]
+    scan = _upload(ctx, _make_docx(tmp_path / "bid.docx")).json()
+    job_id = scan["id"]
+    url = f"/projects/{project}/anonymization/{job_id}/images/replace"
+    responder = ctx["owner"].post(
+        "/projects", json={"name": "只读项目", "package": "weakcurrent-cabling"}
+    ).json()["id"]
+    ctx["owner"].post(
+        f"/projects/{responder}/members", json={"username": "anon-viewer", "role": "viewer"}
+    )
+    # viewer 写操作由认证中间件/写权限拒绝（403）或不可见（404），二者都不允许写入
+    outsider_file = ctx["viewer"].post(
+        url, files={"file": ("ok.png", _png_bytes(), "image/png")}
+    )
+    assert outsider_file.status_code in {403, 404}

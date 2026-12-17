@@ -15,14 +15,20 @@ vi.mock('../../context/useToast', () => ({
   }),
 }))
 vi.mock('../../api/generation', () => ({ downloadBlob: vi.fn() }))
-vi.mock('../../api/anonymization', () => ({
-  listAnonymizationJobs: vi.fn(),
-  getAnonymizationJob: vi.fn(),
-  uploadAnonymizationScan: vi.fn(),
-  confirmAnonymization: vi.fn(),
-  applyAnonymization: vi.fn(),
-  exportAnonymizationReport: vi.fn(),
-}))
+vi.mock('../../api/anonymization', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../api/anonymization')>()
+  return {
+    ...actual,
+    listAnonymizationJobs: vi.fn(),
+    getAnonymizationJob: vi.fn(),
+    uploadAnonymizationScan: vi.fn(),
+    confirmAnonymization: vi.fn(),
+    applyAnonymization: vi.fn(),
+    exportAnonymizationReport: vi.fn(),
+    cancelAnonymization: vi.fn(),
+    replaceAnonymizationImage: vi.fn(),
+  }
+})
 
 const HIGH_RISK = {
   finding_id: 'f-1',
@@ -102,5 +108,106 @@ describe('AnonymizationPanel 暗标脱敏入口', () => {
     expect(screen.queryByRole('button', { name: '确认处理' })).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: '下载脱敏报告' }))
     await waitFor(() => expect(downloadBlob).toHaveBeenCalled())
+  })
+})
+
+describe('AnonymizationPanel 异步与图片脱敏（v0.35.0 RC1）', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    vi.mocked(api.listAnonymizationJobs).mockResolvedValue([JOB])
+  })
+
+  it('大文件返回 202 队列指针后轮询到扫描完成', async () => {
+    const queued = { ...JOB, status: 'queued', findings: [] }
+    const scanned = { ...JOB, status: 'scanned' }
+    vi.mocked(api.uploadAnonymizationScan).mockResolvedValue({
+      job_id: 'q-1',
+      anonymization_job_id: 'job-1',
+      status: 'queued',
+      phase: 'scan',
+    })
+    vi.mocked(api.getAnonymizationJob).mockResolvedValue(JOB)
+    render(<AnonymizationPanel projectRef="p1" canWrite />)
+    await screen.findByText(/高风险未确认 1/)
+    vi.mocked(api.getAnonymizationJob).mockResolvedValueOnce(queued).mockResolvedValue(scanned)
+    const input = screen.getByLabelText('上传待脱敏 DOCX') as HTMLInputElement
+    fireEvent.change(input, { target: { files: [new File(['x'], 'big.docx')] } })
+    await waitFor(() =>
+      expect(api.uploadAnonymizationScan).toHaveBeenCalledWith('p1', expect.anything()),
+    )
+    expect(
+      await screen.findByText(/已提交后台暗标扫描|大文件已进入后台扫描队列/),
+    ).toBeTruthy()
+    // 轮询（1.5s）后显示待确认状态
+    expect(await screen.findByText('待确认', {}, { timeout: 4000 })).toBeTruthy()
+  })
+
+  it('图片未检查 / OCR 失败会展示并不能通过；替换图片后登记 SHA256', async () => {
+    const imageJob = {
+      ...JOB,
+      status: 'scanned',
+      images: [
+        {
+          part: 'word/media/logo.png',
+          media: 'logo.png',
+          sha256: 'a'.repeat(64),
+          ocr_status: 'failed',
+          ocr_text: '',
+          has_findings: true,
+        },
+      ],
+      counts: { ...JOB.counts, images_total: 1, images_unchecked: 1, images_replaced: 0 },
+    }
+    vi.mocked(api.listAnonymizationJobs).mockResolvedValue([imageJob])
+    vi.mocked(api.getAnonymizationJob).mockResolvedValue(imageJob)
+    const replaced = {
+      ...imageJob,
+      images: [
+        { ...imageJob.images[0], replacement_sha256: 'b'.repeat(64), replaced_by: 'owner' },
+      ],
+      counts: { ...imageJob.counts, images_unchecked: 0, images_replaced: 1 },
+    }
+    vi.mocked(api.replaceAnonymizationImage).mockResolvedValue(replaced)
+    render(<AnonymizationPanel projectRef="p1" canWrite />)
+    expect(await screen.findByText(/OCR 失败（未检查）/)).toBeTruthy()
+    expect(screen.getByText(/未检查 1/)).toBeTruthy()
+    const input = screen.getByLabelText(/上传替换图片/) as HTMLInputElement
+    fireEvent.change(input, {
+      target: { files: [new File(['img'], 'clean.png', { type: 'image/png' })] },
+    })
+    await waitFor(() =>
+      expect(api.replaceAnonymizationImage).toHaveBeenCalledWith(
+        'p1',
+        'job-1',
+        expect.anything(),
+        { part: 'word/media/logo.png' },
+      ),
+    )
+    expect(await screen.findByText('已人工替换')).toBeTruthy()
+    expect(screen.getByText(/替换 SHA256 b{12}/)).toBeTruthy()
+  })
+
+  it('存在未替换图片时禁用生成脱敏副本', async () => {
+    const imageJob = {
+      ...JOB,
+      status: 'scanned',
+      findings: [{ ...HIGH_RISK, verdict: 'confirmed' }],
+      images: [
+        {
+          part: 'word/media/photo.png',
+          media: 'photo.png',
+          has_findings: true,
+          ocr_status: 'ok',
+          ocr_text: '某公司',
+        },
+      ],
+      counts: { ...JOB.counts, pending: 0 },
+    }
+    vi.mocked(api.listAnonymizationJobs).mockResolvedValue([imageJob])
+    vi.mocked(api.getAnonymizationJob).mockResolvedValue(imageJob)
+    render(<AnonymizationPanel projectRef="p1" canWrite />)
+    await screen.findByRole('button', { name: '上传替换图片' })
+    const apply = screen.getByRole('button', { name: /生成脱敏副本并二次扫描/ })
+    expect((apply as HTMLButtonElement).disabled).toBe(true)
   })
 })

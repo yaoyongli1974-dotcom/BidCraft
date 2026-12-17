@@ -134,9 +134,17 @@ class Finding:
     #: 预备动作：apply 时按 confirmed/verdict 决定最终改写方式。
     #: 内部记录出现的元数据位置（属性/属性元素/people），用于 apply 定位。
     meta_sites: list[dict[str, Any]] = field(default_factory=list)
+    #: 图片类发现的定位信息（image_part / media / sha256 / ocr_text / ocr_status 等）。
+    image: dict[str, Any] | None = None
+    #: 图片内文字发现不允许通过纯文本确认完成——必须人工替换图片（replaced）。
+    requires_image_replacement: bool = False
+    #: 人工替换后的图片 SHA256 与操作人/时间（apply 前由 replace_image 写入）。
+    replacement_sha256: str = ""
+    replaced_by: str = ""
+    replaced_at: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload = {
             "id": self.finding_id,
             "category": self.category,
             "category_label": category_label(self.category),
@@ -154,6 +162,14 @@ class Finding:
             "context": self.context,
             "requires_confirmation": self.risk == RISK_HIGH and self.verdict != "confirmed",
         }
+        if self.image is not None:
+            payload["image"] = dict(self.image)
+        if self.requires_image_replacement:
+            payload["requires_image_replacement"] = True
+            payload["replacement_sha256"] = self.replacement_sha256
+            payload["replaced_by"] = self.replaced_by
+            payload["replaced_at"] = self.replaced_at
+        return payload
 
     @property
     def key(self) -> tuple[str, str]:
@@ -170,6 +186,9 @@ class Finding:
         if self.risk == RISK_HIGH and self.verdict != "confirmed":
             return ACTION_KEEP_FLAG
         if self.verdict == "kept":
+            return ACTION_KEEP_FLAG
+        if self.requires_image_replacement and not self.replacement_sha256:
+            # 图片内文字无法用文本替换处理：没有人工替换图片就绝不算已脱敏。
             return ACTION_KEEP_FLAG
         return chosen
 
@@ -394,6 +413,70 @@ class _Collector:
         self.issue_log: list[dict[str, Any]] = []
         self.unchecked: list[dict[str, Any]] = []
         self.seen_flags: set[str] = set()
+        self.images: list[dict[str, Any]] = []
+
+    def register_image(self, record: dict[str, Any]) -> dict[str, Any]:
+        record.setdefault("ocr_status", "unchecked")
+        record.setdefault("ocr_text", "")
+        record.setdefault("ocr_result", "")
+        record.setdefault("ocr_error", "")
+        record.setdefault("part", "")
+        record.setdefault("media", "")
+        record.setdefault("sha256", "")
+        record.setdefault("rel_id", "")
+        record.setdefault("filename", "")
+        record.setdefault("width", 0)
+        record.setdefault("height", 0)
+        self.images.append(record)
+        return record
+
+    def add_image_finding(self, record: dict[str, Any]) -> Finding | None:
+        key = ("logo", record.get("media") or record.get("part") or "")
+        finding = self.findings.get(key)
+        if finding is None:
+            finding = Finding(
+                category="logo",
+                risk=RISK_HIGH,
+                action=ACTION_REPLACE,
+                suggested_action=ACTION_REPLACE,
+                matched_text=str(record.get("filename") or record.get("media") or "image"),
+                placeholder=placeholder_for("logo"),
+                location=f"image:{record.get('media') or record.get('part')}",
+                finding_id=assign_finding_id("logo", str(record.get("media") or record.get("part"))),
+                occurrences=1,
+                rule_label="Logo 图片线索",
+                context=str(record.get("ocr_text") or "")[:120],
+                image=record,
+                requires_image_replacement=True,
+            )
+            self.findings[key] = finding
+        return finding
+
+    def image_stats(self) -> dict[str, Any]:
+        records = self.images
+        total = len(records)
+        failed = sum(1 for item in records if item.get("ocr_status") == "failed")
+        # 未检查 = OCR 未启用/失败（二者都不允许判定通过）；已检查 = 其余。
+        unchecked = sum(
+            1 for item in records if item.get("ocr_status") in {"unchecked", "failed"}
+        )
+        checked = total - unchecked
+        replaced = sum(1 for item in records if item.get("replacement_sha256"))
+        pending_replace = sum(
+            1
+            for item in records
+            if item.get("has_findings")
+            and not item.get("replacement_sha256")
+            and item.get("ocr_status") in {"ok", "text_found"}
+        )
+        return {
+            "total": total,
+            "checked": checked,
+            "unchecked": unchecked,
+            "failed": failed,
+            "replaced": replaced,
+            "pending_replace": pending_replace,
+        }
 
     def add_match(
         self,
@@ -511,8 +594,16 @@ class ScanResult:
     def issues(self) -> list[dict[str, Any]]:
         return list(self.collector.issue_log)
 
+    @property
+    def images(self) -> list[dict[str, Any]]:
+        return list(self.collector.images)
+
+    def image_stats(self) -> dict[str, Any]:
+        return self.collector.image_stats()
+
     def counts(self) -> dict[str, Any]:
         findings = self.findings
+        stats = self.collector.image_stats()
         return {
             "found": sum(f.occurrences for f in findings),
             "unique": len(findings),
@@ -521,7 +612,13 @@ class ScanResult:
             "manual": sum(1 for f in findings if f.risk == RISK_HIGH),
             "pending": sum(1 for f in findings if f.verdict == "pending"),
             "confirmed": sum(1 for f in findings if f.verdict == "confirmed"),
-            "unchecked": sum(1 for item in self.unchecked if item.get("unchecked")),
+            "unchecked": stats["unchecked"],
+            "images_total": stats["total"],
+            "images_checked": stats["checked"],
+            "images_unchecked": stats["unchecked"],
+            "images_ocr_failed": stats["failed"],
+            "images_replaced": stats["replaced"],
+            "images_pending_replace": stats["pending_replace"],
         }
 
 
@@ -750,20 +847,62 @@ def _scan_revision_authors(archive: zipfile.ZipFile, collector: _Collector) -> N
                 )
 
 
+def _image_size(data: bytes) -> tuple[int, int]:
+    """尝试读取图片尺寸；无法解码返回 (0, 0)。"""
+
+    try:
+        import io
+
+        from PIL import Image
+
+        with Image.open(io.BytesIO(data)) as img:
+            return int(img.width or 0), int(img.height or 0)
+    except Exception:  # noqa: BLE001 - 解码失败不影响扫描
+        return 0, 0
+
+
+def _image_rel_id(archive: zipfile.ZipFile, media_name: str) -> tuple[str, str]:
+    """从 word/_rels/document.xml.rels 找指向该 media 的 rId 与 Target。"""
+
+    rels_name = "word/_rels/document.xml.rels"
+    if rels_name not in archive.namelist():
+        return "", ""
+    try:
+        root = ET.fromstring(archive.read(rels_name))
+    except ET.ParseError:
+        return "", ""
+    for rel in root:
+        target = (rel.get("Target") or "").replace("\\", "/").lstrip("./")
+        if not target.startswith("word/"):
+            candidate = f"word/{target}"
+        else:
+            candidate = target
+        if candidate == media_name:
+            return rel.get("Id") or "", rel.get("Target") or ""
+    return "", ""
+
+
 def _scan_images(
     archive: zipfile.ZipFile,
     collector: _Collector,
     compiled: list[tuple[Rule, re.Pattern[str]]],
     *,
     ocr: Callable[[bytes, str], str] | None,
+    image_replacements: dict[str, str] | None = None,
+    image_replacement_bytes: dict[str, bytes] | None = None,
 ) -> None:
     """扫描图片：文件名/描述/alt 线索判 Logo；OCR 识别文字（可选）。
 
-    OCR 不可用或失败时必须登记为 ``unchecked``（unchecked=True），绝不视为通过。
+    * OCR 不可用或失败 → 登记 ``unchecked``（绝不视为通过）；OCR 成功但无文字
+      属于「已检查」（ocr_status=no_text）。
+    * 图片内发现的身份文字必须人工替换图片后才能清除（无坐标则不做自动遮盖）。
+    * ``image_replacements``：``{part 或 media: 替换图片 SHA256}``；被替换的图片
+      不再按原图线索/原图 OCR 判定，若有替换字节则对替换后的内容做 OCR 复核。
     """
 
     names = archive.namelist()
-    # 图片 alt / descr 线索（drawing 的 docPr/@descr、@name、@title）
+    replacements = dict(image_replacements or {})
+    replacement_bytes = dict(image_replacement_bytes or {})
     alt_texts: dict[str, str] = {}
     for name in names:
         if not name.startswith("word/") or not name.endswith(".xml"):
@@ -785,16 +924,80 @@ def _scan_images(
     ]
     for name in images:
         base = Path(name).name
+        try:
+            data = archive.read(name)
+            digest = _sha256_bytes(data)
+        except KeyError:
+            continue
+        width, height = _image_size(data)
+        rel_id, rel_target = _image_rel_id(archive, name)
+        record: dict[str, Any] = {
+            "part": name,
+            "media": base,
+            "filename": base,
+            "sha256": digest,
+            "rel_id": rel_id,
+            "rel_target": rel_target,
+            "size": len(data),
+            "width": width,
+            "height": height,
+            "ocr_status": "unchecked",
+            "ocr_text": "",
+            "ocr_result": "",
+            "ocr_error": "",
+            "has_findings": False,
+        }
+        # 1) 人工已替换：按替换内容复核（有字节就 OCR），不再按原图线索判定。
+        replacement_sha = replacements.get(base) or replacements.get(name) or ""
+        if replacement_sha:
+            record["ocr_status"] = "replaced"
+            record["replacement_sha256"] = replacement_sha
+            replaced_data = replacement_bytes.get(base) or replacement_bytes.get(name)
+            if replaced_data is not None and ocr is not None:
+                try:
+                    replaced_text = ocr(replaced_data, name) or ""
+                except Exception:  # noqa: BLE001 - 替换图片 OCR 失败按未检查
+                    record["ocr_status"] = "failed"
+                    record["ocr_error"] = "替换图片 OCR 失败"
+                    collector.unchecked.append(
+                        {
+                            "kind": "image_ocr",
+                            "part": name,
+                            "reason": "替换图片 OCR 失败",
+                            "unchecked": True,
+                        }
+                    )
+                    collector.register_image(record)
+                    continue
+                record["ocr_text"] = replaced_text[:4000]
+                matches = (
+                    _find_matches(replaced_text, compiled) if replaced_text.strip() else []
+                )
+                if matches:
+                    record["has_findings"] = True
+                    record["ocr_status"] = "ok"
+                    record["ocr_result"] = "text_found"
+                    for match in matches:
+                        finding = collector.add_match(
+                            _TextContext(location=f"image_ocr:{base}", text=replaced_text),
+                            match,
+                            location=f"image_ocr:{base}",
+                        )
+                        finding.requires_image_replacement = True
+                        finding.risk = RISK_HIGH
+                        finding.image = record
+                else:
+                    record["ocr_status"] = "replaced"
+            collector.register_image(record)
+            continue
+        # 2) 原图 Logo 线索（仅未替换时）。
         logo_labels = [label for label in alt_texts if _LOGO_HINT_RE.search(label)]
         if _LOGO_HINT_RE.search(base) or logo_labels:
             label = logo_labels[0] if logo_labels else base
-            collector.add_meta_finding(
-                "logo",
-                label,
-                f"image:{base}",
-                {"kind": _META_KIND_ATTR, "part": name, "attribute": "image", "media": base},
-                rule_label="Logo 图片线索",
-            )
+            record["logo_hint"] = label
+            record["has_findings"] = True
+            collector.add_image_finding(record)
+        # 3) 原图 OCR（不可用 → unchecked）。
         if ocr is None:
             collector.unchecked.append(
                 {
@@ -804,10 +1007,13 @@ def _scan_images(
                     "unchecked": True,
                 }
             )
+            collector.register_image(record)
             continue
         try:
-            text = ocr(archive.read(name), name) or ""
+            text = ocr(data, name) or ""
         except Exception as exc:  # noqa: BLE001 - OCR 失败绝不视作通过
+            record["ocr_status"] = "failed"
+            record["ocr_error"] = f"OCR 失败：{type(exc).__name__}"
             collector.unchecked.append(
                 {
                     "kind": "image_ocr",
@@ -816,23 +1022,33 @@ def _scan_images(
                     "unchecked": True,
                 }
             )
+            collector.register_image(record)
             continue
+        record["ocr_text"] = text[:4000]
         if not text.strip():
-            collector.unchecked.append(
-                {
-                    "kind": "image_ocr",
-                    "part": name,
-                    "reason": "OCR 未识别到文字",
-                    "unchecked": True,
-                }
-            )
+            # OCR 正常执行但无文字：属于「已检查且通过」，不算未检查。
+            record["ocr_status"] = "no_text"
+            record["ocr_result"] = "no_text"
+            collector.register_image(record)
             continue
-        for match in _find_matches(text, compiled):
-            collector.add_match(
-                _TextContext(location=f"image_ocr:{base}", text=text),
-                match,
-                location=f"image_ocr:{base}",
-            )
+        record["ocr_status"] = "ok"
+        record["ocr_result"] = "text_found"
+        matches = _find_matches(text, compiled)
+        if matches:
+            record["has_findings"] = True
+            for match in matches:
+                finding = collector.add_match(
+                    _TextContext(location=f"image_ocr:{base}", text=text),
+                    match,
+                    location=f"image_ocr:{base}",
+                )
+                finding.requires_image_replacement = True
+                finding.risk = RISK_HIGH
+                finding.image = record
+                record["findings"] = sorted(
+                    set(record.get("findings") or []) | {finding.finding_id}
+                )
+        collector.register_image(record)
 
 
 def scan_docx(
@@ -840,6 +1056,8 @@ def scan_docx(
     *,
     custom_terms: list[CustomTerm] | list[str] | list[dict[str, Any]] | None = None,
     ocr: Callable[[bytes, str], str] | None = None,
+    image_replacements: dict[str, str] | None = None,
+    image_replacement_bytes: dict[str, bytes] | None = None,
 ) -> ScanResult:
     """扫描 DOCX 包，返回 ``ScanResult``（含发现列表与统计）。"""
 
@@ -865,7 +1083,14 @@ def scan_docx(
         _scan_app_properties(archive, collector, compiled)
         _scan_people(archive, collector)
         _scan_revision_authors(archive, collector)
-        _scan_images(archive, collector, compiled, ocr=ocr)
+        _scan_images(
+            archive,
+            collector,
+            compiled,
+            ocr=ocr,
+            image_replacements=image_replacements,
+            image_replacement_bytes=image_replacement_bytes,
+        )
     return ScanResult(collector)
 
 
@@ -1096,12 +1321,50 @@ def _serialize_xml(original: bytes, root: Any) -> bytes:
     return b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n' + body
 
 
+def _verify_image_relations(path: Path, replacements: dict[str, tuple[bytes, str]]) -> None:
+    """替换后校验：被替换的图片 part 存在且内容哈希匹配，关系文件仍指向它。"""
+
+    with zipfile.ZipFile(path, "r") as archive:
+        names = set(archive.namelist())
+        for part, (data, _by) in replacements.items():
+            if part not in names:
+                raise RuntimeError(f"替换图片后 DOCX 缺少媒体部件：{part}")
+            if _sha256_bytes(archive.read(part)) != _sha256_bytes(data):
+                raise RuntimeError(f"替换图片内容校验失败：{part}")
+        rels = "word/_rels/document.xml.rels"
+        if rels in names:
+            try:
+                root = ET.fromstring(archive.read(rels))
+            except ET.ParseError:
+                return
+            targets = {
+                f"word/{(rel.get('Target') or '').replace(chr(92), '/').lstrip('./')}"
+                for rel in root
+                if rel.get("Target")
+            }
+            for part in replacements:
+                if not part.startswith("word/media/"):
+                    continue
+                if part not in targets:
+                    # 允许 header/footer 等其他 part 的关系；只在 document.xml.rels 中找不到且
+                    # 没有其它 _rels 引用时才判失败。
+                    other = any(
+                        name.startswith("word/_rels/")
+                        and name.endswith(".rels")
+                        and Path(part).name in archive.read(name).decode("utf-8", errors="replace")
+                        for name in names
+                    )
+                    if not other:
+                        raise RuntimeError(f"替换图片后 DOCX 图片关系失效：{part}")
+
+
 def sanitize_docx(
     source_path: str | Path,
     output_path: str | Path,
     scan: ScanResult,
     *,
     custom_terms: list[CustomTerm] | list[str] | list[dict[str, Any]] | None = None,
+    image_replacements: dict[str, tuple[bytes, str]] | None = None,
 ) -> dict[str, Any]:
     """把扫描结果按人工确认结果写入新 DOCX 副本。
 
@@ -1115,7 +1378,23 @@ def sanitize_docx(
 
     normalized_terms = _normalize_terms(custom_terms)
     actions = _action_lookup(scan)
-    rewriting = any(action != ACTION_KEEP_FLAG for action in actions.values())
+    # 图片替换：{media 名或 part: (新图片字节, 操作人)}；仅当该 finding 已确认/替换时生效。
+    replacements: dict[str, tuple[bytes, str]] = {}
+    for key, value in (image_replacements or {}).items():
+        if isinstance(value, tuple) and len(value) == 2:
+            replacements[str(key)] = (value[0], str(value[1]))
+        else:  # pragma: no cover - defensive
+            continue
+    for finding in scan.findings:
+        if finding.image and finding.replacement_sha256:
+            media = str(finding.image.get("media") or "")
+            part = str(finding.image.get("part") or "")
+            for key in (media, part):
+                if key and key in replacements:
+                    data, _by = replacements[key]
+                    if _sha256_bytes(data) != finding.replacement_sha256:
+                        raise ValueError("替换图片内容哈希与记录不一致")
+    rewriting = any(action != ACTION_KEEP_FLAG for action in actions.values()) or bool(replacements)
     source = Path(source_path)
     target = Path(output_path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -1126,7 +1405,7 @@ def sanitize_docx(
         if not rewriting:
             shutil.copyfile(source, tmp_target)
         else:
-            with zipfile.ZipFile(source, "r") as archive:
+            with zipfile.ZipFile(source, "r") as archive:  # noqa: SIM117
                 infos = archive.infolist()
                 rewritten: dict[str, bytes] = {}
                 for name in archive.namelist():
@@ -1168,6 +1447,9 @@ def sanitize_docx(
                             rewritten[name] = _serialize_xml(raw, root)
                 with zipfile.ZipFile(tmp_target, "w", compression=zipfile.ZIP_DEFLATED) as out:
                     for info in infos:
+                        if info.filename in replacements and info.filename.startswith("word/media/"):
+                            out.writestr(info, replacements[info.filename][0])
+                            continue
                         data = rewritten.get(info.filename)
                         if data is None:
                             data = archive.read(info.filename)
@@ -1180,6 +1462,8 @@ def sanitize_docx(
         fatal = [i for i in issues if i.get("severity") == "error" and i.get("code") == "invalid_docx"]
         if fatal:
             raise RuntimeError("脱敏后的 DOCX 包校验失败：" + str(fatal[0].get("message")))
+        if replacements:
+            _verify_image_relations(tmp_target, replacements)
         os.replace(tmp_target, target)
     except BaseException:
         tmp_target.unlink(missing_ok=True)
@@ -1198,21 +1482,56 @@ def sanitize_docx(
                     "occurrences": finding.occurrences,
                 }
             )
-    return {"changed": len(changed_findings), "edited_findings": changed_findings}
+    replaced_images = [
+        {"part": part, "sha256": _sha256_bytes(data)}
+        for part, (data, _by) in sorted(replacements.items())
+    ]
+    return {
+        "changed": len(changed_findings),
+        "edited_findings": changed_findings,
+        "replaced_images": replaced_images,
+    }
 
 
 # --------------------------------------------------------------------------- #
 # 残差复扫 / 报告计数
 # --------------------------------------------------------------------------- #
+def rescan_docx(
+    path: str | Path,
+    *,
+    custom_terms: list[CustomTerm] | list[str] | list[dict[str, Any]] | None = None,
+    ocr: Callable[[bytes, str], str] | None = None,
+    image_replacements: dict[str, str] | None = None,
+    image_replacement_bytes: dict[str, bytes] | None = None,
+) -> ScanResult:
+    """对脱敏后的副本重新扫描，返回完整 ScanResult（含复扫 unchecked）。"""
+
+    return scan_docx(
+        path,
+        custom_terms=custom_terms,
+        ocr=ocr,
+        image_replacements=image_replacements,
+        image_replacement_bytes=image_replacement_bytes,
+    )
+
+
 def rescan_residual(
     path: str | Path,
     *,
     custom_terms: list[CustomTerm] | list[str] | list[dict[str, Any]] | None = None,
     ocr: Callable[[bytes, str], str] | None = None,
+    image_replacements: dict[str, str] | None = None,
+    image_replacement_bytes: dict[str, bytes] | None = None,
 ) -> list[dict[str, Any]]:
     """对脱敏后的副本重新扫描，返回仍命中的敏感项（残留风险）。"""
 
-    result = scan_docx(path, custom_terms=custom_terms, ocr=ocr)
+    result = rescan_docx(
+        path,
+        custom_terms=custom_terms,
+        ocr=ocr,
+        image_replacements=image_replacements,
+        image_replacement_bytes=image_replacement_bytes,
+    )
     return [finding.to_dict() for finding in result.findings]
 
 
@@ -1222,6 +1541,7 @@ __all__ = [
     "ScanResult",
     "assign_finding_id",
     "compile_rules",
+    "rescan_docx",
     "rescan_residual",
     "sanitize_docx",
     "scan_docx",

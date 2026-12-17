@@ -34,17 +34,34 @@ def build_scan_report(
         for item in findings
         if item["risk"] == RISK_HIGH and item["verdict"] != "confirmed"
     ]
-    passed = not high_pending and counts["pending"] == 0
+    # 通过判定不能只看发现数量：OCR 未检查/失败的图片、待替换的图片文本都必须阻断。
+    image_pending = [
+        item
+        for item in findings
+        if item.get("requires_image_replacement")
+        and not item.get("replacement_sha256")
+        and item.get("verdict") != "rejected"
+    ]
+    unchecked_images = int(counts.get("images_unchecked") or 0)
+    passed = (
+        not high_pending
+        and counts["pending"] == 0
+        and not image_pending
+        and unchecked_images == 0
+    )
     return {
         "rules_version": RULES_VERSION,
         "source_filename": source_filename,
         "source_sha256": source_sha256,
         "ocr_enabled": ocr_enabled,
+        "images": scan.images,
         "findings": findings,
         "counts": counts,
         "unchecked": scan.unchecked,
         "issues": scan.issues,
         "high_risk_unconfirmed": len(high_pending),
+        "image_pending": len(image_pending),
+        "unchecked_images": unchecked_images,
         "passed": passed,
     }
 
@@ -66,9 +83,26 @@ def build_apply_report(
     validation: dict[str, Any],
     sanitized_sha256: str,
     rules_version: str = RULES_VERSION,
+    images: list[dict[str, Any]] | None = None,
+    unchecked: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """生成执行清洗后的最终报告（含残差复扫与格式校验）。"""
 
+    unchecked = list(unchecked or [])
+    images = list(images or [])
+    images_replaced = [item for item in images if item.get("replacement_sha256")]
+    images_unchecked = [
+        item
+        for item in unchecked
+        if item.get("kind") == "image_ocr" and item.get("unchecked")
+    ]
+    image_pending = [
+        item
+        for item in findings
+        if item.get("requires_image_replacement")
+        and not item.get("replacement_sha256")
+        and item.get("verdict") != "rejected"
+    ]
     counts = {
         "found": sum(int(item.get("occurrences") or 1) for item in findings),
         "unique": len(findings),
@@ -76,14 +110,27 @@ def build_apply_report(
         "deleted": sum(1 for item in findings if item.get("applied_action") == "delete"),
         "kept": sum(1 for item in findings if item.get("applied_action") == "keep_flag"),
         "residual": len(residual),
-        "unchecked": sum(1 for item in residual if item.get("requires_confirmation")),
+        "unchecked": len(images_unchecked),
+        "images_total": len(images),
+        "images_checked": len(images) - len(images_unchecked),
+        "images_unchecked": len(images_unchecked),
+        "images_replaced": len(images_replaced),
+        "images_pending_replace": len(image_pending),
     }
     high_unconfirmed = [
         item
         for item in findings
         if item.get("risk") == RISK_HIGH and item.get("applied_action") == ACTION_KEEP_FLAG
     ]
-    passed = bool(validation.get("valid")) and not residual and not high_unconfirmed
+    # 通过条件：格式校验通过 + 无残留 + 无未确认高风险 + 无待替换图片 + 无 OCR 未检查。
+    passed = (
+        bool(validation.get("valid"))
+        and not residual
+        and not high_unconfirmed
+        and not image_pending
+        and not images_unchecked
+        and bool(sanitized_sha256)
+    )
     return {
         "rules_version": rules_version,
         "job": job,
@@ -93,6 +140,10 @@ def build_apply_report(
         "validation": validation,
         "sanitized_sha256": sanitized_sha256,
         "high_risk_unconfirmed": len(high_unconfirmed),
+        "images": images,
+        "unchecked": unchecked,
+        "image_pending": len(image_pending),
+        "images_unchecked": len(images_unchecked),
         "passed": passed,
     }
 
@@ -124,7 +175,12 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"- 发现：{counts.get('found', 0)} 处（去重 {counts.get('unique', 0)} 条）",
         f"- 自动处置：替换 {counts.get('replaced', 0)} 条，删除 {counts.get('deleted', 0)} 条",
         f"- 保留待人工：{counts.get('kept', 0)} 条",
-        f"- OCR 未检查图片：{counts.get('unchecked', 0)} 张",
+        (
+            f"- 图片：共 {counts.get('images_total', 0)} 张，"
+            f"已检查 {counts.get('images_checked', 0)} 张，"
+            f"未检查 {counts.get('images_unchecked', 0)} 张，"
+            f"人工替换 {counts.get('images_replaced', 0)} 张"
+        ),
         "",
         "## 发现明细",
         "",

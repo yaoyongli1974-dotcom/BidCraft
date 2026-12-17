@@ -2,10 +2,13 @@ import { useEffect, useRef, useState } from 'react'
 import { FileCheck2, ShieldCheck, Upload } from 'lucide-react'
 import {
   applyAnonymization,
+  cancelAnonymization,
   confirmAnonymization,
   exportAnonymizationReport,
   getAnonymizationJob,
+  isAsyncAck,
   listAnonymizationJobs,
+  replaceAnonymizationImage,
   uploadAnonymizationScan,
 } from '../api/anonymization'
 import { downloadBlob } from '../api/generation'
@@ -14,7 +17,7 @@ import { Button } from './Button'
 import { EmptyState } from './Feedback'
 import { messageOf } from '../lib/http'
 import { useToast } from '../context/useToast'
-import type { AnonymizationFinding, AnonymizationJob } from '../lib/types'
+import type { AnonymizationFinding, AnonymizationImage, AnonymizationJob } from '../lib/types'
 
 const RISK_TONE: Record<string, 'danger' | 'warn' | 'info' | 'neutral'> = {
   high: 'danger',
@@ -53,7 +56,38 @@ export function AnonymizationPanel({
   const [loading, setLoading] = useState(false)
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
   const fileRef = useRef<HTMLInputElement>(null)
+  const imageRefs = useRef<Record<string, HTMLInputElement | null>>({})
+  const pollTimer = useRef<number | null>(null)
+
+  const running = current?.status === 'queued' || current?.status === 'scanning' || current?.status === 'applying'
+
+  useEffect(() => {
+    if (!running || !current?.id) return
+    let cancelled = false
+    const tick = async () => {
+      try {
+        const fresh = await getAnonymizationJob(projectRef, current.id)
+        if (cancelled) return
+        setCurrent(fresh)
+        if (fresh.status !== 'queued' && fresh.status !== 'scanning' && fresh.status !== 'applying') {
+          await refresh(fresh.id, true)
+        }
+      } catch {
+        // 轮询失败保持当前状态，下次重试
+      }
+    }
+    pollTimer.current = window.setInterval(() => void tick(), 1500)
+    return () => {
+      cancelled = true
+      if (pollTimer.current) {
+        window.clearInterval(pollTimer.current)
+        pollTimer.current = null
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [running, current?.id, projectRef])
 
   async function refresh(selectId?: string, silent = false) {
     setLoading(true)
@@ -84,11 +118,19 @@ export function AnonymizationPanel({
     if (!file || !canWrite) return
     setBusy('scan')
     setError('')
+    setNotice('')
     try {
-      const job = await uploadAnonymizationScan(projectRef, file)
-      setCurrent(job)
-      toast.success('暗标扫描完成', `发现 ${job.findings?.length || 0} 项待处理`)
-      await refresh(job.id)
+      const result = await uploadAnonymizationScan(projectRef, file)
+      if (isAsyncAck(result)) {
+        setNotice('大文件已进入后台扫描队列，页面会自动刷新进度（可关闭页面稍后回来查看）。')
+        const queued = await getAnonymizationJob(projectRef, result.anonymization_job_id)
+        setCurrent(queued)
+        toast.success('已提交后台暗标扫描')
+      } else {
+        setCurrent(result)
+        toast.success('暗标扫描完成', `发现 ${result.findings?.length || 0} 项待处理`)
+        await refresh(result.id)
+      }
     } catch (err) {
       setError(messageOf(err))
       toast.error('暗标扫描失败', messageOf(err))
@@ -120,14 +162,52 @@ export function AnonymizationPanel({
   async function handleApply() {
     if (!current || !canWrite) return
     setBusy('apply')
+    setNotice('')
     try {
-      const job = await applyAnonymization(projectRef, current.id)
-      setCurrent(job)
-      if (job.passed) toast.success('已生成脱敏副本并通过二次扫描')
-      else toast.warning('已生成副本，但二次扫描仍有待处理项')
-      await refresh(job.id)
+      const result = await applyAnonymization(projectRef, current.id)
+      if (isAsyncAck(result)) {
+        setNotice('大文件脱敏已进入后台队列，完成后页面会自动刷新。')
+        setCurrent(await getAnonymizationJob(projectRef, current.id))
+        toast.success('已提交后台脱敏任务')
+      } else {
+        setCurrent(result)
+        if (result.passed) toast.success('已生成脱敏副本并通过二次扫描')
+        else toast.warning('已生成副本，但二次扫描仍有待处理项/未检查图片')
+        await refresh(result.id)
+      }
     } catch (err) {
       toast.error('生成脱敏副本失败', messageOf(err))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  async function handleCancel() {
+    if (!current || !canWrite) return
+    setBusy('cancel')
+    try {
+      await cancelAnonymization(projectRef, current.id)
+      toast.success('任务已取消')
+      setCurrent(await getAnonymizationJob(projectRef, current.id))
+    } catch (err) {
+      toast.error('取消失败', messageOf(err))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  async function handleReplaceImage(image: AnonymizationImage, file: File | undefined) {
+    if (!current || !canWrite || !file) return
+    const key = image.part || image.media || 'image'
+    setBusy(`image:${key}`)
+    try {
+      const updated = await replaceAnonymizationImage(projectRef, current.id, file, {
+        part: image.part,
+      })
+      setCurrent(updated)
+      toast.success('替换图片已登记', '生成脱敏副本时将写入脱敏后的 DOCX')
+    } catch (err) {
+      toast.error('替换图片失败', messageOf(err))
     } finally {
       setBusy(null)
     }
@@ -257,6 +337,82 @@ export function AnonymizationPanel({
               })}
             </ul>
           )}
+          {notice && <p className="subtle">{notice}</p>}
+          {(current.images || []).length > 0 && (
+            <div className="anon-images">
+              <h4>
+                图片检查（共 {current.images?.length} 张
+                {typeof counts.images_unchecked === 'number'
+                  ? `，未检查 ${counts.images_unchecked}`
+                  : ''}
+                {typeof counts.images_replaced === 'number'
+                  ? `，已替换 ${counts.images_replaced}`
+                  : ''}）
+              </h4>
+              <ul>
+                {(current.images || []).map((image) => {
+                  const key = image.part || image.media || 'image'
+                  const replaced = Boolean(image.replacement_sha256)
+                  const needsReplace =
+                    image.has_findings ||
+                    image.ocr_status === 'failed' ||
+                    image.ocr_status === 'unchecked'
+                  return (
+                    <li key={key}>
+                      <span className="mono">{image.media || image.part}</span>
+                      <Badge
+                        tone={
+                          replaced
+                            ? 'success'
+                            : image.ocr_status === 'failed' || image.ocr_status === 'unchecked'
+                              ? 'warn'
+                              : 'info'
+                        }
+                      >
+                        {replaced
+                          ? '已人工替换'
+                          : image.ocr_status === 'failed'
+                            ? 'OCR 失败（未检查）'
+                            : image.ocr_status === 'unchecked'
+                              ? '未检查'
+                              : image.ocr_status === 'no_text'
+                                ? '已检查（无文字）'
+                                : image.ocr_status || '未检查'}
+                      </Badge>
+                      {image.ocr_text && <span className="subtle"> · {image.ocr_text.slice(0, 40)}</span>}
+                      {replaced && (
+                        <span className="subtle mono">
+                          {' '}· 替换 SHA256 {image.replacement_sha256?.slice(0, 12)}…
+                        </span>
+                      )}
+                      {canWrite && needsReplace && current.status !== 'applied' && (
+                        <>
+                          <input
+                            ref={(node) => {
+                              imageRefs.current[key] = node
+                            }}
+                            type="file"
+                            accept="image/png,image/jpeg,image/gif,image/bmp,image/webp"
+                            aria-label={`上传替换图片 ${key}`}
+                            style={{ display: 'none' }}
+                            onChange={(event) => void handleReplaceImage(image, event.target.files?.[0])}
+                          />
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            loading={busy === `image:${key}`}
+                            onClick={() => imageRefs.current[key]?.click()}
+                          >
+                            上传替换图片
+                          </Button>
+                        </>
+                      )}
+                    </li>
+                  )
+                })}
+              </ul>
+            </div>
+          )}
           {current.residual?.length > 0 && (
             <div className="inline-error">
               二次扫描仍发现 {current.residual.length} 处残留，请复核后再交付。
@@ -274,11 +430,37 @@ export function AnonymizationPanel({
                 variant="primary"
                 size="sm"
                 loading={busy === 'apply'}
-                disabled={pendingHigh > 0}
-                title={pendingHigh > 0 ? '仍有高风险项未人工确认，不能生成正式副本' : undefined}
+                disabled={
+                  pendingHigh > 0 ||
+                  (current.images || []).some(
+                    (image) =>
+                      image.has_findings &&
+                      !image.replacement_sha256 &&
+                      image.ocr_status !== 'rejected',
+                  )
+                }
+                title={
+                  pendingHigh > 0
+                    ? '仍有高风险项未人工确认，不能生成正式副本'
+                    : (current.images || []).some(
+                        (image) => image.has_findings && !image.replacement_sha256,
+                      )
+                      ? '图片内身份信息/Logo 必须先上传替换图片'
+                      : undefined
+                }
                 onClick={() => void handleApply()}
               >
                 生成脱敏副本并二次扫描
+              </Button>
+            )}
+            {canWrite && running && (
+              <Button
+                size="sm"
+                variant="ghost"
+                loading={busy === 'cancel'}
+                onClick={() => void handleCancel()}
+              >
+                取消任务
               </Button>
             )}
             <Button size="sm" variant="ghost" onClick={() => void handleDownload()}>

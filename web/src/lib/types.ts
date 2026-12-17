@@ -2826,6 +2826,29 @@ export interface AnonymizationFinding {
   unchecked?: boolean
 }
 
+export interface AnonymizationImage {
+  part: string
+  media?: string
+  filename?: string
+  sha256?: string
+  rel_id?: string
+  rel_target?: string
+  size?: number
+  width?: number
+  height?: number
+  ocr_status?: string
+  ocr_text?: string
+  ocr_error?: string
+  ocr_result?: string
+  has_findings?: boolean
+  logo_hint?: string
+  replacement_sha256?: string
+  replacement_filename?: string
+  replacement_stored_name?: string
+  replaced_by?: string
+  replaced_at?: string | null
+}
+
 export interface AnonymizationJob {
   id: string
   project_id: string
@@ -2833,6 +2856,7 @@ export interface AnonymizationJob {
   message: string
   source_filename: string
   source_sha256: string
+  images?: AnonymizationImage[]
   sanitized_filename?: string
   sanitized_sha256?: string
   counts: Record<string, number>

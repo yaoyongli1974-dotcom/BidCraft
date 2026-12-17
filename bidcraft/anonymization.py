@@ -14,13 +14,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import shutil
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from . import clock
@@ -182,11 +183,22 @@ def resolve_source(
 
 
 def _ocr_runner():
-    """构造图片 OCR 回调；OCR 不可用时返回 None（报 unchecked，绝不通过）。"""
+    """构造图片 OCR 回调；OCR 不可用时返回 None（报 unchecked，绝不通过）。
+
+    扫描与脱敏后复扫必须使用同一份 OCR 能力：统一由本函数构造，不各自
+    决定是否启用 OCR。
+    """
 
     try:
         from .parsing.ocr import ocr_image, probe_image_ocr
     except Exception:  # noqa: BLE001 - 可选依赖缺失时报 unchecked
+        return None
+
+    try:
+        probe = probe_image_ocr()
+    except Exception:  # noqa: BLE001 - 探测失败同样按不可用处理
+        return None
+    if not probe.available:
         return None
 
     def run(data: bytes, name: str) -> str:
@@ -196,12 +208,93 @@ def _ocr_runner():
         with tempfile.TemporaryDirectory(prefix="bidcraft-anon-ocr-") as tmp:
             image = Path(tmp) / f"img{suffix}"
             image.write_bytes(data)
-            return ocr_image(image)
+            try:
+                return ocr_image(image, probe=probe)
+            except Exception as exc:  # noqa: BLE001 - 单图失败登记 unchecked
+                raise RuntimeError(str(exc)) from exc
 
-    probe = probe_image_ocr()
-    if not probe.available:
-        return None
     return run
+
+
+#: 人工替换图片允许的扩展名与大小上限。
+IMAGE_REPLACEMENT_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp"})
+MAX_IMAGE_REPLACEMENT_BYTES = 5 * 1024 * 1024
+
+
+def validate_replacement_image(filename: str, data: bytes) -> dict[str, Any]:
+    """校验人工上传的替换图片：扩展名白名单 + 大小 + 真实格式可解码。"""
+
+    suffix = Path(str(filename or "")).suffix.lower()
+    if suffix not in IMAGE_REPLACEMENT_SUFFIXES:
+        raise AnonymizationError(400, "替换图片仅支持 PNG/JPG/GIF/BMP/WEBP 格式")
+    if not data:
+        raise AnonymizationError(400, "替换图片不能为空")
+    if len(data) > MAX_IMAGE_REPLACEMENT_BYTES:
+        raise AnonymizationError(413, "替换图片不能超过 5MB")
+    # 禁止可执行文件伪装图片
+    head = data[:16]
+    if head.startswith((b"MZ", b"\x7fELF", b"#!")) or b"<script" in data[:512].lower():
+        raise AnonymizationError(400, "替换文件不是有效图片")
+    try:
+        from PIL import Image
+    except Exception:  # noqa: BLE001 - Pillow 是基础依赖
+        raise AnonymizationError(500, "图片校验组件不可用") from None
+    import io
+
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            image.verify()
+    except Exception as exc:  # noqa: BLE001 - 解码失败拒绝
+        raise AnonymizationError(400, "替换文件不是可正常解码的图片") from exc
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            fmt = (image.format or "").lower()
+            width, height = int(image.width or 0), int(image.height or 0)
+    except Exception as exc:  # noqa: BLE001
+        raise AnonymizationError(400, "替换文件不是可正常解码的图片") from exc
+    if not fmt or width <= 0 or height <= 0:
+        raise AnonymizationError(400, "替换文件不是可正常解码的图片")
+    return {
+        "format": fmt,
+        "width": width,
+        "height": height,
+        "size": len(data),
+        "sha256": anonymize._sha256_bytes(data),
+    }
+
+
+def _image_media_map(path: str | Path) -> dict[str, dict[str, Any]]:
+    """读取 DOCX 中的图片记录（part/media/sha256/rel_id/尺寸）。"""
+
+    import zipfile
+
+    records: dict[str, dict[str, Any]] = {}
+    try:
+        with zipfile.ZipFile(path, "r") as archive:
+            for name in archive.namelist():
+                if not name.startswith("word/media/"):
+                    continue
+                if Path(name).suffix.lower() not in anonymize._IMAGE_SUFFIXES:
+                    continue
+                try:
+                    data = archive.read(name)
+                except KeyError:
+                    continue
+                rel_id, rel_target = anonymize._image_rel_id(archive, name)
+                width, height = anonymize._image_size(data)
+                records[name] = {
+                    "part": name,
+                    "media": Path(name).name,
+                    "sha256": anonymize._sha256_bytes(data),
+                    "rel_id": rel_id,
+                    "rel_target": rel_target,
+                    "width": width,
+                    "height": height,
+                    "size": len(data),
+                }
+    except Exception:  # noqa: BLE001 - 损坏包交由扫描阶段报错
+        return records
+    return records
 
 
 def run_scan(
@@ -218,6 +311,7 @@ def run_scan(
     job.status = "scanning"
     job.message = "正在扫描文档…"
     db.flush()
+    media = _image_media_map(job.source_stored_path)
     try:
         scan = scan_docx(job.source_stored_path, custom_terms=terms, ocr=_ocr_runner())
     except Exception as exc:  # noqa: BLE001 - 扫描失败落 failed 状态
@@ -231,6 +325,18 @@ def run_scan(
     db.query(AnonymizationFinding).filter(AnonymizationFinding.job_id == job.id).delete()
     snapshots: list[dict[str, Any]] = []
     for finding in scan.findings:
+        if finding.image and finding.image.get("part") in media:
+            info = media[finding.image.get("part") or ""]
+            finding.image.update(
+                {
+                    "sha256": info.get("sha256") or finding.image.get("sha256") or "",
+                    "rel_id": info.get("rel_id") or finding.image.get("rel_id") or "",
+                    "rel_target": info.get("rel_target") or "",
+                    "width": info.get("width") or finding.image.get("width") or 0,
+                    "height": info.get("height") or finding.image.get("height") or 0,
+                    "size": info.get("size") or finding.image.get("size") or 0,
+                }
+            )
         row = AnonymizationFinding(
             job_id=job.id,
             project_id=job.project_id,
@@ -254,7 +360,14 @@ def run_scan(
     job.counts = counts
     job.unchecked = scan.unchecked
     job.status = "scanned"
+    job.passed = False
     job.message = _scan_message(counts)
+    job.report = anonymize_report.build_scan_report(
+        scan,
+        source_filename=job.source_filename or "",
+        source_sha256=job.source_sha256 or "",
+        ocr_enabled=_ocr_runner() is not None,
+    )
     db.flush()
     return job
 
@@ -269,6 +382,10 @@ def _scan_message(counts: dict[str, Any]) -> str:
     return message
 
 
+#: 占用项目的暗标流水线状态（applied/failed/cancelled 之前都占用）。
+ACTIVE_STATUSES = ("queued", "scanning", "scanned", "confirming", "applying")
+
+
 def active_job(db: Session, project_id: str) -> AnonymizationJob | None:
     """同项目进行中的任务（并发扫描拒绝依据）。"""
 
@@ -278,10 +395,34 @@ def active_job(db: Session, project_id: str) -> AnonymizationJob | None:
             AnonymizationJob.project_id == project_id,
             # applied 之前的所有「未终态」状态都占用项目：同一项目同时只允许
             # 一条脱敏流水线，避免两个任务同时改同一份副本目录。
-            AnonymizationJob.status.in_(["queued", "scanning", "scanned", "confirming"]),
+            AnonymizationJob.status.in_(list(ACTIVE_STATUSES)),
         )
         .order_by(AnonymizationJob.created_at.desc())
     )
+
+
+def claim_scan_slot(db: Session, project_id: str) -> None:
+    """原子占用项目暗标流水线槽位（并发扫描/apply 竞争的唯一入口）。
+
+    SQLite 写事务串行、PostgreSQL 用事务级咨询锁（按 project_id 分键）覆盖
+    「检查 active + 插入新行」，杜绝两个请求同时通过 active_job 检查。
+    """
+
+    from . import jobqueue
+
+    if db.get_bind().dialect.name == "postgresql":
+        from sqlalchemy import text
+
+        key = int.from_bytes(
+            hashlib.sha256(f"anonymize:{project_id}".encode()).digest()[:8], "big", signed=True
+        )
+        db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": key})
+    _ = jobqueue
+    running = active_job(db, project_id)
+    if running is not None:
+        raise AnonymizationError(
+            409, f"已有脱敏任务在进行中（{running.id[:8]}），请先完成或等待其结束"
+        )
 
 
 def load_job(db: Session, project_id: str, job_id: str) -> AnonymizationJob:
@@ -384,6 +525,7 @@ def _mark_failed_in_new_txn(job_id: str, message: str) -> None:
             if failed is not None and failed.status not in {"applied", "cancelled"}:
                 failed.status = "failed"
                 failed.message = message
+                failed.passed = False
     except Exception:  # noqa: BLE001 - 状态落库失败不掩盖原始异常
         logger.warning("脱敏失败状态落库失败 job=%s", job_id, exc_info=True)
 
@@ -394,6 +536,214 @@ def _high_risk_unconfirmed(job: AnonymizationJob) -> list[dict[str, Any]]:
         for item in (job.findings or [])
         if item.get("risk") == RISK_HIGH and item.get("verdict") != "confirmed"
     ]
+
+
+def _job_images(job: AnonymizationJob) -> list[dict[str, Any]]:
+    """从 job.findings / job.report 提取图片级处理记录（含人工替换信息）。"""
+
+    records: dict[str, dict[str, Any]] = {}
+    report_images = (job.report or {}).get("images") or []
+    for item in report_images:
+        if isinstance(item, dict) and item.get("part"):
+            records[str(item["part"])] = dict(item)
+    for item in job.findings or []:
+        image = item.get("image") if isinstance(item, dict) else None
+        if not isinstance(image, dict) or not image.get("part"):
+            continue
+        record = records.setdefault(str(image["part"]), dict(image))
+        record.setdefault("ocr_status", image.get("ocr_status") or "unchecked")
+        record.setdefault("ocr_text", image.get("ocr_text") or "")
+        record.setdefault("sha256", image.get("sha256") or "")
+        if item.get("replacement_sha256"):
+            record["replacement_sha256"] = item["replacement_sha256"]
+            record["replaced_by"] = item.get("replaced_by") or ""
+            record["replaced_at"] = item.get("replaced_at") or ""
+            record["has_findings"] = True
+        elif item.get("requires_image_replacement"):
+            record["has_findings"] = True
+            record.setdefault("pending_replace", True)
+    return list(records.values())
+
+
+def _replacement_bytes(job: AnonymizationJob) -> dict[str, tuple[bytes, str]]:
+    """读取人工替换图片的字节（按 job 目录 saved 文件）；缺失则报错。"""
+
+    result: dict[str, tuple[bytes, str]] = {}
+    for record in _job_images(job):
+        replacement = record.get("replacement_sha256")
+        if not replacement:
+            continue
+        stored = record.get("replacement_stored_name") or ""
+        if not stored:
+            continue
+        root = (settings.project_dir(job.project_id) / "anonymized" / job.id / "replacements").resolve()
+        path = (root / Path(stored).name).resolve()
+        if root not in path.parents or not path.is_file():
+            raise AnonymizationError(409, "替换图片文件已丢失，请重新上传替换图片")
+        data = path.read_bytes()
+        if anonymize._sha256_bytes(data) != replacement:
+            raise AnonymizationError(409, "替换图片内容与记录不一致，请重新上传")
+        result[str(record.get("part") or "")] = (data, str(record.get("replaced_by") or "system"))
+        media = str(record.get("media") or "")
+        if media:
+            result[media] = (data, str(record.get("replaced_by") or "system"))
+    return result
+
+
+def replace_image(
+    db: Session,
+    job: AnonymizationJob,
+    project: Project,
+    *,
+    finding_id: str = "",
+    part: str = "",
+    filename: str,
+    data: bytes,
+    actor: str = "",
+) -> AnonymizationJob:
+    """人工上传替换图片（图片内文字/Logo 脱敏的唯一可靠路径）。
+
+    校验通过后把替换图片保存到 job 目录并在 findings 快照中登记
+    replacement_sha256 / replaced_by / replaced_at；原文件与 DOCX 本身不改，
+    仅在 apply 时写入脱敏副本。
+    """
+
+    if job.status not in {"scanned", "confirming"}:
+        raise AnonymizationError(409, "当前状态不允许替换图片，请先完成扫描")
+    validated = validate_replacement_image(filename, data)
+    snapshots = [dict(item) if isinstance(item, dict) else item for item in (job.findings or [])]
+    target_index = -1
+    for index, item in enumerate(snapshots):
+        if not isinstance(item, dict):
+            continue
+        image = item.get("image") if isinstance(item.get("image"), dict) else {}
+        if finding_id and str(item.get("id") or "") == finding_id:
+            target_index = index
+            break
+        if (
+            part
+            and (image.get("part") == part or image.get("media") == part)
+            and (item.get("requires_image_replacement") or image)
+        ):
+            target_index = index
+            break
+    if target_index < 0:
+        raise AnonymizationError(404, "图片发现不存在")
+    item = snapshots[target_index]
+    image = dict(item.get("image") or {})
+    image_part = str(image.get("part") or part or "")
+    if not image_part:
+        raise AnonymizationError(400, "缺少图片部件信息")
+    stored_name = f"{job.id[:8]}-{anonymize.assign_finding_id('replacement', image_part)}-{validated['sha256'][:12]}{Path(filename).suffix.lower()}"
+    directory = settings.project_dir(job.project_id) / "anonymized" / job.id / "replacements"
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / Path(stored_name).name
+    tmp = directory / ("." + Path(stored_name).name + ".tmp")
+    try:
+        tmp.write_bytes(data)
+        import os as _os
+
+        _os.replace(tmp, target)
+    finally:
+        tmp.unlink(missing_ok=True)
+    replaced_at = _utcnow()
+    actor_name = actor or "system"
+    image.update(
+        {
+            "replacement_sha256": validated["sha256"],
+            "replacement_format": validated["format"],
+            "replacement_width": validated["width"],
+            "replacement_height": validated["height"],
+            "replacement_size": validated["size"],
+            "replacement_filename": Path(str(filename or "image.png")).name,
+            "replacement_stored_name": stored_name,
+            "replaced_by": actor_name,
+            "replaced_at": clock.iso_beijing(replaced_at),
+        }
+    )
+    item["image"] = image
+    item["requires_image_replacement"] = True
+    item["replacement_sha256"] = validated["sha256"]
+    item["replaced_by"] = actor_name
+    item["replaced_at"] = clock.iso_beijing(replaced_at)
+    item["replacement"] = {
+        "filename": image["replacement_filename"],
+        "format": validated["format"],
+        "width": validated["width"],
+        "height": validated["height"],
+        "size": validated["size"],
+        "sha256": validated["sha256"],
+        "stored_name": stored_name,
+        "replaced_by": actor_name,
+        "replaced_at": clock.iso_beijing(replaced_at),
+    }
+    # 图片内全部文字发现的同一图片都要同步替换信息；按 image.part 匹配。
+    for other in snapshots:
+        if not isinstance(other, dict):
+            continue
+        other_image = other.get("image")
+        if not isinstance(other_image, dict):
+            continue
+        if other_image.get("part") == image_part and other is not item:
+            other_image = dict(other_image)
+            other_image.update(
+                {
+                    "replacement_sha256": validated["sha256"],
+                    "replacement_stored_name": stored_name,
+                    "replaced_by": actor_name,
+                    "replaced_at": clock.iso_beijing(replaced_at),
+                }
+            )
+            other["image"] = other_image
+            other["replacement_sha256"] = validated["sha256"]
+            other["replaced_by"] = actor_name
+            other["replaced_at"] = clock.iso_beijing(replaced_at)
+            other["replacement"] = item["replacement"]
+    job.findings = snapshots
+    # 同步 report.images 快照
+    report = dict(job.report or {})
+    images = [dict(row) for row in (report.get("images") or []) if isinstance(row, dict)]
+    for row in images:
+        if row.get("part") == image_part or row.get("media") == image.get("media"):
+            row.update(
+                {
+                    "replacement_sha256": validated["sha256"],
+                    "replacement_stored_name": stored_name,
+                    "replaced_by": actor_name,
+                    "replaced_at": clock.iso_beijing(replaced_at),
+                    "has_findings": True,
+                }
+            )
+    report["images"] = images
+    job.report = report
+    counts = dict(job.counts or {})
+    counts["images_replaced"] = sum(1 for row in images if row.get("replacement_sha256"))
+    counts["images_pending_replace"] = sum(
+        1
+        for row in images
+        if row.get("has_findings")
+        and not row.get("replacement_sha256")
+        and row.get("ocr_status") in {"ok", "text_found"}
+    )
+    job.counts = counts
+    job.status = "confirming"
+    job.message = f"已替换图片（{image.get('media') or image_part}）"
+    db.flush()
+    return job
+
+
+def _image_replacements_for_rescan(job: AnonymizationJob) -> dict[str, str]:
+    """复扫时告知 scan：哪些图片已被人工替换（按 media 名与 part）。"""
+
+    result: dict[str, str] = {}
+    for record in _job_images(job):
+        sha = record.get("replacement_sha256")
+        if not sha:
+            continue
+        for key in (record.get("media"), record.get("part")):
+            if key:
+                result[str(key)] = str(sha)
+    return result
 
 
 def apply_sanitization(
@@ -407,20 +757,49 @@ def apply_sanitization(
 
     if job.status not in {"scanned", "confirming"}:
         raise AnonymizationError(409, "当前状态不允许执行脱敏，请先完成扫描")
+    # 原子抢占 apply 状态：并发两个 apply 只有一个能把 scanned/confirming 改成
+    # applying（条件 UPDATE 行数=1），另一个得到 409，不会写同一份副本目录。
+    claimed = db.execute(
+        update(AnonymizationJob)
+        .where(
+            AnonymizationJob.id == job.id,
+            AnonymizationJob.status.in_(["scanned", "confirming"]),
+        )
+        .values(status="applying")
+    )
+    if claimed.rowcount != 1:
+        raise AnonymizationError(409, "脱敏任务正在执行或已完成，请勿重复提交")
+    job.status = "applying"
+    # 先把占位状态提交到数据库（短事务），这样成功/失败都能在独立事务落终态，
+    # 且长耗时的 DOCX 清洗期间不持有项目写锁（SQLite 单写者）。
+    db.commit()
     terms = normalize_custom_terms(job.custom_terms)
-    # 重建 ScanResult：从落库 findings 恢复 verdict/action
-    scan = scan_docx(job.source_stored_path, custom_terms=terms)
+    ocr = _ocr_runner()
+    replacements_for_rescan = _image_replacements_for_rescan(job)
+    # 重建 ScanResult：与扫描阶段使用同一 OCR 能力与规则，并带上人工替换标记。
+    scan = scan_docx(
+        job.source_stored_path,
+        custom_terms=terms,
+        ocr=ocr,
+        image_replacements=replacements_for_rescan,
+    )
     rows = {
         row.finding_id: row
         for row in db.scalars(
             select(AnonymizationFinding).where(AnonymizationFinding.job_id == job.id)
         )
     }
+    stored_snapshot = {
+        str(item.get("id") or ""): item
+        for item in (job.findings or [])
+        if isinstance(item, dict) and item.get("id")
+    }
     finding_map: dict[tuple[str, str], Finding] = {
         (f.category, f.matched_text): f for f in scan.findings
     }
     for finding in finding_map.values():
         row = rows.get(finding.finding_id)
+        snapshot = stored_snapshot.get(finding.finding_id) or {}
         if row is not None:
             finding.verdict = row.verdict
             finding.action = row.action if row.verdict == "confirmed" else finding.action
@@ -428,18 +807,63 @@ def apply_sanitization(
                 finding.action = ACTION_KEEP_FLAG
         else:
             finding.verdict = "pending"
+        # 人工图片替换信息：回填到重建的 Finding（复扫已跳过被替换图片，但
+        # 原始 finding 仍需记录替换证据，保证报告/判定可追溯）。
+        if snapshot.get("requires_image_replacement"):
+            finding.requires_image_replacement = True
+            if finding.image is None and isinstance(snapshot.get("image"), dict):
+                finding.image = dict(snapshot["image"])
+            replacement_sha = str(snapshot.get("replacement_sha256") or "")
+            if replacement_sha and finding.image is not None:
+                image_part = str(finding.image.get("part") or "")
+                if image_part and (image_part in replacements_for_rescan or finding.image.get("media") in replacements_for_rescan):
+                    finding.replacement_sha256 = replacement_sha
+                    finding.replaced_by = str(snapshot.get("replaced_by") or "")
+                    finding.replaced_at = str(snapshot.get("replaced_at") or "")
+                    # 已在原始扫描中确认过的发现仍保留 verdict
+                    finding.verdict = snapshot.get("verdict") or finding.verdict
+                    finding.action = snapshot.get("action") or finding.action
 
     output_dir = settings.project_dir(job.project_id) / "anonymized" / job.id
     output_dir.mkdir(parents=True, exist_ok=True)
     stem = Path(job.source_filename or "document").stem or "document"
     output_path = output_dir / f"{stem}-脱敏.docx"
     try:
-        sanitize_docx(job.source_stored_path, output_path, scan, custom_terms=terms)
+        replacement_payload = _replacement_bytes(job)
+        sanitize_docx(
+            job.source_stored_path,
+            output_path,
+            scan,
+            custom_terms=terms,
+            image_replacements=replacement_payload,
+        )
+    except AnonymizationError as exc:
+        if (job.status or "") == "applying":
+            # 回退到 confirming（状态已在独立事务提交，避免调用方回滚后卡在 applying）。
+            from .db import session_scope as _session_scope
+
+            try:
+                with _session_scope() as restore_db:
+                    row = restore_db.get(AnonymizationJob, job.id)
+                    if row is not None and row.status == "applying":
+                        row.status = "confirming"
+                        row.message = str(exc)
+            except Exception:  # noqa: BLE001 - 恢复失败不掩盖原始业务异常
+                logger.warning("脱敏状态恢复失败 job=%s", job.id, exc_info=True)
+        raise
     except Exception as exc:  # noqa: BLE001 - 失败不留半成品
         shutil.rmtree(output_dir, ignore_errors=True)
         # 失败状态用独立事务落库：调用方事务通常会被 HTTPException 回滚。
         _mark_failed_in_new_txn(job.id, "脱敏执行失败，原文件未受影响")
         raise AnonymizationError(500, "脱敏执行失败，原文件未受影响") from exc
+
+    if not output_path.is_file():
+        shutil.rmtree(output_dir, ignore_errors=True)
+        _mark_failed_in_new_txn(job.id, "脱敏执行失败，原文件未受影响")
+        raise AnonymizationError(500, "脱敏执行失败，原文件未受影响")
+    # 成功：把 applying 提交落库，再在同一会话写终态（下面 db.flush 由调用方提交）；
+    # 先提交一次确保调用方后续异常不会让状态停在 applying。
+    job.status = "confirming"
 
     job.sanitized_stored_path = str(output_path)
     job.sanitized_filename = output_path.name
@@ -447,11 +871,28 @@ def apply_sanitization(
     job.applied_by = actor or "system"
     job.applied_at = _utcnow()
 
-    # 复扫残留 + 格式校验
-    residual = anonymize.rescan_residual(output_path, custom_terms=terms)
+    # 复扫残留 + 复扫 unchecked + 格式校验（使用与扫描一致的 OCR 能力与替换标记）
+    rescan = anonymize.rescan_docx(
+        output_path,
+        custom_terms=terms,
+        ocr=ocr,
+        image_replacements=replacements_for_rescan,
+    )
+    residual = [finding.to_dict() for finding in rescan.findings]
+    rescan_unchecked = list(rescan.unchecked)
+    rescan_images = rescan.images
     validation = validate_docx_package(output_path)
     job.residual = residual
-    job.validation = {"valid": bool(validation.get("valid")), "issues": validation.get("issues") or []}
+    job.unchecked = rescan_unchecked or list(job.unchecked or [])
+    job.validation = {
+        "valid": bool(validation.get("valid")),
+        "issues": validation.get("issues") or [],
+        "images_checked": rescan.image_stats()["checked"],
+        "images_unchecked": rescan.image_stats()["unchecked"],
+        "replaced_images": len(replacements_for_rescan) // 2
+        if replacements_for_rescan
+        else 0,
+    }
 
     findings_payload: list[dict[str, Any]] = []
     for finding in scan.findings:
@@ -459,14 +900,72 @@ def apply_sanitization(
         item["applied_action"] = (
             finding.effective_action() if finding.verdict == "confirmed" else ACTION_KEEP_FLAG
         )
+        if finding.requires_image_replacement and finding.replacement_sha256:
+            # 图片已被人工替换：该发现视为已处置（替换），而不是文本替换。
+            item["applied_action"] = "replace"
+            item["replaced_image"] = True
         findings_payload.append(item)
     job.findings = findings_payload
 
+    images = _job_images(job)
+    # 用复扫的图片检查状态刷新 images 记录
+    if rescan_images:
+        by_part = {str(row.get("part")): row for row in rescan_images}
+        for row in images:
+            fresh = by_part.get(str(row.get("part") or ""))
+            if fresh is None:
+                continue
+            if row.get("replacement_sha256"):
+                continue
+            row["ocr_status"] = fresh.get("ocr_status") or row.get("ocr_status") or "unchecked"
+            row["ocr_text"] = fresh.get("ocr_text") or row.get("ocr_text") or ""
+        # 复扫中新出现的图片（理论上不会出现）追加进去
+        known = {str(row.get("part") or "") for row in images}
+        for part, fresh in by_part.items():
+            if part not in known:
+                images.append(dict(fresh))
+
+    image_stats = {
+        "total": len(images),
+        "checked": sum(
+            1
+            for row in images
+            if row.get("replacement_sha256") or row.get("ocr_status") in {"ok", "no_text"}
+        ),
+        "unchecked": sum(
+            1
+            for row in images
+            if not row.get("replacement_sha256")
+            and row.get("ocr_status") in {"unchecked", "failed", None, ""}
+        ),
+        "failed": sum(
+            1
+            for row in images
+            if not row.get("replacement_sha256") and row.get("ocr_status") == "failed"
+        ),
+        "replaced": sum(1 for row in images if row.get("replacement_sha256")),
+        "pending_replace": sum(
+            1
+            for row in images
+            if row.get("has_findings")
+            and not row.get("replacement_sha256")
+            and row.get("ocr_status") in {"ok", "text_found"}
+        ),
+    }
     high_unconfirmed = len(
         [
             item
             for item in findings_payload
             if item.get("risk") == RISK_HIGH and item.get("applied_action") == ACTION_KEEP_FLAG
+        ]
+    )
+    image_pending = len(
+        [
+            item
+            for item in findings_payload
+            if item.get("requires_image_replacement")
+            and not item.get("replacement_sha256")
+            and item.get("verdict") != "rejected"
         ]
     )
     counts = dict(job.counts or {})
@@ -476,13 +975,31 @@ def apply_sanitization(
             "unique": len(findings_payload),
             "residual": len(residual),
             "high_risk_unconfirmed": high_unconfirmed,
+            "unchecked": image_stats["unchecked"],
+            "images_total": image_stats["total"],
+            "images_checked": image_stats["checked"],
+            "images_unchecked": image_stats["unchecked"],
+            "images_ocr_failed": image_stats["failed"],
+            "images_replaced": image_stats["replaced"],
+            "images_pending_replace": image_stats["pending_replace"],
+            "image_pending": image_pending,
         }
     )
     job.counts = counts
-    job.passed = bool(validation.get("valid")) and not residual and high_unconfirmed == 0
+    passed = (
+        bool(validation.get("valid"))
+        and not residual
+        and high_unconfirmed == 0
+        and image_pending == 0
+        and image_stats["unchecked"] == 0
+        and bool(job.sanitized_sha256)
+    )
+    job.passed = passed
     job.status = "applied"
     job.message = (
-        "脱敏完成，已生成脱敏副本" if job.passed else "脱敏完成，但仍有未确认高风险/残留项，不能视为通过"
+        "脱敏完成，已生成脱敏副本"
+        if passed
+        else "脱敏完成，但仍有未确认高风险/残留/未检查图片，不能视为通过"
     )
     report = anonymize_report.build_apply_report(
         job={
@@ -500,6 +1017,8 @@ def apply_sanitization(
         validation=job.validation,
         sanitized_sha256=job.sanitized_sha256,
         rules_version=job.rules_version or RULES_VERSION,
+        images=images,
+        unchecked=job.unchecked or [],
     )
     job.report = report
     job.report_markdown = anonymize_report.render_markdown(report)
@@ -535,6 +1054,7 @@ def job_payload(job: AnonymizationJob, *, include_findings: bool = True) -> dict
         "updated_at": clock.iso_beijing(job.updated_at),
         "high_risk_unconfirmed": len(_high_risk_unconfirmed(job)),
     }
+    payload["images"] = _job_images(job) if job.status != "queued" else []
     if include_findings:
         payload["findings"] = job.findings or []
     return payload
@@ -542,6 +1062,8 @@ def job_payload(job: AnonymizationJob, *, include_findings: bool = True) -> dict
 
 __all__ = [
     "ANONYMIZE_SUFFIXES",
+    "IMAGE_REPLACEMENT_SUFFIXES",
+    "MAX_IMAGE_REPLACEMENT_BYTES",
     "MAX_SOURCE_BYTES",
     "AnonymizationError",
     "active_job",
@@ -550,6 +1072,8 @@ __all__ = [
     "enterprise_custom_terms",
     "job_payload",
     "load_job",
+    "replace_image",
     "resolve_source",
     "run_scan",
+    "validate_replacement_image",
 ]
