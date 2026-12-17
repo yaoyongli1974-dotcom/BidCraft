@@ -1010,3 +1010,381 @@ def test_0031_create_all_matches_orm_foreign_keys(tmp_path, monkeypatch):
 
     assert jobs == orm_fks(models.AnonymizationJob.__table__)
     assert findings == orm_fks(models.AnonymizationFinding.__table__)
+
+
+# --------------------------------------------------------------------------- #
+# v0.35.3 P1-01：0031 SQLite / PostgreSQL 同语义（孤儿行检测、跳过策略、
+# 结果可追溯、PRAGMA foreign_key_check、异常恢复 PRAGMA、不留半重建表）
+# --------------------------------------------------------------------------- #
+
+_LEGACY_0025_DDL = """
+CREATE TABLE anonymization_jobs (id VARCHAR(36) PRIMARY KEY, project_id VARCHAR(36) NOT NULL,
+  source_kind VARCHAR(20) NOT NULL DEFAULT 'upload', source_file_id VARCHAR(36) NOT NULL DEFAULT '',
+  source_filename VARCHAR(255) NOT NULL DEFAULT '', source_stored_path VARCHAR(1000) NOT NULL DEFAULT '',
+  source_sha256 VARCHAR(64) NOT NULL DEFAULT '', source_size INTEGER NOT NULL DEFAULT 0,
+  status VARCHAR(20) NOT NULL DEFAULT 'queued', message TEXT NOT NULL DEFAULT '',
+  findings JSON, counts JSON, unchecked JSON, rules_version VARCHAR(40) NOT NULL DEFAULT '',
+  custom_terms JSON, sanitized_stored_path VARCHAR(1000) NOT NULL DEFAULT '',
+  sanitized_filename VARCHAR(255) NOT NULL DEFAULT '', sanitized_sha256 VARCHAR(64) NOT NULL DEFAULT '',
+  residual JSON, validation JSON, report JSON, report_markdown TEXT NOT NULL DEFAULT '',
+  passed BOOLEAN NOT NULL DEFAULT 0, created_by VARCHAR(80) NOT NULL DEFAULT '',
+  applied_by VARCHAR(80) NOT NULL DEFAULT '', applied_at DATETIME, created_at DATETIME, updated_at DATETIME);
+CREATE TABLE anonymization_findings (id VARCHAR(36) PRIMARY KEY, job_id VARCHAR(36) NOT NULL,
+  project_id VARCHAR(36) NOT NULL, finding_id VARCHAR(40) NOT NULL DEFAULT '',
+  category VARCHAR(40) NOT NULL DEFAULT '', risk VARCHAR(12) NOT NULL DEFAULT 'medium',
+  action VARCHAR(16) NOT NULL DEFAULT 'replace', matched_text TEXT NOT NULL DEFAULT '',
+  placeholder VARCHAR(120) NOT NULL DEFAULT '', location VARCHAR(255) NOT NULL DEFAULT '',
+  occurrences INTEGER NOT NULL DEFAULT 1, rule_label VARCHAR(120) NOT NULL DEFAULT '',
+  context TEXT NOT NULL DEFAULT '', verdict VARCHAR(16) NOT NULL DEFAULT 'pending',
+  note TEXT NOT NULL DEFAULT '', confirmed_by VARCHAR(80), confirmed_at DATETIME,
+  created_at DATETIME, CONSTRAINT uq_anonymization_job_finding UNIQUE (job_id, finding_id));
+CREATE INDEX ix_anonymization_jobs_project_id ON anonymization_jobs(project_id);
+CREATE INDEX ix_anonymization_jobs_status ON anonymization_jobs(status);
+CREATE INDEX ix_anonymization_jobs_project_status ON anonymization_jobs(project_id, status);
+CREATE INDEX ix_anonymization_findings_job_id ON anonymization_findings(job_id);
+CREATE INDEX ix_anonymization_findings_project_id ON anonymization_findings(project_id);
+CREATE INDEX ix_anonymization_findings_verdict ON anonymization_findings(verdict);
+CREATE INDEX ix_anonymization_findings_job_risk ON anonymization_findings(job_id, risk);
+"""
+
+
+def _prepare_legacy_anonymization_db(tmp_path, monkeypatch, *, project_id: str = "proj-1"):
+    """建出 0024 结构 + 无外键的旧 0025 暗标表 + 指定项目行。返回 (home, db_file, cfg_fn)。"""
+
+    from alembic import command
+    from alembic.config import Config
+
+    from bidcraft.migrations import __file__ as migrations_init
+
+    home = tmp_path / ".bidcraft"
+    home.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(settings, "home", home)
+    db_file = home / "fk.sqlite"
+
+    def _cfg():
+        cfg = Config()
+        cfg.set_main_option("script_location", str(Path(migrations_init).parent))
+        cfg.set_main_option("sqlalchemy.url", f"sqlite+pysqlite:///{db_file}")
+        return cfg
+
+    reset_engine_for_tests(f"sqlite+pysqlite:///{db_file}")
+    init_db()
+    get_engine().dispose()
+    command.downgrade(_cfg(), "0024_personnel_cert_fields")
+    con = sqlite3.connect(str(db_file))
+    con.executescript(_LEGACY_0025_DDL)
+    con.execute(
+        "INSERT INTO projects (id, name, package, status, buyer, meta, is_template,"
+        " created_at, updated_at) VALUES (?, 'P', 'pkg', 'draft', '', '{}', 0,"
+        " '2026-01-01', '2026-01-01')",
+        (project_id,),
+    )
+    # 合法 job + finding
+    con.execute(
+        "INSERT INTO anonymization_jobs (id, project_id, source_kind, source_sha256,"
+        " status, message, findings, counts, unchecked, rules_version, custom_terms,"
+        " sanitized_stored_path, sanitized_filename, sanitized_sha256, residual,"
+        " validation, report, report_markdown, passed, created_by, applied_by,"
+        " created_at, updated_at) VALUES ('anon-1', ?, 'upload', '', 'scanned',"
+        " '', '[]', '{}', '[]', 'v1', '[]', '', '', '', '[]', '{}', '{}', '', 0, '', '',"
+        " '2026-01-01', '2026-01-01')",
+        (project_id,),
+    )
+    con.execute(
+        "INSERT INTO anonymization_findings (id, job_id, project_id, finding_id,"
+        " category, risk, action, matched_text, placeholder, location, occurrences,"
+        " rule_label, context, verdict, note, created_at)"
+        " VALUES ('f-1', 'anon-1', ?, 'fid-1', 'company', 'high', 'replace',"
+        " 'X', '', 'body:p0', 1, '', '', 'pending', '', '2026-01-01')",
+        (project_id,),
+    )
+    con.commit()
+    con.close()
+    reset_engine_for_tests(f"sqlite+pysqlite:///{db_file}")
+    return home, db_file, _cfg
+
+
+def _sqlite_fk_tuples(db_file):
+    get_engine().dispose()
+    return {
+        table: {
+            (tuple(fk["constrained_columns"]), fk["referred_table"])
+            for fk in inspect(get_engine()).get_foreign_keys(table)
+        }
+        for table in ("anonymization_jobs", "anonymization_findings")
+    }
+
+
+def _migration_results(db_file, direction: str = "upgrade"):
+    import json as _json
+
+    con = sqlite3.connect(str(db_file))
+    try:
+        rows = con.execute(
+            "SELECT table_name, parent_table, local_column, orphan_count, result, detail"
+            " FROM anon_fk_migration_results WHERE direction = ? ORDER BY rowid",
+            (direction,),
+        ).fetchall()
+    finally:
+        con.close()
+    return [
+        {
+            "table": r[0],
+            "parent": r[1],
+            "column": r[2],
+            "orphans": r[3],
+            "result": r[4],
+            "detail": _json.loads(r[5]) if r[5] else {},
+        }
+        for r in rows
+    ]
+
+
+def test_0031_sqlite_no_orphans_records_results_and_fk_check_clean(tmp_path, monkeypatch):
+    from alembic import command
+
+    _home, db_file, cfg = _prepare_legacy_anonymization_db(tmp_path, monkeypatch)
+    command.upgrade(cfg(), "head")
+    fks = _sqlite_fk_tuples(db_file)
+    assert fks["anonymization_jobs"] == {(("project_id",), "projects")}
+    assert fks["anonymization_findings"] == {
+        (("job_id",), "anonymization_jobs"),
+        (("project_id",), "projects"),
+    }
+    results = _migration_results(db_file)
+    created = {(r["table"], r["column"]) for r in results if r["result"] == "created"}
+    assert created == {
+        ("anonymization_jobs", "project_id"),
+        ("anonymization_findings", "job_id"),
+        ("anonymization_findings", "project_id"),
+    }
+    assert all(r["orphans"] == 0 for r in results if r["table"] != "*")
+    check_rows = [r for r in results if r["result"] in {"foreign_key_check_ok", "foreign_key_check_violations"}]
+    assert check_rows and check_rows[0]["result"] == "foreign_key_check_ok"
+    assert check_rows[0]["detail"]["violations"] == []
+    # 数据保留
+    con = sqlite3.connect(str(db_file))
+    try:
+        assert con.execute("SELECT COUNT(*) FROM anonymization_jobs").fetchone()[0] == 1
+        assert con.execute("SELECT COUNT(*) FROM anonymization_findings").fetchone()[0] == 1
+        assert con.execute("PRAGMA foreign_key_check").fetchall() == []
+    finally:
+        con.close()
+
+
+def test_0031_sqlite_orphans_keep_data_skip_only_bad_fk_and_record(tmp_path, monkeypatch):
+    from alembic import command
+
+    _home, db_file, cfg = _prepare_legacy_anonymization_db(tmp_path, monkeypatch)
+    con = sqlite3.connect(str(db_file))
+    # 孤儿 job（project_id 不存在）与孤儿 finding（job_id 和 project_id 都不存在）
+    con.execute(
+        "INSERT INTO anonymization_jobs (id, project_id, source_kind, source_sha256,"
+        " status, message, findings, counts, unchecked, rules_version, custom_terms,"
+        " sanitized_stored_path, sanitized_filename, sanitized_sha256, residual,"
+        " validation, report, report_markdown, passed, created_by, applied_by,"
+        " created_at, updated_at) VALUES ('anon-orphan', 'ghost-proj', 'upload', '', 'scanned',"
+        " '', '[]', '{}', '[]', 'v1', '[]', '', '', '', '[]', '{}', '{}', '', 0, '', '',"
+        " '2026-01-01', '2026-01-01')"
+    )
+    con.execute(
+        "INSERT INTO anonymization_findings (id, job_id, project_id, finding_id,"
+        " category, risk, action, matched_text, placeholder, location, occurrences,"
+        " rule_label, context, verdict, note, created_at)"
+        " VALUES ('f-orphan', 'ghost-job', 'ghost-proj', 'fid-2', 'company', 'high', 'replace',"
+        " 'X', '', 'body:p0', 1, '', '', 'pending', '', '2026-01-01')"
+    )
+    con.commit()
+    con.close()
+    counts_before = {}
+    con = sqlite3.connect(str(db_file))
+    for table in ("anonymization_jobs", "anonymization_findings"):
+        counts_before[table] = con.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+    con.close()
+
+    command.upgrade(cfg(), "head")
+
+    fks = _sqlite_fk_tuples(db_file)
+    # 孤儿行导致两个表的外键全部跳过（jobs.project_id 有孤儿 → 跳过；
+    # findings.job_id 有孤儿 → 跳过；findings.project_id 有孤儿 → 跳过）
+    assert fks["anonymization_jobs"] == set()
+    assert fks["anonymization_findings"] == set()
+    # 历史数据一条不删
+    con = sqlite3.connect(str(db_file))
+    try:
+        for table in ("anonymization_jobs", "anonymization_findings"):
+            assert con.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == counts_before[table]
+        assert con.execute(
+            "SELECT COUNT(*) FROM anonymization_jobs WHERE id='anon-orphan'"
+        ).fetchone()[0] == 1
+    finally:
+        con.close()
+    results = _migration_results(db_file)
+    skipped = {(r["table"], r["column"]): r for r in results if r["result"] == "skipped_orphans"}
+    assert set(skipped) == {
+        ("anonymization_jobs", "project_id"),
+        ("anonymization_findings", "job_id"),
+        ("anonymization_findings", "project_id"),
+    }
+    assert skipped[("anonymization_jobs", "project_id")]["orphans"] == 1
+    assert skipped[("anonymization_findings", "job_id")]["orphans"] == 1
+    # SQLite 整表重建：f-orphan 的 project_id='ghost-proj' 与 f-1 的 'proj-1' →
+    # 仅 orphan finding 计数（合法 finding 的 project_id 存在）
+    assert skipped[("anonymization_findings", "project_id")]["orphans"] == 1
+    assert all(r["detail"]["fk_created"] is False for r in skipped.values())
+    check_rows = [r for r in results if r["result"] == "foreign_key_check_violations"]
+    assert len(check_rows) == 1
+    assert len(check_rows[0]["detail"]["violations"]) >= 1
+    violation_tables = {v["table"] for v in check_rows[0]["detail"]["violations"]}
+    assert violation_tables == {"anonymization_jobs", "anonymization_findings"}
+    assert _version() == [HEAD]
+    # 幂等：再次 upgrade 不报错，结构与数据不变
+    command.upgrade(cfg(), "head")
+    fks_again = _sqlite_fk_tuples(db_file)
+    assert fks_again == fks
+    # downgrade→upgrade 仍保留孤儿数据
+    command.downgrade(cfg(), "0030_quality_remediation")
+    command.upgrade(cfg(), "head")
+    con = sqlite3.connect(str(db_file))
+    try:
+        assert con.execute("SELECT COUNT(*) FROM anonymization_jobs").fetchone()[0] == counts_before["anonymization_jobs"]
+    finally:
+        con.close()
+
+
+def test_0031_sqlite_partial_orphans_keep_valid_fks_only(tmp_path, monkeypatch):
+    """只有 findings.job_id 存在孤儿：jobs 外键与 findings.project_id 外键仍正常建立。"""
+
+    from alembic import command
+
+    _home, db_file, cfg = _prepare_legacy_anonymization_db(tmp_path, monkeypatch)
+    con = sqlite3.connect(str(db_file))
+    con.execute(
+        "INSERT INTO anonymization_findings (id, job_id, project_id, finding_id,"
+        " category, risk, action, matched_text, placeholder, location, occurrences,"
+        " rule_label, context, verdict, note, created_at)"
+        " VALUES ('f-orphan-job', 'ghost-job', 'proj-1', 'fid-3', 'company', 'high', 'replace',"
+        " 'X', '', 'body:p0', 1, '', '', 'pending', '', '2026-01-01')"
+    )
+    con.commit()
+    con.close()
+    command.upgrade(cfg(), "head")
+    fks = _sqlite_fk_tuples(db_file)
+    assert fks["anonymization_jobs"] == {(("project_id",), "projects")}
+    assert fks["anonymization_findings"] == {(("project_id",), "projects")}
+    results = _migration_results(db_file)
+    by_key = {(r["table"], r["column"]): r for r in results if r["table"] != "*"}
+    assert by_key[("anonymization_jobs", "project_id")]["result"] == "created"
+    assert by_key[("anonymization_findings", "project_id")]["result"] == "created"
+    assert by_key[("anonymization_findings", "job_id")]["result"] == "skipped_orphans"
+    assert by_key[("anonymization_findings", "job_id")]["orphans"] == 1
+    con = sqlite3.connect(str(db_file))
+    try:
+        assert con.execute("SELECT COUNT(*) FROM anonymization_findings WHERE id='f-orphan-job'").fetchone()[0] == 1
+    finally:
+        con.close()
+
+
+def test_0031_sqlite_midway_error_restores_pragma_and_leaves_no_partial_table(tmp_path, monkeypatch):
+    """重建中途失败：恢复 PRAGMA foreign_keys 原值、不留半重建表、数据完整。
+
+    使用 AUTOCOMMIT 连接（PRAGMA 必然生效）验证 finally 恢复逻辑；真实 Alembic
+    事务路径由 upgrade/downgrade 用例覆盖。
+    """
+
+    import importlib
+
+    from alembic import command
+    from sqlalchemy import create_engine
+    from sqlalchemy.schema import CreateTable
+
+    _home, db_file, cfg = _prepare_legacy_anonymization_db(tmp_path, monkeypatch)
+    fk_module = importlib.import_module(
+        "bidcraft.migrations.versions.0031_anonymization_fk_integrity"
+    )
+    engine = create_engine(f"sqlite+pysqlite:///{db_file}")
+    bind = engine.connect().execution_options(isolation_level="AUTOCOMMIT")
+    bind.exec_driver_sql("PRAGMA foreign_keys=ON")
+    pragma_before = bind.exec_driver_sql("PRAGMA foreign_keys").scalar()
+    assert pragma_before == 1
+
+    pragma_statements: list[str] = []
+    real_driver_execute = bind.exec_driver_sql
+
+    def recording_exec_driver_sql(statement, *args, **kwargs):
+        if isinstance(statement, str) and statement.startswith("PRAGMA foreign_keys"):
+            pragma_statements.append(statement)
+        return real_driver_execute(statement, *args, **kwargs)
+
+    bind.exec_driver_sql = recording_exec_driver_sql  # type: ignore[method-assign]
+    real_bind_execute = bind.execute
+
+    def failing_execute(statement, *args, **kwargs):
+        if isinstance(statement, CreateTable) and getattr(statement.element, "name", "") == (
+            "anonymization_jobs__fk_rebuild"
+        ):
+            raise RuntimeError("simulated rebuild failure")
+        return real_bind_execute(statement, *args, **kwargs)
+
+    bind.execute = failing_execute  # type: ignore[method-assign]
+    try:
+        try:
+            fk_module._rebuild_table_authoritative(bind, "anonymization_jobs", with_fks=True)
+        except RuntimeError as exc:
+            assert "simulated rebuild failure" in str(exc)
+        else:  # pragma: no cover
+            raise AssertionError("expected rebuild failure")
+        # 异常路径：进入前关闭（OFF），finally 必须恢复进入前的原值（ON）
+        assert pragma_statements[0] == "PRAGMA foreign_keys"  # 读取进入前状态
+        assert "PRAGMA foreign_keys=OFF" in pragma_statements
+        assert pragma_statements[-1] == "PRAGMA foreign_keys=ON"
+        assert bind.exec_driver_sql("PRAGMA foreign_keys").scalar() == pragma_before
+        tables = {
+            row[0]
+            for row in bind.exec_driver_sql(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        assert "anonymization_jobs__fk_rebuild" not in tables
+        assert "anonymization_jobs" in tables
+        fks = {
+            (tuple(f["constrained_columns"]), f["referred_table"])
+            for f in inspect(bind).get_foreign_keys("anonymization_jobs")
+        }
+        assert fks == set(), "失败后表结构应保持原样（无外键、无半重建）"
+        assert bind.exec_driver_sql("SELECT COUNT(*) FROM anonymization_jobs").scalar() == 1
+        # 正常路径：成功重建后外键建立、数据完整、PRAGMA 恢复原值
+        bind.execute = real_bind_execute  # type: ignore[method-assign]
+        fk_module._rebuild_table_authoritative(bind, "anonymization_jobs", with_fks=True)
+        assert bind.exec_driver_sql("SELECT COUNT(*) FROM anonymization_jobs").scalar() == 1
+        assert bind.exec_driver_sql("PRAGMA foreign_keys").scalar() == pragma_before
+        fks = {
+            (tuple(f["constrained_columns"]), f["referred_table"])
+            for f in inspect(bind).get_foreign_keys("anonymization_jobs")
+        }
+        assert fks == {(("project_id",), "projects")}
+        # 外键真实生效：开启检查后插入孤儿必须被拒（证明约束真实存在）
+        try:
+            bind.exec_driver_sql(
+                "INSERT INTO anonymization_jobs (id, project_id, source_kind, source_file_id,"
+                " source_filename, source_stored_path, source_sha256, source_size, status,"
+                " message, findings, counts, unchecked, rules_version, custom_terms,"
+                " sanitized_stored_path, sanitized_filename, sanitized_sha256, residual,"
+                " validation, report, report_markdown, passed, created_by, applied_by,"
+                " created_at, updated_at) VALUES ('x-1', 'ghost-proj', 'upload', '', '', '',"
+                " '', 0, 'scanned', '', '[]', '{}', '[]', 'v1', '[]', '', '', '', '[]',"
+                " '{}', '{}', '', 0, '', '', '2026-01-01', '2026-01-01')"
+            )
+            raise AssertionError("外键未生效：孤儿插入成功")
+        except Exception as exc:  # noqa: BLE001
+            assert "FOREIGN KEY" in str(exc).upper()
+    finally:
+        bind.exec_driver_sql = real_driver_execute  # type: ignore[method-assign]
+        bind.close()
+        engine.dispose()
+
+    # 真实 Alembic 链路：升级 head 仍可通过（结构完整）
+    command.upgrade(cfg(), "head")
+    assert _version() == [HEAD]
+    fks = _sqlite_fk_tuples(db_file)
+    assert fks["anonymization_jobs"] == {(("project_id",), "projects")}

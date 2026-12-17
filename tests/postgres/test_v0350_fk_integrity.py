@@ -215,3 +215,58 @@ def test_pg_downgrade_upgrade_cycle_preserves_data(pg_engine):
             assert count == 1, "迁移回环不得删除业务数据"
     finally:
         command.upgrade(cfg, "head")
+
+
+def test_pg_orphan_rows_skip_constraint_and_record_results(pg_engine):
+    """场景 E：存在孤儿行时必须与 SQLite 策略一致——保留数据、跳过该外键、可追溯。"""
+
+    from alembic import command
+
+    cfg = _cfg(pg_engine)
+    kind = _json_kind(pg_engine, "anonymization_jobs", "findings")
+    try:
+        # 1) 先退到 0030（无外键形态），才能写入孤儿数据
+        command.downgrade(cfg, "0030_quality_remediation")
+        assert _fks(pg_engine, "anonymization_jobs") == set()
+        with pg_engine.begin() as conn:
+            _insert_project(conn, "orph-proj")
+            _insert_job(conn, "orph-job", "orph-proj", kind)          # 合法
+            _insert_job(conn, "orph-ghost-job", "ghost-project", kind)  # 孤儿：无此项目
+        # 2) 升级到 head：合法外键建立，孤儿外键跳过且不删数据
+        command.upgrade(cfg, "head")
+        assert _version(pg_engine) == HEAD
+        jobs_fks = _fks(pg_engine, "anonymization_jobs")
+        assert jobs_fks == set(), "project_id 存在孤儿行 → 必须跳过该外键而不是失败或删数据"
+        with pg_engine.connect() as conn:
+            total = conn.execute(
+                text("SELECT COUNT(*) FROM anonymization_jobs")
+            ).scalar()
+            ghost = conn.execute(
+                text("SELECT COUNT(*) FROM anonymization_jobs WHERE id='orph-ghost-job'")
+            ).scalar()
+        assert total == 2 and ghost == 1, "迁移不得删除历史数据"
+        with pg_engine.connect() as conn:
+            results = conn.execute(
+                text(
+                    "SELECT local_column, orphan_count, result FROM anon_fk_migration_results"
+                    " WHERE direction='upgrade' AND table_name='anonymization_jobs'"
+                    " ORDER BY created_at, id"
+                )
+            ).fetchall()
+        assert results, "PG 分支同样必须写迁移结果记录"
+        job_fk_rows = [r for r in results if r[0] == "project_id"]
+        assert any(r[1] == 1 and r[2] == "skipped_orphans" for r in job_fk_rows), results
+        # findings 无孤儿（其父 job 行均存在或孤儿 job 无 findings）→ 外键正常建立
+        findings_fks = _fks(pg_engine, "anonymization_findings")
+        assert findings_fks == {
+            (("job_id",), "anonymization_jobs"),
+            (("project_id",), "projects"),
+        }, "无孤儿行的外键必须正常建立"
+    finally:
+        # 清理孤儿行并重建约束，恢复模块级 head 形态供后续用例
+        with pg_engine.begin() as conn:
+            conn.execute(text("DELETE FROM anonymization_findings"))
+            conn.execute(text("DELETE FROM anonymization_jobs"))
+        command.downgrade(cfg, "0030_quality_remediation")
+        command.upgrade(cfg, "head")
+        assert _fks(pg_engine, "anonymization_jobs") == {(("project_id",), "projects")}
