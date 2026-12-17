@@ -396,7 +396,9 @@ def can_read(db, row: BidTemplate, user) -> bool:
     if scope == "enterprise":
         return _enterprise_member(db, user, row.enterprise_id)
     if scope == "platform":
-        return bool(row.enabled) and row.review_status in {DRAFT, APPROVED, PUBLISHED, PENDING}
+        # 严格发布规则（v0.35.0 RC1 P1-02）：普通用户只能读取已发布且启用的平台模板；
+        # 草稿/待审核/已审核未发布/已停用/归档一律不可读。管理员由上方 _is_admin 放行。
+        return bool(row.enabled) and row.review_status == PUBLISHED
     return False
 
 
@@ -1035,12 +1037,17 @@ def _visible_scope_clause(db, user, scope: str | None):
         return [
             BidTemplate.scope == "platform",
             BidTemplate.enabled.is_(True),
+            BidTemplate.review_status == PUBLISHED,
         ]
     # 未指定 scope：个人 + 参与企业 + 平台（仅启用或超管）
     if admin:
         return None
     personal = (BidTemplate.scope == "personal") & (BidTemplate.owner_id == uid)
-    platform = (BidTemplate.scope == "platform") & (BidTemplate.enabled.is_(True))
+    platform = (
+        (BidTemplate.scope == "platform")
+        & (BidTemplate.enabled.is_(True))
+        & (BidTemplate.review_status == PUBLISHED)
+    )
     if enterprise_ids:
         enterprise = (BidTemplate.scope == "enterprise") & (
             BidTemplate.enterprise_id.in_(sorted(enterprise_ids))
@@ -1551,12 +1558,18 @@ def match_templates(
             continue
         if (
             row.scope == "platform"
-            and row.review_status not in {"published", "approved"}
+            and (not row.enabled or row.review_status != PUBLISHED)
             and not _is_admin(user)
         ):
             continue
         result = score_template(db, row, profile)
-        if result["score"] <= 0 and not result["basis"]:
+        # v0.35.0 RC1：平台发布模板即使未命中维度也应可被匹配到（说明未命中维度），
+        # 否则已发布平台模板在无元数据或零命中场景下无法出现在匹配结果中。
+        if (
+            result["score"] <= 0
+            and not result["basis"]
+            and not (row.scope == "platform" and row.enabled and row.review_status == PUBLISHED)
+        ):
             continue
         payload = template_payload(db, row, user)
         payload.update(

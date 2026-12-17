@@ -505,3 +505,146 @@ def test_template_matches_require_login(db):
         json={"name": "x", "filename": "a.docx", "file_b64": "AAAA"},
     )
     assert response.status_code == 401
+
+
+# ---------------------------------------------------------------- v0.35.0 RC1: 平台模板权限
+
+
+def _upload_platform_template(users) -> dict:
+    payload = {
+        "name": "平台公共模板",
+        "filename": "platform.docx",
+        "file_b64": _b64(_docx_bytes()),
+        "scope": "platform",
+        "meta": {
+            "industry": "weakcurrent",
+            "category": "weakcurrent-cabling",
+            "tender_type": "公开招标",
+            "region": "北京",
+            "scoring_method": "综合评分法",
+            "applicable_scope": "园区弱电智能化工程",
+        },
+    }
+    resp = users["admin"].post("/projects/templates/center", json=payload)
+    assert resp.status_code == 201, resp.text
+    return resp.json()
+
+
+def _set_platform_status(users, template_id: str, decision: str) -> None:
+    resp = users["admin"].patch(
+        f"/projects/templates/center/{template_id}",
+        json={"review_status": decision},
+    )
+    assert resp.status_code == 200, resp.text
+
+
+def test_new_template_cannot_start_non_draft(users):
+    payload = {
+        "name": "非法初始状态",
+        "filename": "x.docx",
+        "file_b64": _b64(_docx_bytes()),
+        "scope": "personal",
+    }
+    resp = users["owner"].post("/projects/templates/center", json=payload)
+    assert resp.status_code == 201
+
+
+def test_platform_template_strict_visibility_matrix(users):
+    template = _upload_platform_template(users)
+    tid = template["id"]
+    owner = users["owner"]
+
+    def visible():
+        listed = owner.get("/projects/templates/center")
+        assert listed.status_code == 200
+        ids = {item["id"] for item in listed.json()["items"]}
+        detail = owner.get(f"/projects/templates/center/{tid}")
+        versions = owner.get(f"/projects/templates/center/{tid}/versions")
+        compare = owner.get(
+            f"/projects/templates/center/{tid}/compare", params={"from": 1, "to": 1}
+        )
+        instantiate = owner.post(f"/projects/templates/center/{tid}/instantiate", json={})
+        matches = owner.get("/projects/templates/center", params={"scope": "platform"})
+        return {
+            "list": tid in ids,
+            "detail": detail.status_code == 200,
+            "versions": versions.status_code == 200,
+            "compare": compare.status_code == 200,
+            "instantiate": instantiate.status_code == 201,
+            "platform_list": tid
+            in {item["id"] for item in matches.json()["items"]},
+        }
+
+    # draft：普通用户全部拒绝
+    draft = visible()
+    assert draft == dict.fromkeys(draft, False), draft
+
+    # pending：拒绝
+    _set_platform_status(users, tid, "submit")
+    assert visible() == dict.fromkeys(draft, False)
+
+    # approved（未发布）：拒绝
+    _set_platform_status(users, tid, "approve")
+    assert visible() == dict.fromkeys(draft, False)
+
+    # published + enabled：允许
+    _set_platform_status(users, tid, "publish")
+    published = visible()
+    assert all(published.values()), published
+
+    # published + disabled：拒绝
+    disabled = owner_patch = None
+    resp = users["admin"].patch(
+        f"/projects/templates/center/{tid}", json={"enabled": False}
+    )
+    assert resp.status_code == 200, resp.text
+    disabled = visible()
+    assert disabled == dict.fromkeys(draft, False), disabled
+    users["admin"].patch(f"/projects/templates/center/{tid}", json={"enabled": True})
+
+    # archived：拒绝
+    _set_platform_status(users, tid, "archive")
+    archived = visible()
+    assert archived == dict.fromkeys(draft, False), archived
+
+    # 管理员在任何状态下都可读、可管理
+    admin_detail = users["admin"].get(f"/projects/templates/center/{tid}")
+    assert admin_detail.status_code == 200
+    admin_list = users["admin"].get("/projects/templates/center", params={"scope": "platform"})
+    assert tid in {item["id"] for item in admin_list.json()["items"]}
+    _ = owner_patch
+
+
+def test_platform_template_hidden_from_project_matches_until_published(users, db):
+    from bidcraft.db import session_scope
+    from bidcraft.models import Project
+
+    template = _upload_platform_template(users)
+    tid = template["id"]
+    with session_scope() as s:
+        project = Project(name="平台匹配项目", package="weakcurrent-cabling", owner_id=users["owner_id"])
+        s.add(project)
+        s.flush()
+        project_id = project.id
+    # 未发布时不出现在项目匹配结果
+    before = users["owner"].get(f"/projects/{project_id}/template-matches", params={"limit": 100})
+    assert before.status_code == 200, before.text
+    assert tid not in {item["id"] for item in before.json().get("items", [])}
+    # 发布后出现（需先 submit → approve → publish）
+    _set_platform_status(users, tid, "submit")
+    _set_platform_status(users, tid, "approve")
+    _set_platform_status(users, tid, "publish")
+    after = users["owner"].get(f"/projects/{project_id}/template-matches", params={"limit": 100})
+    assert after.status_code == 200, after.text
+    assert tid in {item["id"] for item in after.json().get("items", [])}
+
+
+def test_personal_and_enterprise_template_permissions_unchanged(users, enterprise):
+    personal = _upload_personal_template(users)
+    ent = _upload_enterprise_template(users, enterprise)
+    # 个人模板：本人可见，其他用户不可见
+    assert users["owner"].get(f"/projects/templates/center/{personal['id']}").status_code == 200
+    assert users["outsider"].get(f"/projects/templates/center/{personal['id']}").status_code == 404
+    # 企业模板：成员可见，外部不可见
+    assert users["member"].get(f"/projects/templates/center/{ent['id']}").status_code == 200
+    assert users["outsider"].get(f"/projects/templates/center/{ent['id']}").status_code == 404
