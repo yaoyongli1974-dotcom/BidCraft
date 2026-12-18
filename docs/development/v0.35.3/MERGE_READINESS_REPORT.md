@@ -17,7 +17,7 @@ main：`dcb3ad041fa5499f3a9910632df7469947c76b02`
 | 6 | CLI/MCP 语义一致 | ✅ | `de27981`；`test_v0353_export_purpose_channels.py` 3 passed |
 | 7 | 前端回归测试通过 | ✅ | vitest 524 passed；tsc rc=0；eslint rc=0；build rc=0 |
 | 8 | Docker 构建成功 | ✅（本地验证） | `deploy/docker-compose.yml` 镜像标签 `bidcraft:0.35.3`，CI `docker (production image + compose hardening)` 作业验证 |
-| 9 | 全量 CI 通过 | ⏳ 待推送后确认 | 见 §4 |
+| 9 | 全量 CI 通过 | ✅ | CI run 50173288959（HEAD 23d0b69）18/18 作业 success |
 | 10 | 数据库升级和回滚验证通过 | ✅ | SQLite + PG：upgrade/downgrade/upgrade 往返、数据计数核对 |
 | 11 | 工作树干净 | ✅（提交后） | 全部改动已提交；见 §3 |
 | 12 | 无未解释的测试跳过和失败 | ✅ | 3267 passed / 19 skipped（基线既有 skip）；PDF 分支 skip 有明确理由 |
@@ -43,8 +43,7 @@ a43bcf7  fix(v0.35.3 P5): 图片替换闭环 apply 修复 + OCR 环境检查/生
 
 ## 4. CI 与发布状态
 
-- 分支已推送后将触发 GitHub Actions（`CI` workflow，18 作业）；推送前本地验证已全绿（§1）。
-- 推送结果与 CI Run ID 已在最终交付报告中记录（若 CI 任一作业失败，按任务书 §11 结论为 FAIL，需修复后重新验收）。
+- 分支已推送（`d75298d..23d0b69`）并触发 GitHub Actions `CI` workflow：**run 50173288959（HEAD 23d0b69）18/18 作业全部 success**（含 python pytest、真实 PostgreSQL integration、pg-compat 矩阵、web、docker、bandit、gitleaks、release evidence validation、release decision、report）。
 - **未创建 v0.35.3 Tag / Release**：任务书 §十二 明确「未经用户明确授权，不执行正式 Release 发布，不强制推送，不覆盖 main，不删除现有分支和 tag」。当前仅完成合并准备，合并 main / 打 Tag / 发 Release 需用户授权后执行。
 - Tag 签名：未启用（未配置 GPG 密钥）。
 
