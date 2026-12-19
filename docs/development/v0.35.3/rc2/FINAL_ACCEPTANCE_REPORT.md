@@ -21,14 +21,14 @@
 | 后端测试 | 全量通过 | ✅ 3296 passed, 20 skipped (1003.64s) |
 | 前端 | lint/test/build | ✅ vitest 524 passed；tsc 0；eslint 0 errors；vite build ✓ |
 | Docker | 镜像/非 root/OCR/Compose | ✅ `docker build` BUILD_RC=0；uid=10001(bidcraft)；tesseract + chi_sim/eng/osd；Dockerfile `USER bidcraft` + `HEALTHCHECK` |
-| CI | 准确 HEAD 全绿 | CI_RUN_RESULT |
+| CI | 准确 HEAD 全绿 | ✅ run **50433322572** @`07c774b` **18/18 success**（含 release evidence / release decision / pg-compat ×4） |
 | 发布证据 | Run/Job/Artifact/Commit 一致 | 本地与 CI 矩阵一致；release evidence 既有机制未改 |
 | Git | 工作区干净、提交清晰 | 3 个语义提交 + 本报告提交；工作区 clean |
 
 ## 2. 18 项汇报（任务书第十三章）
 
 1. **原始基线 SHA**：`1a44ec7f7aa7850f38475f11f74d9cfd01dd2045`（feat/v0.35.0-competitive-upgrade）
-2. **新分支与最终 HEAD**：`fix/v0.35.3-rc2-hardening`，HEAD FINAL_HEAD_SHA
+2. **新分支与最终 HEAD**：`fix/v0.35.3-rc2-hardening`，最终代码提交 `07c774b`（文档填充提交为其子提交）
 3. **修改文件清单**（`git diff 1a44ec7..HEAD --stat`）：
    - 后端：`bidcraft/final_delivery.py`、`bidcraft/api/routes/projects.py`、`bidcraft/api/schemas.py`、`bidcraft/api/shared.py`、`bidcraft/cli.py`、`bidcraft/mcp.py`
    - 前端：`web/src/pages/tabs/ExportTab.tsx`
@@ -45,7 +45,7 @@
 10. **PDF final 策略**：仅 DOCX；PDF final 在 HTTP/CLI/MCP/服务层统一 400 稳定文案；PDF draft/preview 保留；未来准入条件已登记
 11. **MCP/CLI/HTTP 权限**：HTTP owner/admin 可强制、editor/viewer 403；CLI 显式本机管理员边界 + 原因 + 审计；MCP force 默认拒绝；服务层无回调 403
 12. **故障恢复矩阵**：见 FINAL_DELIVERY_RECOVERY_REPORT §4
-13. **CI Run ID 与 Job**：CI_RUN_RESULT
+13. **CI Run ID 与 Job**：run `50433322572`（@`07c774b`）18/18 success，https://github.com/yaoyongli1974-dotcom/BidCraft/actions/runs/50433322572
 14. **工作区**：clean（最终提交后）
 15. **是否推送新分支**：是——`fix/v0.35.3-rc2-hardening` 已推送（非 main，无 Tag/Release）
 16. **main**：未变更（`dcb3ad0`）

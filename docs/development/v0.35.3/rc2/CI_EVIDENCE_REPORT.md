@@ -41,7 +41,28 @@
 
 ### 3.2 复跑（run 50432552119 @f539aaa）
 
-CI_RUN_RESULT
+### 3.2 复跑（run 50433322572 @07c774b）— **18/18 success**
+
+URL：https://github.com/yaoyongli1974-dotcom/BidCraft/actions/runs/50433322572
+
+| Job | 结果 |
+|---|---|
+| python (lint + static checks) | success |
+| python (pytest + regression) | success |
+| postgres (real integration) | success |
+| pg-compat (16→16 / 16→17 / 17→16 / 17→17) | success ×4 |
+| docker (production image + compose hardening) | success |
+| web (lint + test + build) | success |
+| docx (CJK render + fidelity) | success |
+| security (dependency audit / bandit SAST / secret scanning) | success ×3 |
+| reliability (scheduler / sqlite lease / outbox / migration) | success |
+| reliability (long-running smoke) | success |
+| release evidence validation (fail-closed) | success |
+| release decision (cloud evidence, fail-closed) | success |
+| report (CI_REPORT.md) | success |
+
+说明：run 50432552119 @f539aaa 因随后推送 07c774b 被 concurrency（cancel-in-progress）取消（其已完成的 job 与 07c774b 一致）；最终有效运行以 @07c774b 为准。
+
 
 ## 4. 本地预验证（与 CI 相同的检查项）
 
