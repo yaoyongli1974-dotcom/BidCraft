@@ -68,6 +68,7 @@ from ..shared import (  # noqa: F401
     FactUpdate,
     File,
     FileResponse,
+    FinalDeliveryRecoverRequest,
     Form,
     GenerateRequest,
     HTTPException,
@@ -3085,6 +3086,35 @@ def final_delivery_reconcile(ref: str) -> dict[str, Any]:
         report = reconcile_final_deliveries(db, project.id)
         audit(db, project.id, "delivery.reconcile.request", {"issues": len(report["issues"])})
         return report
+
+
+@router.post("/projects/{ref}/deliveries/{delivery_id}/recover")
+def final_delivery_recover(ref: str, delivery_id: str, payload: FinalDeliveryRecoverRequest) -> dict[str, Any]:
+    """安全恢复一条中断/异常的最终交付记录（owner/admin；原因 ≥4 字；写审计；幂等）。"""
+
+    from ...final_delivery import FinalDeliveryError, recover_final_delivery
+
+    reason = (payload.reason or "").strip()
+    if len(reason) < 4:
+        raise HTTPException(status_code=400, detail="恢复最终交付必须填写不少于 4 个字的原因")
+    with session_scope() as db:
+        project, role = _project(db, ref)
+        _require_owner(role)
+        user = current_user() or {}
+        actor = str(user.get("username") or "system")
+        actor_user_id = str(user.get("id") or "")
+        try:
+            result = recover_final_delivery(
+                db,
+                project_id=project.id,
+                delivery_id=delivery_id,
+                actor=actor,
+                actor_user_id=actor_user_id,
+                reason=reason,
+            )
+        except FinalDeliveryError as exc:
+            raise HTTPException(status_code=exc.status, detail=exc.message) from exc
+        return result
 
 
 @router.get("/projects/{ref}/packages")

@@ -69,10 +69,12 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "description": (
             "导出投标文件：默认 purpose=draft（草稿，写项目 output 目录），支持 docx、md、xlsx"
             "（PDF 请用 API）。purpose=final 为正式最终交付：走统一最终交付服务"
-            "（候选→交付质检→暗标/里程碑门禁→原子发布），仅支持 docx/pdf，返回 "
-            "sha256 与已质检文件一致，且必须显式声明 purpose=final。存在未处置的废标/"
-            "阻断风险时禁止导出 docx/md；确需导出须传 force=true 并填写不少于 4 个字的 "
-            "force_reason。xlsx 不受限制。"
+            "（候选→交付质检→暗标/里程碑门禁→原子发布），仅支持 docx（PDF 暂不支持"
+            "正式最终交付，仅可 draft/preview），返回 sha256 与已质检文件一致，且必须"
+            "显式声明 purpose=final。存在未处置的废标/阻断风险时禁止导出 docx/md；"
+            "force=true 仅适用于 draft/preview；MCP 无可信项目角色上下文，purpose=final "
+            "时 force 一律拒绝（请由项目负责人在 Web/HTTP 或本机 CLI 执行强制最终交付）。"
+            "xlsx 不受限制。"
         ),
         "inputSchema": {
             "type": "object",
@@ -245,7 +247,9 @@ def _resolve_format(raw: Any) -> str:
     if fmt == "markdown":
         fmt = "md"
     if fmt == "pdf":
-        raise ToolError("MCP 暂不支持 PDF 导出，请使用 BidCraft API 或 Web 客户端导出 PDF")
+        raise ToolError(
+            "MCP 暂不支持 PDF 导出（含 draft/preview）；请使用 BidCraft API 或 Web 客户端导出 PDF"
+        )
     if fmt not in {"docx", "md", "xlsx"}:
         raise ToolError("format 只能是 docx、md、xlsx")
     return fmt
@@ -260,16 +264,23 @@ def _tool_export_document(db, args: dict[str, Any], readonly: bool) -> dict[str,
         raise ToolError("purpose 只能是 draft、preview 或 final")
     project = resolve_project(db, _require_ref(args))
     if purpose == "final":
-        # 统一最终交付服务（与 HTTP purpose=final 同一实现；MCP 按本地操作者处理）。
+        # 统一最终交付服务（与 HTTP purpose=final 同一实现）。
+        # v0.35.3 RC2：MCP 没有可信的 owner/admin 身份上下文 → 不传 authorize_force，
+        # 服务层对 force=true 一律 403 fail-closed（不得因进程拥有服务权限而隐式放行）。
         from .final_delivery import FinalDeliveryError, deliver_final
 
+        if bool(args.get("force", False)):
+            raise ToolError(
+                "MCP 不支持强制最终交付（缺少可信的项目负责人身份上下文）；"
+                "请由项目负责人在 Web/HTTP 或本机 CLI 执行"
+            )
         try:
             result = deliver_final(
                 project_id=project.id,
                 fmt=fmt,
                 actor="system",
                 source="mcp",
-                force=bool(args.get("force", False)),
+                force=False,
                 force_reason=str(args.get("force_reason") or ""),
             )
         except FinalDeliveryError as exc:

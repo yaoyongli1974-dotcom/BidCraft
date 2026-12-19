@@ -209,6 +209,12 @@ class ExportRequest(BaseModel):
     purpose: Literal["draft", "preview", "final"] = "draft"
 
 
+class FinalDeliveryRecoverRequest(BaseModel):
+    """恢复最终交付记录（v0.35.3 RC2）：owner/admin 明确填写原因。"""
+
+    reason: str = ""
+
+
 class IssueStatusUpdate(BaseModel):
     status: Literal["handled", "ignored", "open"]
     note: str = ""

@@ -352,12 +352,20 @@ def test_final_export_docx_and_pdf_use_same_evidence_chain(ctx):
         report = s.get(QualityReport, row.quality_report_id)
         assert report is not None and report.artifact_sha256 == digest
 
-    # PDF：LibreOffice 输出不确定 → 无法预登记一致指纹；预期被同一门禁拦截
+    # PDF：v0.35.3 RC2 —— LibreOffice 转换字节不确定 + 暗标脱敏仅覆盖 DOCX，
+    # 在具备 PDF 原生脱敏/证据绑定前，PDF purpose=final 统一拒绝（400 稳定文案），
+    # 不产生正式交付件；PDF draft 仍可用。
     resp_pdf = owner.post(f"/projects/{p}/export", json={"format": "pdf", "purpose": "final"})
-    if resp_pdf.status_code == 500 and ("LibreOffice" in resp_pdf.text or "转换" in resp_pdf.text):
-        pytest.skip("当前环境无 LibreOffice，跳过 PDF 最终交付实测")
-    assert resp_pdf.status_code == 409, resp_pdf.text
-    assert "指纹" in str(resp_pdf.json().get("detail"))
+    assert resp_pdf.status_code == 400, resp_pdf.text
+    assert "PDF 暂不支持作为正式最终交付件" in str(resp_pdf.json().get("detail"))
+    assert _latest_published(p) and len(_latest_published(p)) == 1
+    pdf_draft = owner.post(f"/projects/{p}/export", json={"format": "pdf", "purpose": "draft"})
+    if pdf_draft.status_code == 200:
+        assert pdf_draft.content[:4] == b"%PDF"
+    else:
+        assert pdf_draft.status_code == 500 and (
+            "LibreOffice" in pdf_draft.text or "转换" in pdf_draft.text
+        ), pdf_draft.text
 
 
 # --------------------------------------------------------------------------- #
@@ -636,9 +644,9 @@ def test_db_commit_failure_removes_published_file(ctx, monkeypatch):
 
         def __enter__(self):
             calls["n"] += 1
-            # 只在成功发布前的第 4 个事务（发布登记提交）中断；后续
-            # _mark_failed 的独立事务不受影响（否则失败状态无法落库）。
-            if calls["n"] == 4:
+            # 只在发布登记提交事务（第 5 个事务：预检+claim、candidate、QA、最终门禁、
+            # 发布登记）中断；后续 _mark_failed 的独立事务不受影响（否则失败状态无法落库）。
+            if calls["n"] == 5:
                 raise RuntimeError("simulated transient DB outage")
             return self._cm.__enter__()
 

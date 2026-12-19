@@ -210,6 +210,7 @@ from .schemas import (  # noqa: F401,E402
     ExportRequest,
     ExportTemplateUpdate,
     FactUpdate,
+    FinalDeliveryRecoverRequest,
     GenerateRequest,
     ImageBatchRequest,
     ImageCreate,
