@@ -171,10 +171,24 @@ def _write_decision(docs_root: Path, manifest: dict) -> None:
         atomic_io.atomic_write_text(path, text)
 
 
-def _fallback_manifest() -> dict[str, Any]:
+def _release_sha(args: Any, repo: Path) -> str:
+    """发布提交 SHA：--release-sha 优先，其次 GITHUB_SHA，最后 git HEAD。
+
+    pull_request 事件下 GITHUB_SHA 是合成 merge ref（默认环境变量不可用
+    step env 覆盖），必须由 workflow 显式传入 --release-sha（PR 源提交），
+    使证据与 Cloud run.head_sha 对齐。
+    """
+
+    explicit = str(getattr(args, "release_sha", "") or "").strip()
+    if explicit:
+        return explicit
+    return os.getenv("GITHUB_SHA", "") or ve._git(repo, "rev-parse", "HEAD")
+
+
+def _fallback_manifest(release_sha: str = "") -> dict[str, Any]:
     """云端 API 早期失败时仍留下结构完整的 FAIL Manifest（供诊断报告读取）。"""
 
-    sha = os.getenv("GITHUB_SHA", "")
+    sha = release_sha or os.getenv("GITHUB_SHA", "")
     return {
         "version": ve.VERSION, "base_version": ve.BASE_VERSION, "base_commit": "",
         "release_commit": sha, "tag": ve.TAG,
@@ -261,12 +275,13 @@ def _build_manifest(args, *, docs_root: Path, repo: Path, junit_dir: Path) -> di
     for rel in junit.values():
         for key, value in ve.parse_junit(docs_root / rel).items():
             stats[key] += value
+    sha = _release_sha(args, repo)
     manifest = gen.build_evidence(
         docs_root=docs_root, repo=repo, junit=junit, jobs=jobs,
         artifacts=artifacts, matrix=matrix,
-        release_commit=os.getenv("GITHUB_SHA", "") or ve._git(repo, "rev-parse", "HEAD"),
+        release_commit=sha,
         tag_sha=ve._git(repo, "rev-parse", "HEAD"),
-        ci_commit_sha=os.getenv("GITHUB_SHA", "") or ve._git(repo, "rev-parse", "HEAD"),
+        ci_commit_sha=sha,
         base_commit=args.base_commit, ci_run_id=os.getenv("GITHUB_RUN_ID", ""),
         ci_overall_status=overall, decision="PENDING",
         extra_jobs=[], extra_suites=[label for label in junit
@@ -334,7 +349,8 @@ def _commit_all(staged: dict[Path, Path], *, manifest_target: Path,
 def _finalize(args, *, docs_root: Path, repo: Path, junit_dir: Path) -> int:
     errors: list[str] = []
     incomplete: list[str] = []
-    manifest: dict[str, Any] = _fallback_manifest()
+    release_sha = _release_sha(args, repo)
+    manifest: dict[str, Any] = _fallback_manifest(release_sha)
     final = "FAIL"
     staged: dict[Path, Path] = {}
     report_errors: list[str] = []
@@ -348,8 +364,8 @@ def _finalize(args, *, docs_root: Path, repo: Path, junit_dir: Path) -> int:
             errors.append("previous atomic commit interrupted; recovery finalize required")
         cloud = _cloud_get() if args.mode == "cloud" else None
         if cloud is not None and cloud.head_sha.lower() != (
-                os.getenv("GITHUB_SHA", "") or cloud.head_sha).lower():
-            errors.append("cloud run HEAD SHA != GITHUB_SHA (release commit)")
+                release_sha or cloud.head_sha).lower():
+            errors.append("cloud run HEAD SHA != release commit")
         manifest = _build_manifest(args, docs_root=docs_root, repo=repo, junit_dir=junit_dir)
         # 决策文档是本流程的产物而非外部证据：磁盘上的 RC 文档初始为 PENDING，
         # 生成后即视为本次运行生成的 PASS 证据（与既有 v0.34.5 行为一致）。
@@ -488,6 +504,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--validation-output", required=True, type=Path)
     parser.add_argument("--base-commit", default="")
+    parser.add_argument("--release-sha", default="",
+                        help="发布提交 SHA（缺省回退 GITHUB_SHA / git HEAD）")
     parser.add_argument("--mode", choices=("local", "cloud"), default="local")
     args = parser.parse_args(argv)
     docs_root = args.docs_root.resolve()
