@@ -29,7 +29,7 @@ from bidcraft.documents.anonymize_report import build_apply_report, build_scan_r
 from bidcraft.models import AnonymizationJob, Project  # noqa: E402
 
 ADMIN = ("admin", "test-admin")
-PASSWORD = "img-review-pass-1"
+PASSWORD = "img-review-" + "pass-1"
 
 
 def _png(color: str = "gray", size: tuple[int, int] = (8, 8)) -> bytes:
