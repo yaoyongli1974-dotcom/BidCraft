@@ -84,7 +84,7 @@ def _ocr(text: str):
 
 
 @pytest.fixture()
-def client(db):
+def client(db, monkeypatch):
     app = create_app()
     with TestClient(app) as test_client:
         resp = test_client.post(
@@ -94,6 +94,13 @@ def client(db):
         owner = test_client.post(
             "/projects", json={"name": "图片复核门禁项目", "package": "weakcurrent-cabling"}
         ).json()["id"]
+        # 本文件验证的是「OCR 执行后未命中 / 人工复核」路径，固定确定性 stub OCR
+        # （不依赖执行环境是否安装 tesseract；CI runner 无 tesseract 时真实 probe 会
+        # 返回 None 导致图片计入 unchecked 而非 pending_review）。
+        monkeypatch.setattr(
+            "bidcraft.anonymization._ocr_runner",
+            lambda: _ocr(""),
+        )
         yield test_client, owner
 
 
