@@ -830,6 +830,9 @@ def review_image(
     counts["images_reviewed_clean"] = sum(
         1 for row in images if anonymize.image_reviewed_clean(row)
     )
+    counts["image_pending"] = sum(
+        1 for row in images if anonymize.image_review_status(row) == anonymize.IMAGE_REVIEW_OCR_DETECTED
+    )
     job.counts = counts
     job.status = "confirming"
     job.message = (
@@ -852,6 +855,63 @@ def _image_replacements_for_rescan(job: AnonymizationJob) -> dict[str, str]:
             if key:
                 result[str(key)] = str(sha)
     return result
+
+
+def _restore_image_reviews(scan: Any, stored_images: dict[str, dict[str, Any]]) -> None:
+    """重建扫描后回填人工图片复核结论（reviewed_clean / flagged）。
+
+    * reviewed_clean：图片 OCR 无敏感命中时保留人工确认结论；
+    * flagged：图片被人工标记含身份信息/Logo → 必须替换，补一条高风险
+      holding finding（防止复核标记在 apply 重建时被 OCR 未命中覆盖）。
+    """
+
+    for image in scan.images:
+        prior = stored_images.get(str(image.get("part") or ""))
+        if not prior:
+            continue
+        if image.get("replacement_sha256"):
+            continue
+        status = str(prior.get("review_status") or "")
+        if status not in {
+            anonymize.IMAGE_REVIEW_REVIEWED_CLEAN,
+            anonymize.IMAGE_REVIEW_OCR_DETECTED,
+        }:
+            continue
+        image["review_note"] = prior.get("review_note", "")
+        image["reviewed_by"] = prior.get("reviewed_by", "")
+        image["reviewed_at"] = prior.get("reviewed_at", "")
+        if image.get("has_findings"):
+            image["review_status"] = anonymize.IMAGE_REVIEW_OCR_DETECTED
+            continue
+        if status == anonymize.IMAGE_REVIEW_REVIEWED_CLEAN:
+            image["review_status"] = anonymize.IMAGE_REVIEW_REVIEWED_CLEAN
+            continue
+        image["has_findings"] = True
+        image["review_status"] = anonymize.IMAGE_REVIEW_OCR_DETECTED
+        if any(
+            isinstance(f.image, dict) and f.image.get("part") == image.get("part")
+            for f in scan.findings
+        ):
+            continue
+        finding = anonymize.Finding(
+            category="image_review",
+            risk=RISK_HIGH,
+            action=ACTION_KEEP_FLAG,
+            suggested_action=ACTION_KEEP_FLAG,
+            matched_text=str(image.get("media") or image.get("part") or "image"),
+            placeholder="",
+            location=f"image:{image.get('media') or image.get('part')}",
+            finding_id=anonymize.assign_finding_id(
+                "image_review", str(image.get("media") or image.get("part") or "")
+            ),
+            occurrences=1,
+            rule_label="图片人工复核",
+            context="人工复核标记：图片含身份信息/Logo，需替换图片",
+            image=image,
+            requires_image_replacement=True,
+        )
+        finding.verdict = "kept"
+        scan.collector.findings[(finding.category, finding.matched_text)] = finding
 
 
 def apply_sanitization(
@@ -884,6 +944,13 @@ def apply_sanitization(
     terms = normalize_custom_terms(job.custom_terms)
     ocr = _ocr_runner()
     replacements_for_rescan = _image_replacements_for_rescan(job)
+    # 人工复核结论（reviewed_clean / flagged）：重建扫描时原样保留，
+    # 否则 apply 时会丢失人工复核结论（复核通过仍卡 pending，flagged 漏检）。
+    stored_images = {
+        str(row.get("part") or ""): dict(row)
+        for row in _job_images(job)
+        if isinstance(row, dict)
+    }
     # 重建 ScanResult：与扫描阶段使用同一 OCR 能力与规则，并带上人工替换标记。
     scan = scan_docx(
         job.source_stored_path,
@@ -891,6 +958,7 @@ def apply_sanitization(
         ocr=ocr,
         image_replacements=replacements_for_rescan,
     )
+    _restore_image_reviews(scan, stored_images)
     rows = {
         row.finding_id: row
         for row in db.scalars(
@@ -1020,6 +1088,39 @@ def apply_sanitization(
             item["applied_action"] = "replace"
             item["replaced_image"] = True
         findings_payload.append(item)
+    # 人工复核 flagged 的图片（apply 重建时补出的 holding finding）落库留存：
+    # 复核 API 只把标记写入 report.images，findings 行在此补齐（幂等）。
+    existing_ids = {str(item.get("id") or "") for item in findings_payload}
+    for finding in scan.findings:
+        if finding.category != "image_review":
+            continue
+        item = finding.to_dict()
+        item["applied_action"] = ACTION_KEEP_FLAG
+        findings_payload.append(item)
+        if str(item.get("id") or "") in existing_ids:
+            continue
+        if not any(
+            str(row.finding_id) == str(item.get("id") or "")
+            for row in rows.values()
+        ):
+            db.add(
+                AnonymizationFinding(
+                    job_id=job.id,
+                    project_id=job.project_id,
+                    finding_id=str(item.get("id") or ""),
+                    category=str(item.get("category") or ""),
+                    risk=str(item.get("risk") or ""),
+                    action=str(item.get("action") or ""),
+                    matched_text=str(item.get("matched_text") or ""),
+                    placeholder=str(item.get("placeholder") or ""),
+                    location=str(item.get("location") or ""),
+                    occurrences=int(item.get("occurrences") or 1),
+                    rule_label=str(item.get("rule_label") or item.get("category") or ""),
+                    context=str(item.get("context") or item.get("note") or "")[:500],
+                    verdict="kept",
+                    note="人工复核标记需替换图片",
+                )
+            )
     job.findings = findings_payload
 
     images = _job_images(job)

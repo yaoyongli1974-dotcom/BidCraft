@@ -385,3 +385,61 @@ def test_delivery_qa_surfaces_review_pending(client, tmp_path):
     rule_ids = {item.get("rule_id") for item in findings}
     assert "DQ-ANONYMIZATION-UNCHECKED" in rule_ids, findings
     assert stats.get("measured") is True
+
+
+# ---------------------------------------------------------------- apply 重建保留复核结论
+
+
+def test_apply_preserves_reviewed_clean_and_passes(client, tmp_path):
+    """人工复核 reviewed_clean 后 apply 不得把结论丢回 pending_review。"""
+
+    test_client, project_id = client
+    docx = _make_image_docx(
+        tmp_path / "bid.docx", [("scene.png", _png())], text="施工组织方案正文"
+    )
+    job = _scan_job(test_client, project_id, docx)
+    assert job["counts"]["images_review_pending"] == 1
+    resp = test_client.post(
+        f"/projects/{project_id}/anonymization/{job['id']}/images/review",
+        json={"part": "word/media/scene.png", "decision": "reviewed_clean", "note": "目测无身份信息"},
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["counts"]["images_review_pending"] == 0
+    resp = test_client.post(
+        f"/projects/{project_id}/anonymization/{job['id']}/confirm",
+        json={"verdicts": [{"id": item["id"], "verdict": "confirmed"} for item in job["findings"]]},
+    )
+    assert resp.status_code == 200, resp.text
+    resp = test_client.post(f"/projects/{project_id}/anonymization/{job['id']}/apply", json={})
+    assert resp.status_code == 200, resp.text
+    applied = resp.json()
+    assert applied["status"] == "applied"
+    assert applied["passed"] is True, applied.get("message")
+    assert applied["counts"].get("images_review_pending", 0) == 0
+    assert applied["counts"].get("images_reviewed_clean", 0) >= 1
+    assert applied["sanitized_sha256"]
+    assert applied["images"][0]["review_status"] == "reviewed_clean"
+
+
+def test_apply_keeps_flagged_image_blocking(client, tmp_path):
+    """人工复核 flagged（图片含身份信息）后 apply 不得通过，且保留拦截证据。"""
+
+    test_client, project_id = client
+    docx = _make_image_docx(
+        tmp_path / "bid.docx", [("scene.png", _png())], text="施工组织方案正文"
+    )
+    job = _scan_job(test_client, project_id, docx)
+    resp = test_client.post(
+        f"/projects/{project_id}/anonymization/{job['id']}/images/review",
+        json={"part": "word/media/scene.png", "decision": "flagged", "note": "含公司盖章"},
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["counts"]["images_review_required"] == 1
+    resp = test_client.post(f"/projects/{project_id}/anonymization/{job['id']}/apply", json={})
+    assert resp.status_code == 200, resp.text
+    applied = resp.json()
+    assert applied["passed"] is False
+    assert applied["counts"].get("images_review_required", 0) == 1
+    assert applied["images"][0]["review_status"] == "ocr_detected"
+    flagged = [f for f in applied["findings"] if f["category"] == "image_review"]
+    assert flagged and flagged[0]["risk"] == "high"
