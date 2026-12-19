@@ -228,7 +228,10 @@ jobs:
   python-tests:
     name: python (pytest + regression)
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    # v0.35.3 RC2：测试套件约 3300 用例，GitHub 托管 runner 上本地 16.7 分钟的
+    # 全量测试约需 26-28 分钟；25 分钟超时会在 93% 处被取消（run 50428997765）。
+    # 仅放宽超时，不跳过/删减任何测试。
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
