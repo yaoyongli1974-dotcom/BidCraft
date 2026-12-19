@@ -9,7 +9,15 @@ from __future__ import annotations
 
 from typing import Any
 
-from .anonymize import ScanResult, sha256_file  # noqa: F401 - 便于调用方同点导入
+from .anonymize import (  # noqa: F401 - 便于调用方同点导入
+    IMAGE_REVIEW_OCR_DETECTED,
+    IMAGE_REVIEW_PENDING,
+    IMAGE_REVIEW_REPLACED,
+    IMAGE_REVIEW_REVIEWED_CLEAN,
+    ScanResult,
+    image_review_status,
+    sha256_file,
+)
 from .anonymize_rules import (
     ACTION_KEEP_FLAG,
     RISK_HIGH,
@@ -43,18 +51,33 @@ def build_scan_report(
         and item.get("verdict") != "rejected"
     ]
     unchecked_images = int(counts.get("images_unchecked") or 0)
+    image_records = list(scan.images)
+    review_pending = sum(
+        1
+        for item in image_records
+        if item.get("ocr_status") not in {"unchecked", "failed"}
+        and image_review_status(item) == IMAGE_REVIEW_PENDING
+    )
+    review_required = sum(
+        1 for item in image_records if image_review_status(item) == IMAGE_REVIEW_OCR_DETECTED
+    )
+    # v0.35.3 RC2 合并验证（OCR-1）：OCR 已执行但未命中的图片不能直接视为安全
+    # （真实环境 OCR 召回并非 100%），必须由人工复核确认（reviewed_clean）或
+    # 人工替换（replaced）。因此未复核图片也阻断「通过」判定。
     passed = (
         not high_pending
         and counts["pending"] == 0
         and not image_pending
         and unchecked_images == 0
+        and review_pending == 0
+        and review_required == 0
     )
     return {
         "rules_version": RULES_VERSION,
         "source_filename": source_filename,
         "source_sha256": source_sha256,
         "ocr_enabled": ocr_enabled,
-        "images": scan.images,
+        "images": image_records,
         "findings": findings,
         "counts": counts,
         "unchecked": scan.unchecked,
@@ -62,6 +85,8 @@ def build_scan_report(
         "high_risk_unconfirmed": len(high_pending),
         "image_pending": len(image_pending),
         "unchecked_images": unchecked_images,
+        "review_pending_images": review_pending,
+        "review_required_images": review_required,
         "passed": passed,
     }
 
@@ -90,12 +115,27 @@ def build_apply_report(
 
     unchecked = list(unchecked or [])
     images = list(images or [])
-    images_replaced = [item for item in images if item.get("replacement_sha256")]
+    images_replaced = [
+        item for item in images if image_review_status(item) == IMAGE_REVIEW_REPLACED
+    ]
     images_unchecked = [
         item
         for item in unchecked
-        if item.get("kind") == "image_ocr" and item.get("unchecked")
+        if item.get("kind") == "image_ocr"
+        and item.get("unchecked")
+        and not str(item.get("part") or "").strip() in {
+            str(row.get("part") or "") for row in images_replaced
+        }
     ]
+    review_pending = sum(
+        1 for item in images if image_review_status(item) == IMAGE_REVIEW_PENDING
+    )
+    review_required = sum(
+        1 for item in images if image_review_status(item) == IMAGE_REVIEW_OCR_DETECTED
+    )
+    reviewed_clean = sum(
+        1 for item in images if image_review_status(item) == IMAGE_REVIEW_REVIEWED_CLEAN
+    )
     image_pending = [
         item
         for item in findings
@@ -116,19 +156,25 @@ def build_apply_report(
         "images_unchecked": len(images_unchecked),
         "images_replaced": len(images_replaced),
         "images_pending_replace": len(image_pending),
+        "images_review_pending": review_pending,
+        "images_review_required": review_required,
+        "images_reviewed_clean": reviewed_clean,
     }
     high_unconfirmed = [
         item
         for item in findings
         if item.get("risk") == RISK_HIGH and item.get("applied_action") == ACTION_KEEP_FLAG
     ]
-    # 通过条件：格式校验通过 + 无残留 + 无未确认高风险 + 无待替换图片 + 无 OCR 未检查。
+    # 通过条件：格式校验通过 + 无残留 + 无未确认高风险 + 无待替换图片 +
+    # 无 OCR 未检查 + 无待人工复核图片（OCR 未命中 ≠ 图片安全）。
     passed = (
         bool(validation.get("valid"))
         and not residual
         and not high_unconfirmed
         and not image_pending
         and not images_unchecked
+        and review_pending == 0
+        and review_required == 0
         and bool(sanitized_sha256)
     )
     return {
@@ -144,6 +190,9 @@ def build_apply_report(
         "unchecked": unchecked,
         "image_pending": len(image_pending),
         "images_unchecked": len(images_unchecked),
+        "review_pending_images": review_pending,
+        "review_required_images": review_required,
+        "reviewed_clean_images": reviewed_clean,
         "passed": passed,
     }
 
@@ -179,7 +228,9 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"- 图片：共 {counts.get('images_total', 0)} 张，"
             f"已检查 {counts.get('images_checked', 0)} 张，"
             f"未检查 {counts.get('images_unchecked', 0)} 张，"
-            f"人工替换 {counts.get('images_replaced', 0)} 张"
+            f"人工替换 {counts.get('images_replaced', 0)} 张，"
+            f"待人工复核 {counts.get('images_review_pending', 0)} 张，"
+            f"生效待替换 {counts.get('images_review_required', 0)} 张"
         ),
         "",
         "## 发现明细",

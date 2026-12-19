@@ -1059,7 +1059,18 @@ def _anonymization_findings(
     residual = list(matched.residual or [])
     images_unchecked = int(counts.get("images_unchecked") or 0)
     image_pending = int(counts.get("image_pending") or counts.get("images_pending_replace") or 0)
-    if pending or unchecked or residual or image_pending or images_unchecked or not matched.passed:
+    image_review_pending = int(counts.get("images_review_pending") or 0)
+    image_review_required = int(counts.get("images_review_required") or 0)
+    if (
+        pending
+        or unchecked
+        or residual
+        or image_pending
+        or images_unchecked
+        or image_review_pending
+        or image_review_required
+        or not matched.passed
+    ):
         rows = list(
             db.scalars(
                 select(AnonymizationFinding)
@@ -1120,14 +1131,29 @@ def _anonymization_findings(
                     needs_manual=True,
                 )
             )
-        if image_pending:
+        if image_pending or image_review_required:
+            count_replace = max(image_pending, image_review_required)
             findings.append(
                 _finding(
                     "DQ-ANONYMIZATION-UNCHECKED",
                     "critical",
                     "图片内身份信息尚未完成替换脱敏",
-                    f"有 {image_pending} 张图片识别出身份信息或 Logo，但尚未人工替换图片",
+                    f"有 {count_replace} 张图片识别出身份信息或 Logo，但尚未人工替换图片",
                     "在暗标检查页上传替换后的图片并重新生成脱敏副本",
+                    needs_manual=True,
+                )
+            )
+        if image_review_pending:
+            findings.append(
+                _finding(
+                    "DQ-ANONYMIZATION-UNCHECKED",
+                    "critical",
+                    "图片未经人工复核",
+                    (
+                        f"有 {image_review_pending} 张图片 OCR 未命中敏感信息，但 OCR 召回并非 100%，"
+                        "未经人工复核不能视为通过"
+                    ),
+                    "在暗标检查页逐张复核图片内容（确认无身份信息/Logo 或上传替换图片）后重新生成脱敏副本",
                     needs_manual=True,
                 )
             )

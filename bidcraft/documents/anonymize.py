@@ -446,6 +446,20 @@ class _Collector:
         record.setdefault("filename", "")
         record.setdefault("width", 0)
         record.setdefault("height", 0)
+        # v0.35.3 RC2 合并验证（OCR-1）：OCR「已执行但未命中」不等于「图片安全」。
+        # 真实环境 OCR 召回并非 100%（RC2 实测把「林若川」识别为「林若咱」），
+        # 因此未替换图片一律要求人工复核图片内容后才可视为通过：
+        #   * replaced          → 人工替换图片（替换图已复核）
+        #   * reviewed_clean    → 人工复核确认图片不含身份信息/Logo
+        #   * pending_review    → 待人工复核（默认：OCR 未命中/无文字/未配置）
+        #   * ocr_detected      → OCR 命中敏感信息（必须替换图片）
+        if not record.get("review_status"):
+            if record.get("replacement_sha256"):
+                record["review_status"] = IMAGE_REVIEW_REPLACED
+            elif record.get("has_findings"):
+                record["review_status"] = IMAGE_REVIEW_OCR_DETECTED
+            else:
+                record["review_status"] = IMAGE_REVIEW_PENDING
         self.images.append(record)
         return record
 
@@ -488,6 +502,16 @@ class _Collector:
             and not item.get("replacement_sha256")
             and item.get("ocr_status") in {"ok", "text_found"}
         )
+        review_pending = sum(
+            1
+            for item in records
+            if item.get("ocr_status") not in {"unchecked", "failed"}
+            and image_review_status(item) == IMAGE_REVIEW_PENDING
+        )
+        review_required = image_review_required(records)
+        reviewed_clean = sum(
+            1 for item in records if image_review_status(item) == IMAGE_REVIEW_REVIEWED_CLEAN
+        )
         return {
             "total": total,
             "checked": checked,
@@ -495,6 +519,9 @@ class _Collector:
             "failed": failed,
             "replaced": replaced,
             "pending_replace": pending_replace,
+            "review_pending": review_pending,
+            "review_required": review_required,
+            "reviewed_clean": reviewed_clean,
         }
 
     def add_match(
@@ -591,6 +618,60 @@ class _Collector:
 
 RISK_MEDIUM = "medium"
 
+#: v0.35.3 RC2 合并验证：图片人工复核状态（OCR 未命中 ≠ 通过）。
+IMAGE_REVIEW_PENDING = "pending_review"
+IMAGE_REVIEW_REVIEWED_CLEAN = "reviewed_clean"
+IMAGE_REVIEW_REPLACED = "replaced"
+IMAGE_REVIEW_OCR_DETECTED = "ocr_detected"
+IMAGE_REVIEW_STATUSES = (
+    IMAGE_REVIEW_PENDING,
+    IMAGE_REVIEW_REVIEWED_CLEAN,
+    IMAGE_REVIEW_REPLACED,
+    IMAGE_REVIEW_OCR_DETECTED,
+)
+
+
+def image_review_status(record: dict[str, Any]) -> str:
+    """图片当前复核状态（兼容无 review_status 的历史记录：未替换即待复核）。
+
+    * 替换图片但替换内容复核失败（replacement_recheck == failed）→ 待替换；
+    * 已人工替换且复核通过 → replaced；
+    * OCR 命中敏感信息且未替换 → ocr_detected（必须替换）；
+    * 人工复核确认无身份信息 → reviewed_clean；
+    * 其余（OCR 未命中/无文字/未配置/历史记录）→ pending_review（OCR 未命中 ≠ 安全）。
+    """
+
+    if record.get("replacement_sha256"):
+        if str(record.get("replacement_recheck") or "") == "failed":
+            return IMAGE_REVIEW_OCR_DETECTED
+        return IMAGE_REVIEW_REPLACED
+    status = str(record.get("review_status") or "")
+    if status in {IMAGE_REVIEW_PENDING, IMAGE_REVIEW_REVIEWED_CLEAN, IMAGE_REVIEW_OCR_DETECTED}:
+        if status == IMAGE_REVIEW_REVIEWED_CLEAN and record.get("has_findings"):
+            return IMAGE_REVIEW_OCR_DETECTED
+        return status
+    if record.get("has_findings"):
+        return IMAGE_REVIEW_OCR_DETECTED
+    return IMAGE_REVIEW_PENDING
+
+
+def image_reviewed_clean(record: dict[str, Any]) -> bool:
+    """图片已被认可（人工替换且复核通过，或人工确认不含身份信息）。"""
+
+    return image_review_status(record) in {IMAGE_REVIEW_REPLACED, IMAGE_REVIEW_REVIEWED_CLEAN}
+
+
+def image_review_pending(records: list[dict[str, Any]]) -> int:
+    """已检查（OCR 已执行）但尚未人工复核、也未被替换/未命中敏感信息的图片数。"""
+
+    return sum(1 for item in records if image_review_status(item) == IMAGE_REVIEW_PENDING)
+
+
+def image_review_required(records: list[dict[str, Any]]) -> int:
+    """OCR 命中敏感信息但尚未完成替换的图片数（含替换图复核失败）。"""
+
+    return sum(1 for item in records if image_review_status(item) == IMAGE_REVIEW_OCR_DETECTED)
+
 
 class ScanResult:
     """扫描结果：发现列表 + 统计 + 隐患日志。"""
@@ -638,6 +719,9 @@ class ScanResult:
             "images_ocr_failed": stats["failed"],
             "images_replaced": stats["replaced"],
             "images_pending_replace": stats["pending_replace"],
+            "images_review_pending": stats["review_pending"],
+            "images_review_required": stats["review_required"],
+            "images_reviewed_clean": stats["reviewed_clean"],
         }
 
 
@@ -971,13 +1055,17 @@ def _scan_images(
         if replacement_sha:
             record["ocr_status"] = "replaced"
             record["replacement_sha256"] = replacement_sha
+            record["review_status"] = IMAGE_REVIEW_REPLACED
             replaced_data = replacement_bytes.get(base) or replacement_bytes.get(name)
             if replaced_data is not None and ocr is not None:
+                # v0.35.3 RC2 合并验证：替换图片也必须经过 OCR 复核；
+                # OCR 失败或替换图仍命中身份信息时，替换不视为完成。
                 try:
                     replaced_text = ocr(replaced_data, name) or ""
                 except Exception:  # noqa: BLE001 - 替换图片 OCR 失败按未检查
                     record["ocr_status"] = "failed"
                     record["ocr_error"] = "替换图片 OCR 失败"
+                    record["replacement_recheck"] = "failed"
                     collector.unchecked.append(
                         {
                             "kind": "image_ocr",
@@ -996,6 +1084,7 @@ def _scan_images(
                     record["has_findings"] = True
                     record["ocr_status"] = "ok"
                     record["ocr_result"] = "text_found"
+                    record["replacement_recheck"] = "failed"
                     for match in matches:
                         finding = collector.add_match(
                             _TextContext(location=f"image_ocr:{base}", text=replaced_text),
@@ -1005,8 +1094,12 @@ def _scan_images(
                         finding.requires_image_replacement = True
                         finding.risk = RISK_HIGH
                         finding.image = record
+                        finding.replacement_sha256 = ""
+                        finding.replaced_by = ""
+                        finding.replaced_at = ""
                 else:
                     record["ocr_status"] = "replaced"
+                    record["replacement_recheck"] = "ok"
             collector.register_image(record)
             continue
         # 2) 原图 Logo 线索（仅未替换时）。
@@ -1015,6 +1108,7 @@ def _scan_images(
             label = logo_labels[0] if logo_labels else base
             record["logo_hint"] = label
             record["has_findings"] = True
+            record["review_status"] = IMAGE_REVIEW_OCR_DETECTED
             collector.add_image_finding(record)
         # 3) 原图 OCR（不可用 → unchecked）。
         if ocr is None:
@@ -1055,6 +1149,7 @@ def _scan_images(
         matches = _find_matches(text, compiled)
         if matches:
             record["has_findings"] = True
+            record["review_status"] = IMAGE_REVIEW_OCR_DETECTED
             for match in matches:
                 finding = collector.add_match(
                     _TextContext(location=f"image_ocr:{base}", text=text),

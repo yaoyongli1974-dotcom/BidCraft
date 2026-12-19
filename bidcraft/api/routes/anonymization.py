@@ -32,6 +32,7 @@ from ...models import AnonymizationJob, Job  # noqa: F401,E402
 from ..schemas import (  # noqa: E402
     AnonymizationApplyRequest,
     AnonymizationConfirmRequest,
+    AnonymizationImageReview,
     AnonymizationScanRequest,
 )
 from ..shared import (  # noqa: F401,E402
@@ -435,6 +436,46 @@ async def anonymization_replace_image(
                 "filename": filename,
                 "size": len(data),
                 "replacement_sha256": anon_service.anonymize._sha256_bytes(data),
+            },
+        )
+        return anon_service.job_payload(job)
+
+
+@router.post("/projects/{ref}/anonymization/{job_id}/images/review")
+def anonymization_review_image(
+    ref: str,
+    job_id: str,
+    payload: AnonymizationImageReview,
+) -> dict[str, Any]:
+    """人工复核图片：OCR 未命中不等于图片安全，必须显式确认或标记需替换。"""
+
+    with session_scope() as db:
+        project, role = _project(db, ref)
+        _require_write(role)
+        job = anon_service.load_job(db, project.id, job_id)
+        try:
+            job = anon_service.review_image(
+                db,
+                job,
+                part=payload.part,
+                media=payload.media,
+                decision=payload.decision,
+                note=payload.note,
+                actor=_actor(),
+            )
+        except AnonymizationError as exc:
+            if exc.status == 404:
+                raise
+            raise _error(exc) from exc
+        audit(
+            db,
+            project.id,
+            "anonymization.image_review",
+            {
+                "job_id": job.id,
+                "part": payload.part or payload.media,
+                "decision": payload.decision,
+                "review_pending": int((job.counts or {}).get("images_review_pending") or 0),
             },
         )
         return anon_service.job_payload(job)

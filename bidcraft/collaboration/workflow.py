@@ -364,17 +364,71 @@ def _condition_blind_check(db: Session, project: Project) -> dict[str, Any]:
             False,
             "最近一次暗标检查未通过（存在未确认高风险/残留/未检查图片）",
         )
-    # 图片未检查/待替换的暗标任务不得作为最终交付依据（v0.35.3 P1）：
+    # 图片未检查/待替换/待人工复核的暗标任务不得作为最终交付依据（v0.35.3 P1）：
     # job.passed 只反映任务自身判定，这里对报告中的图片统计做二次校验，
     # 防止历史任务在规则升级后仍以旧结论通过。
+    job_counts = job.counts if isinstance(job.counts, dict) else {}
     job_report = job.report if isinstance(job.report, dict) else {}
-    job_images = job_report.get("images") if isinstance(job_report.get("images"), dict) else {}
-    unchecked_images = int(job_images.get("unchecked") or 0) + int(job_images.get("image_pending") or 0)
+    report_images = job_report.get("images")
+    image_records: list[dict[str, Any]] = (
+        [r for r in report_images if isinstance(r, dict)] if isinstance(report_images, list) else []
+    )
+    from ..documents.anonymize import (
+        IMAGE_REVIEW_OCR_DETECTED,
+        IMAGE_REVIEW_PENDING,
+        image_review_status,
+    )
+
+    unchecked_images = int(job_counts.get("images_unchecked") or 0) or sum(
+        1
+        for r in image_records
+        if r.get("ocr_status") in {"unchecked", "failed"} and not r.get("replacement_sha256")
+    )
+    # 兼容历史数据：无 review_status 的未替换图片 → 视为待人工复核（必须显式复核才可交付）
+    if image_records:
+        review_pending = sum(
+            1
+            for r in image_records
+            if r.get("ocr_status") not in {"unchecked", "failed"}
+            and image_review_status(r) == IMAGE_REVIEW_PENDING
+        )
+        review_required = sum(
+            1 for r in image_records if image_review_status(r) == IMAGE_REVIEW_OCR_DETECTED
+        )
+        # 旧记录（无 counts/review 字段）有 finding 但无 review_status 也视为待替换
+        if review_required == 0:
+            review_required = sum(
+                1
+                for r in image_records
+                if r.get("has_findings") and not r.get("replacement_sha256")
+            )
+    else:
+        review_pending = int(job_counts.get("images_review_pending") or 0)
+        review_required = int(
+            job_counts.get("images_review_required")
+            or job_counts.get("images_pending_replace")
+            or job_counts.get("image_pending")
+            or 0
+        )
     if unchecked_images > 0:
         return _condition(
             "blind_check",
             False,
-            f"暗标图片存在 {unchecked_images} 个未检查/待替换项，请先完成图片检查或替换",
+            f"暗标图片存在 {unchecked_images} 个未检查项，请先完成图片 OCR 检查或人工替换图片",
+            sanitized_sha256=job.sanitized_sha256,
+        )
+    if review_required > 0:
+        return _condition(
+            "blind_check",
+            False,
+            f"暗标图片存在 {review_required} 张图片内身份信息/Logo 待替换，请上传替换图片后重新生成脱敏副本",
+            sanitized_sha256=job.sanitized_sha256,
+        )
+    if review_pending > 0:
+        return _condition(
+            "blind_check",
+            False,
+            f"暗标图片存在 {review_pending} 张待人工复核（OCR 未命中不等于图片安全），请人工复核或替换图片后重新生成脱敏副本",
             sanitized_sha256=job.sanitized_sha256,
         )
     if not job.sanitized_sha256:

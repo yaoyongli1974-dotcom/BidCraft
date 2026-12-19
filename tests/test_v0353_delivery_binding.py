@@ -437,7 +437,20 @@ def test_final_blocked_when_images_unchecked(ctx):
     resp = owner.post(f"/projects/{p}/export", json={"format": "docx", "purpose": "final"})
     _assert_blocked(ctx, resp, must_contain=("暗标",))
     # 即使 passed 被错误置 True，只要报告记录 images.unchecked>0，条件也不得放行
-    _set_latest_anon(p, passed=True, report={"images": {"total": 1, "checked": 0, "unchecked": 1}})
+    _set_latest_anon(
+        p,
+        passed=True,
+        report={
+            "images": [
+                {
+                    "part": "word/media/image1.png",
+                    "media": "image1.png",
+                    "ocr_status": "unchecked",
+                    "has_findings": False,
+                }
+            ]
+        },
+    )
     from bidcraft.collaboration.workflow import _condition_blind_check
 
     with session_scope() as s:

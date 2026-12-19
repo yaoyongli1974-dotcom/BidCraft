@@ -379,6 +379,9 @@ def _scan_message(counts: dict[str, Any]) -> str:
     message = f"扫描完成：发现 {total} 类敏感信息（高风险 {high} 类）"
     if unchecked:
         message += f"；{unchecked} 张图片未检查（OCR 不可用）"
+    review_pending = int(counts.get("images_review_pending") or 0)
+    if review_pending:
+        message += f"；{review_pending} 张图片待人工复核（OCR 未命中不等于图片安全）"
     return message
 
 
@@ -555,6 +558,10 @@ def _job_images(job: AnonymizationJob) -> list[dict[str, Any]]:
         if not isinstance(image, dict) or not image.get("part"):
             continue
         record = records.setdefault(str(image["part"]), dict(image))
+        for key, value in image.items():
+            record.setdefault(key, value)
+        if image.get("review_status") and not record.get("review_status"):
+            record["review_status"] = image["review_status"]
         record.setdefault("ocr_status", image.get("ocr_status") or "unchecked")
         record.setdefault("ocr_text", image.get("ocr_text") or "")
         record.setdefault("sha256", image.get("sha256") or "")
@@ -566,6 +573,10 @@ def _job_images(job: AnonymizationJob) -> list[dict[str, Any]]:
         elif item.get("requires_image_replacement"):
             record["has_findings"] = True
             record.setdefault("pending_replace", True)
+    # v0.35.3 RC2 合并验证：为每条图片记录补全 review_status（兼容历史数据）。
+    for record in records.values():
+        if record.get("review_status") not in anonymize.IMAGE_REVIEW_STATUSES:
+            record["review_status"] = anonymize.image_review_status(record)
     return list(records.values())
 
 
@@ -667,6 +678,7 @@ def replace_image(
             "replacement_stored_name": stored_name,
             "replaced_by": actor_name,
             "replaced_at": clock.iso_beijing(replaced_at),
+            "review_status": anonymize.IMAGE_REVIEW_REPLACED,
         }
     )
     item["image"] = image
@@ -700,6 +712,7 @@ def replace_image(
                     "replacement_stored_name": stored_name,
                     "replaced_by": actor_name,
                     "replaced_at": clock.iso_beijing(replaced_at),
+                    "review_status": anonymize.IMAGE_REVIEW_REPLACED,
                 }
             )
             other["image"] = other_image
@@ -720,6 +733,7 @@ def replace_image(
                     "replaced_by": actor_name,
                     "replaced_at": clock.iso_beijing(replaced_at),
                     "has_findings": True,
+                    "review_status": anonymize.IMAGE_REVIEW_REPLACED,
                 }
             )
     report["images"] = images
@@ -733,9 +747,95 @@ def replace_image(
         and not row.get("replacement_sha256")
         and row.get("ocr_status") in {"ok", "text_found"}
     )
+    counts["images_review_pending"] = anonymize.image_review_pending(images)
     job.counts = counts
     job.status = "confirming"
     job.message = f"已替换图片（{image.get('media') or image_part}）"
+    db.flush()
+    return job
+
+
+def review_image(
+    db: Session,
+    job: AnonymizationJob,
+    *,
+    part: str = "",
+    media: str = "",
+    decision: str = "reviewed_clean",
+    note: str = "",
+    actor: str = "",
+) -> AnonymizationJob:
+    """人工复核图片（OCR 未命中也必须由人确认图片不含身份信息/Logo）。
+
+    v0.35.3 RC2 合并验证（OCR-1）：OCR「已执行但无命中」不等于「图片安全」
+    （真实环境 OCR 召回并非 100%）。未替换图片必须显式复核：
+    ``reviewed_clean``（确认无身份信息）或 ``flagged``（发现身份信息 → 必须替换）。
+    已替换图片（replacement_sha256 存在）自动为 replaced，无需复核。
+    """
+
+    if job.status not in {"scanned", "confirming"}:
+        raise AnonymizationError(409, "当前状态不允许图片复核，请先完成扫描")
+    decision_value = str(decision or "").strip()
+    if decision_value not in {"reviewed_clean", "flagged"}:
+        raise AnonymizationError(400, "decision 只能是 reviewed_clean/flagged")
+    target_key = str(part or media or "").strip()
+    if not target_key:
+        raise AnonymizationError(400, "请提供图片 part 或 media")
+    report = dict(job.report or {})
+    images = [dict(row) for row in (report.get("images") or []) if isinstance(row, dict)]
+    matched = False
+    now = clock.iso_beijing(_utcnow())
+    for row in images:
+        row_part = str(row.get("part") or "")
+        row_media = str(row.get("media") or "")
+        if target_key not in {row_part, row_media, f"word/media/{row_media}"}:
+            continue
+        if row.get("replacement_sha256"):
+            raise AnonymizationError(409, "该图片已人工替换，无需复核")
+        if decision_value == "flagged":
+            row["has_findings"] = True
+            row["review_status"] = anonymize.IMAGE_REVIEW_OCR_DETECTED
+        else:
+            row["review_status"] = anonymize.IMAGE_REVIEW_REVIEWED_CLEAN
+        row["review_note"] = str(note or "")[:500]
+        row["reviewed_by"] = actor or "system"
+        row["reviewed_at"] = now
+        matched = True
+    if not matched:
+        raise AnonymizationError(404, "图片记录不存在")
+    report["images"] = images
+    job.report = report
+    # 把复核状态同步到 job.findings 的 image 对象（若有）
+    snapshots = [dict(item) if isinstance(item, dict) else item for item in (job.findings or [])]
+    by_part = {str(row.get("part") or ""): row for row in images}
+    for item in snapshots:
+        if not isinstance(item, dict):
+            continue
+        image = item.get("image")
+        if not isinstance(image, dict):
+            continue
+        fresh = by_part.get(str(image.get("part") or ""))
+        if fresh is None:
+            continue
+        image = dict(image)
+        image["review_status"] = fresh.get("review_status")
+        image["review_note"] = fresh.get("review_note", "")
+        image["reviewed_by"] = fresh.get("reviewed_by", "")
+        image["reviewed_at"] = fresh.get("reviewed_at", "")
+        item["image"] = image
+    job.findings = snapshots
+    counts = dict(job.counts or {})
+    counts["images_review_pending"] = anonymize.image_review_pending(images)
+    counts["images_review_required"] = anonymize.image_review_required(images)
+    counts["images_reviewed_clean"] = sum(
+        1 for row in images if anonymize.image_reviewed_clean(row)
+    )
+    job.counts = counts
+    job.status = "confirming"
+    job.message = (
+        f"已人工复核图片（{target_key}）："
+        + ("确认无身份信息" if decision_value == "reviewed_clean" else "标记发现身份信息，需替换图片")
+    )
     db.flush()
     return job
 
@@ -934,6 +1034,13 @@ def apply_sanitization(
                 continue
             row["ocr_status"] = fresh.get("ocr_status") or row.get("ocr_status") or "unchecked"
             row["ocr_text"] = fresh.get("ocr_text") or row.get("ocr_text") or ""
+            # v0.35.3 RC2 合并验证：复扫命中敏感信息必然待替换；人工复核结论保留，
+            # 未复核的图片保持 pending_review（不得因 OCR 未命中而通过）。
+            if fresh.get("has_findings"):
+                row["has_findings"] = True
+                row["review_status"] = anonymize.IMAGE_REVIEW_OCR_DETECTED
+            elif not row.get("review_status"):
+                row["review_status"] = fresh.get("review_status") or anonymize.IMAGE_REVIEW_PENDING
         # 复扫中新出现的图片（理论上不会出现）追加进去
         known = {str(row.get("part") or "") for row in images}
         for part, fresh in by_part.items():
@@ -945,26 +1052,37 @@ def apply_sanitization(
         "checked": sum(
             1
             for row in images
-            if row.get("replacement_sha256") or row.get("ocr_status") in {"ok", "no_text"}
+            if row.get("ocr_status") not in {"unchecked", "failed", None, ""}
         ),
         "unchecked": sum(
             1
             for row in images
-            if not row.get("replacement_sha256")
-            and row.get("ocr_status") in {"unchecked", "failed", None, ""}
+            if row.get("ocr_status") in {"unchecked", "failed", None, ""}
+            and not row.get("replacement_sha256")
         ),
         "failed": sum(
             1
             for row in images
-            if not row.get("replacement_sha256") and row.get("ocr_status") == "failed"
+            if not row.get("replacement_sha256")
+            and row.get("ocr_status") == "failed"
+            and anonymize.image_review_status(row) != anonymize.IMAGE_REVIEW_OCR_DETECTED
         ),
-        "replaced": sum(1 for row in images if row.get("replacement_sha256")),
+        "replaced": sum(
+            1
+            for row in images
+            if anonymize.image_review_status(row) == anonymize.IMAGE_REVIEW_REPLACED
+        ),
         "pending_replace": sum(
             1
             for row in images
-            if row.get("has_findings")
-            and not row.get("replacement_sha256")
-            and row.get("ocr_status") in {"ok", "text_found"}
+            if anonymize.image_review_status(row) == anonymize.IMAGE_REVIEW_OCR_DETECTED
+        ),
+        "review_pending": anonymize.image_review_pending(images),
+        "review_required": anonymize.image_review_required(images),
+        "reviewed_clean": sum(
+            1
+            for row in images
+            if anonymize.image_review_status(row) == anonymize.IMAGE_REVIEW_REVIEWED_CLEAN
         ),
     }
     high_unconfirmed = len(
@@ -998,6 +1116,9 @@ def apply_sanitization(
             "images_replaced": image_stats["replaced"],
             "images_pending_replace": image_stats["pending_replace"],
             "image_pending": image_pending,
+            "images_review_pending": image_stats["review_pending"],
+            "images_review_required": image_stats["review_required"],
+            "images_reviewed_clean": image_stats["reviewed_clean"],
         }
     )
     job.counts = counts
@@ -1007,6 +1128,8 @@ def apply_sanitization(
         and high_unconfirmed == 0
         and image_pending == 0
         and image_stats["unchecked"] == 0
+        and image_stats["review_pending"] == 0
+        and image_stats["review_required"] == 0
         and bool(job.sanitized_sha256)
     )
     job.passed = passed
@@ -1089,6 +1212,7 @@ __all__ = [
     "load_job",
     "replace_image",
     "resolve_source",
+    "review_image",
     "run_scan",
     "validate_replacement_image",
 ]

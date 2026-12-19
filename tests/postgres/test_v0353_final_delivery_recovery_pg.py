@@ -27,14 +27,13 @@ from bidcraft.db import session_scope
 from bidcraft.final_delivery import (
     FinalDeliveryError,
     _publish_file,
-    recover_final_delivery,
     reconcile_final_deliveries,
+    recover_final_delivery,
 )
 from bidcraft.models import (
     AuditLog,
     DeliveryArtifact,
     Project,
-    User,
 )
 
 PG_URL = os.getenv("BIDCRAFT_TEST_PG_URL", "").strip()
@@ -472,7 +471,7 @@ def test_pg_r3_conflicting_sha_cannot_silently_overwrite(pg_engine):
     # 第二条候选（不同内容）处于 approved，尝试恢复发布
     data_b = b"PG-R3 sha B " + uuid.uuid4().bytes
     digest_b = _sha(data_b)
-    from bidcraft.models import DeliveryQaCheck, DeliveryArtifact, FinalDelivery, QualityReport
+    from bidcraft.models import DeliveryArtifact, DeliveryQaCheck, FinalDelivery, QualityReport
 
     delivery_b_id = str(uuid.uuid4())
     candidate_b_dir = info_a["candidate"].parent.parent / delivery_b_id

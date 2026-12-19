@@ -816,6 +816,18 @@ class AnonymizationApplyRequest(BaseModel):
     note: str = Field(default="", max_length=500)
 
 
+class AnonymizationImageReview(BaseModel):
+    """人工复核图片（OCR 未命中不等于图片安全，需显式复核）。
+
+    decision: reviewed_clean（确认图片不含身份信息/Logo）| flagged（发现身份信息，必须替换图片）
+    """
+
+    part: str = Field(default="", max_length=255)
+    media: str = Field(default="", max_length=255)
+    decision: Literal["reviewed_clean", "flagged"]
+    note: str = Field(default="", max_length=500)
+
+
 # --- v0.35.0 P1-02：智能模板中心 --------------------------------------------
 class TemplateCreate(BaseModel):
     """上传模板（内容为 base64 / data URL；服务端重新校验并计算 sha256）。"""
