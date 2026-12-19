@@ -27,6 +27,7 @@ vi.mock('../../api/anonymization', async (importOriginal) => {
     exportAnonymizationReport: vi.fn(),
     cancelAnonymization: vi.fn(),
     replaceAnonymizationImage: vi.fn(),
+    reviewAnonymizationImage: vi.fn(),
   }
 })
 
@@ -209,5 +210,43 @@ describe('AnonymizationPanel 异步与图片脱敏（v0.35.0 RC1）', () => {
     await screen.findByRole('button', { name: '上传替换图片' })
     const apply = screen.getByRole('button', { name: /生成脱敏副本并二次扫描/ })
     expect((apply as HTMLButtonElement).disabled).toBe(true)
+  })
+
+  it('OCR 未命中的图片必须人工复核：待复核提示 + 确认无身份信息 / 标记需替换', async () => {
+    const imageJob = {
+      ...JOB,
+      status: 'scanned',
+      findings: [],
+      images: [
+        {
+          part: 'word/media/scene.png',
+          media: 'scene.png',
+          has_findings: false,
+          ocr_status: 'no_text',
+          review_status: 'pending_review',
+        },
+      ],
+      counts: { ...JOB.counts, found: 0, pending: 0, images_review_pending: 1 },
+    }
+    vi.mocked(api.listAnonymizationJobs).mockResolvedValue([imageJob])
+    vi.mocked(api.getAnonymizationJob).mockResolvedValue(imageJob)
+    const reviewed = {
+      ...imageJob,
+      images: [{ ...imageJob.images[0], review_status: 'reviewed_clean', reviewed_by: 'owner' }],
+      counts: { ...imageJob.counts, images_review_pending: 0, images_reviewed_clean: 1 },
+    }
+    vi.mocked(api.reviewAnonymizationImage).mockResolvedValue(reviewed)
+    render(<AnonymizationPanel projectRef="p1" canWrite />)
+    expect(await screen.findByText(/待人工复核图片 1 张/)).toBeTruthy()
+    expect(screen.getAllByText('待人工复核').length).toBeGreaterThan(0)
+    fireEvent.click(screen.getByRole('button', { name: '确认无身份信息' }))
+    await waitFor(() =>
+      expect(api.reviewAnonymizationImage).toHaveBeenCalledWith('p1', 'job-1', {
+        part: 'word/media/scene.png',
+        media: 'scene.png',
+        decision: 'reviewed_clean',
+      }),
+    )
+    expect(await screen.findByText('人工复核：无身份信息')).toBeTruthy()
   })
 })

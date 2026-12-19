@@ -90,6 +90,18 @@ export function replaceAnonymizationImage(
   )
 }
 
+/** 人工复核图片：OCR 未命中也必须复核（reviewed_clean 确认无身份信息 / flagged 标记需替换）。 */
+export function reviewAnonymizationImage(
+  ref: string,
+  jobId: string,
+  input: { part?: string; media?: string; decision: 'reviewed_clean' | 'flagged'; note?: string },
+): Promise<AnonymizationJob> {
+  return request<AnonymizationJob>(`${base(ref)}/${encodeURIComponent(jobId)}/images/review`, {
+    method: 'POST',
+    body: JSON.stringify(input),
+  })
+}
+
 export function isAsyncAck(
   value: AnonymizationScanResponse | AnonymizationJob | AnonymizationAsyncAck,
 ): value is AnonymizationAsyncAck {

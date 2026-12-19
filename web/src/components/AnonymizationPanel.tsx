@@ -9,6 +9,7 @@ import {
   isAsyncAck,
   listAnonymizationJobs,
   replaceAnonymizationImage,
+  reviewAnonymizationImage,
   uploadAnonymizationScan,
 } from '../api/anonymization'
 import { downloadBlob } from '../api/generation'
@@ -213,6 +214,30 @@ export function AnonymizationPanel({
     }
   }
 
+  async function handleReviewImage(
+    image: AnonymizationImage,
+    decision: 'reviewed_clean' | 'flagged',
+  ) {
+    if (!current || !canWrite) return
+    const key = image.part || image.media || 'image'
+    setBusy(`review:${key}`)
+    try {
+      const updated = await reviewAnonymizationImage(projectRef, current.id, {
+        part: image.part,
+        media: image.media,
+        decision,
+      })
+      setCurrent(updated)
+      toast.success(
+        decision === 'reviewed_clean' ? '已确认图片无身份信息' : '已标记图片需替换，请上传替换图片',
+      )
+    } catch (err) {
+      toast.error('图片复核失败', messageOf(err))
+    } finally {
+      setBusy(null)
+    }
+  }
+
   async function handleDownload() {
     if (!current) return
     try {
@@ -225,6 +250,14 @@ export function AnonymizationPanel({
 
   const counts = current?.counts || {}
   const findings = current?.findings || []
+  const reviewStatusOf = (image: AnonymizationImage): string => {
+    if (image.review_status) return image.review_status
+    if (image.replacement_sha256) return image.replacement_recheck === 'failed' ? 'ocr_detected' : 'replaced'
+    return image.has_findings ? 'ocr_detected' : 'pending_review'
+  }
+  const reviewPendingCount = (current?.images || []).filter(
+    (image) => reviewStatusOf(image) === 'pending_review',
+  ).length
   const pendingHigh = findings.filter(
     (item) => item.risk === 'high' && item.verdict !== 'confirmed' && item.verdict !== 'kept',
   ).length
@@ -286,6 +319,9 @@ export function AnonymizationPanel({
             )}
             {current.unchecked?.length > 0 && (
               <Badge tone="warn">未检查 {current.unchecked.length} 项（不算通过）</Badge>
+            )}
+            {reviewPendingCount > 0 && (
+              <Badge tone="warn">待人工复核图片 {reviewPendingCount} 张（OCR 未命中≠安全）</Badge>
             )}
             {current.sanitized_sha256 && (
               <span className="subtle mono" title={current.sanitized_sha256}>
@@ -353,37 +389,67 @@ export function AnonymizationPanel({
                 {(current.images || []).map((image) => {
                   const key = image.part || image.media || 'image'
                   const replaced = Boolean(image.replacement_sha256)
+                  const reviewStatus = reviewStatusOf(image)
+                  const reviewedClean = reviewStatus === 'reviewed_clean'
                   const needsReplace =
                     image.has_findings ||
+                    reviewStatus === 'ocr_detected' ||
                     image.ocr_status === 'failed' ||
                     image.ocr_status === 'unchecked'
+                  const pendingReview = reviewStatus === 'pending_review' && !needsReplace
                   return (
                     <li key={key}>
                       <span className="mono">{image.media || image.part}</span>
                       <Badge
                         tone={
-                          replaced
+                          replaced || reviewedClean
                             ? 'success'
-                            : image.ocr_status === 'failed' || image.ocr_status === 'unchecked'
+                            : pendingReview ||
+                                image.ocr_status === 'failed' ||
+                                image.ocr_status === 'unchecked'
                               ? 'warn'
                               : 'info'
                         }
                       >
                         {replaced
                           ? '已人工替换'
-                          : image.ocr_status === 'failed'
-                            ? 'OCR 失败（未检查）'
-                            : image.ocr_status === 'unchecked'
-                              ? '未检查'
-                              : image.ocr_status === 'no_text'
-                                ? '已检查（无文字）'
-                                : image.ocr_status || '未检查'}
+                          : reviewedClean
+                            ? '人工复核：无身份信息'
+                            : pendingReview
+                              ? '待人工复核'
+                              : image.ocr_status === 'failed'
+                                ? 'OCR 失败（未检查）'
+                                : image.ocr_status === 'unchecked'
+                                  ? '未检查'
+                                  : image.ocr_status === 'no_text'
+                                    ? '已检查（无文字）'
+                                    : image.ocr_status || '未检查'}
                       </Badge>
                       {image.ocr_text && <span className="subtle"> · {image.ocr_text.slice(0, 40)}</span>}
                       {replaced && (
                         <span className="subtle mono">
                           {' '}· 替换 SHA256 {image.replacement_sha256?.slice(0, 12)}…
                         </span>
+                      )}
+                      {canWrite && pendingReview && current.status !== 'applied' && (
+                        <>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            loading={busy === `review:${key}`}
+                            onClick={() => void handleReviewImage(image, 'reviewed_clean')}
+                          >
+                            确认无身份信息
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            loading={busy === `review:${key}`}
+                            onClick={() => void handleReviewImage(image, 'flagged')}
+                          >
+                            标记需替换
+                          </Button>
+                        </>
                       )}
                       {canWrite && needsReplace && current.status !== 'applied' && (
                         <>
@@ -434,7 +500,7 @@ export function AnonymizationPanel({
                   pendingHigh > 0 ||
                   (current.images || []).some(
                     (image) =>
-                      image.has_findings &&
+                      (image.has_findings || reviewStatusOf(image) === 'ocr_detected') &&
                       !image.replacement_sha256 &&
                       image.ocr_status !== 'rejected',
                   )

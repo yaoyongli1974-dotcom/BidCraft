@@ -2847,6 +2847,11 @@ export interface AnonymizationImage {
   replacement_stored_name?: string
   replaced_by?: string
   replaced_at?: string | null
+  review_status?: string
+  review_note?: string
+  reviewed_by?: string
+  reviewed_at?: string | null
+  replacement_recheck?: string
 }
 
 export interface AnonymizationJob {
