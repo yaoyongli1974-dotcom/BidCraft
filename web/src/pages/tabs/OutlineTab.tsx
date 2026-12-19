@@ -49,6 +49,7 @@ import { Badge } from '../../components/Badge'
 import { Button, IconButton } from '../../components/Button'
 import { ErrorState, Skeleton } from '../../components/Feedback'
 import { AutoTextarea, TabHeading } from '../../components/Workbench'
+import { AuthoringModesPanel } from '../../components/AuthoringModesPanel'
 import { useConfirm } from '../../context/useConfirm'
 import { useToast } from '../../context/useToast'
 
@@ -432,6 +433,7 @@ export function OutlineTab() {
 
   return (
     <div className="tab-content outline-tab">
+      <AuthoringModesPanel projectRef={ref} canWrite={canWrite} words={words} onGenerated={() => { outlineQuery.refresh(); reloadProject() }} />
       <TabHeading
         eyebrow="目录大纲"
         title="编排章节，分配字数"

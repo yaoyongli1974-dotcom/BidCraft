@@ -109,8 +109,23 @@ class OutlineItem(BaseModel):
 
 class OutlineSpec(BaseModel):
     title: str = ""
-    mode: Literal["package", "scoring", "tender-format", "generic"] = "package"
+    # v0.35.0 P1-01：多模式编制新增 quick / scoring-driven / custom / history；
+    # 既有 package / scoring / tender-format / generic 语义不变。
+    mode: Literal[
+        "package",
+        "scoring",
+        "tender-format",
+        "generic",
+        "quick",
+        "scoring-driven",
+        "custom",
+        "history",
+    ] = "package"
     items: list[OutlineItem] = Field(default_factory=list)
+    #: 模式附带的说明信息（可追溯的来源引用、提示等）；旧调用方忽略即可。
+    notes: list[str] = Field(default_factory=list)
+    #: 历史模式推荐的可复用资产（来源/范围/可信度/有效期/引用位置），不注入正文事实。
+    references: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class CheckResult(BaseModel):

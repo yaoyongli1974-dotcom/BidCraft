@@ -370,6 +370,8 @@ _API_RUNNER_NAMES = {
     "images": "_run_image_batch_job",
     "kb_reindex": "_run_kb_reindex_job",
     "agent": "_run_agent_job",
+    "anonymize": "_run_anonymize_job",
+    "delivery_qa": "_run_delivery_qa_job",
     "evaluation": "_run_evaluation_job",
     "similarity": "_run_similarity_job",
 }
@@ -1935,6 +1937,10 @@ def _rebuild_args(job: Job) -> tuple:
         return (job.id, payload.get("kb_id") or "")
     if kind == "agent":
         return (job.id, payload.get("run_id") or "")
+    if kind == "anonymize":
+        return (job.id,)
+    if kind == "delivery_qa":
+        return (job.id,)
     if kind == "evaluation":
         return (
             job.id,

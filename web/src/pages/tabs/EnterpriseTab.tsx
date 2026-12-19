@@ -35,6 +35,7 @@ import { Button } from '../../components/Button'
 import { EmptyState, ErrorState, Skeleton, Spinner } from '../../components/Feedback'
 import { Modal } from '../../components/Modal'
 import { TabHeading } from '../../components/Workbench'
+import { TemplateCenterPanel } from '../../components/TemplateCenterPanel'
 import { EnterpriseAssetList } from '../../components/EnterpriseAssetList'
 import { KnowledgeAssetPanel } from '../../components/KnowledgeAssetPanel'
 import { useConfirm } from '../../context/useConfirm'
@@ -704,6 +705,10 @@ export function EnterpriseTab() {
           )}
         </div>
       </Modal>
+      <TemplateCenterPanel
+        enterpriseId={selectedId}
+        canWrite={Boolean(canWrite && selected?.is_owner)}
+      />
     </div>
   )
 }

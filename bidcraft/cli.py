@@ -708,6 +708,17 @@ def check(ref: str = typer.Argument(..., help="项目 ID/名称")) -> None:
         )
 
 
+def _cli_local_admin_authorize() -> None:
+    """CLI 强制最终交付的授权边界：本机 CLI 视为受信任管理员（与 HTTP/MCP 区分）。
+
+    HTTP 用真实项目角色（owner/admin）校验，MCP 默认无身份上下文拒绝强制；
+    CLI 只在本机终端由操作者显式传 ``--force`` + 原因时生效，原因与 source=cli
+    写入 ``export.final`` / ``delivery.final_force`` 审计。
+    """
+
+    return
+
+
 @app.command()
 def export(
     ref: str = typer.Argument(..., help="项目 ID/名称"),
@@ -717,14 +728,49 @@ def export(
     force_reason: str = typer.Option(
         "", "--force-reason", help="强制导出原因（去空白后不少于 4 个字）"
     ),
+    purpose: str = typer.Option(
+        "draft",
+        "--purpose",
+        help="导出用途：draft（草稿，默认）| preview（内部预览）| final（正式最终交付）",
+    ),
 ) -> None:
-    """导出 DOCX / Markdown / PDF / Excel。"""
+    """导出 DOCX / Markdown / PDF / Excel。
+
+    ``--purpose final`` 走统一最终交付服务（候选→质检→门禁→原子发布），
+    返回的文件与已质检/已门禁校验的候选文件 SHA256 完全一致。
+    """
     from .export import templates as export_templates
     from .export.docx import export_docx, export_markdown
     from .images import get_policy
 
+    purpose = (purpose or "draft").strip().lower()
+    if purpose not in ("draft", "preview", "final"):
+        console.print("[red]--purpose 只能是 draft、preview 或 final[/red]")
+        raise typer.Exit(1)
     with _db() as db:
         project = _project_or_exit(db, ref)
+        if purpose == "final":
+            # 统一最终交付服务（与 HTTP purpose=final 同一实现，不另写绕过逻辑）。
+            from .final_delivery import FinalDeliveryError, deliver_final
+
+            # 本机 CLI 是本机管理员边界：`--force` 由本地操作者显式提供（含 >=4 字原因），
+            # 服务层要求 force 必须携带 authorize_force 回调，这里给出明确的本地管理员授权；
+            # 审计记录 source=cli 与原因。MCP 入口不提供该回调（默认拒绝强制最终交付）。
+            try:
+                result = deliver_final(
+                    project_id=project.id,
+                    fmt=fmt,
+                    actor="system",
+                    source="cli",
+                    force=force,
+                    force_reason=force_reason,
+                    authorize_force=_cli_local_admin_authorize if force else None,
+                )
+            except FinalDeliveryError as exc:
+                console.print(f"[red]{exc.message}[/red]")
+                raise typer.Exit(1) from exc
+            console.print(f"[green]已发布最终交付件[/green] {result['path']} sha256={result['sha256']}")
+            return
         # 交付硬门禁与 HTTP/MCP/CLI 共用 export_gate；CLI 按本地操作者（等同 owner）处理。
         try:
             enforce_export_gate(
@@ -734,6 +780,7 @@ def export(
                 force=force,
                 force_reason=force_reason,
                 source="cli",
+                purpose=purpose,
             )
         except ExportGateError as exc:
             console.print(f"[red]{exc}[/red]")
@@ -984,6 +1031,7 @@ def run(
                 force_reason=force_reason,
                 source="cli",
                 require_confirmed_chapters=False,
+                purpose="draft",
             )
         except ExportGateError as exc:
             console.print(f"[red]{exc}[/red]")

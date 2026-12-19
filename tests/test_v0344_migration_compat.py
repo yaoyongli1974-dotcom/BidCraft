@@ -30,6 +30,18 @@ def _cfg(engine):
     return cfg
 
 
+def _head() -> str:
+    """动态读取当前单 head；新增 revision（如 v0.35.0 链）无需改测试。"""
+
+    script = ScriptDirectory.from_config(_cfg(create_engine("sqlite://")))
+    heads = script.get_heads()
+    assert len(heads) == 1
+    return heads[0]
+
+
+HEAD = _head()
+
+
 def _version(engine):
     with engine.connect() as connection:
         return connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
@@ -49,16 +61,17 @@ def _stamp_v0343(engine):
 
 
 def test_single_head_is_v0344_archive():
+    """升级到当前 head（历史钉 0024，后续版本向前延伸）。"""
     script = ScriptDirectory.from_config(_cfg(create_engine("sqlite://")))
     heads = script.get_heads()
-    assert heads == ["0024_personnel_cert_fields"]
+    assert heads == [HEAD]
 
 
 def test_fresh_db_upgrade_to_head(tmp_path):
     engine = create_engine(f"sqlite:///{tmp_path / 'fresh.db'}")
     _stamp_v0343(engine)
     command.upgrade(_cfg(engine), "head")
-    assert _version(engine) == "0024_personnel_cert_fields"
+    assert _version(engine) == HEAD
     for table, expected in (
         ("reconciliation_scan_cursors", {"lease_owner", "lease_token", "lease_expires_at",
                                          "lease_generation", "lease_acquired_at"}),
@@ -95,9 +108,9 @@ def test_upgrade_is_retry_idempotent(tmp_path):
     _stamp_v0343(engine)
     command.upgrade(_cfg(engine), "head")
     command.upgrade(_cfg(engine), "head")
-    assert _version(engine) == "0024_personnel_cert_fields"
+    assert _version(engine) == HEAD
     command.upgrade(_cfg(engine), "head")  # 第三次仍幂等
-    assert _version(engine) == "0024_personnel_cert_fields"
+    assert _version(engine) == HEAD
 
 
 def test_v0342_db_upgrade_to_head(tmp_path):
@@ -107,7 +120,7 @@ def test_v0342_db_upgrade_to_head(tmp_path):
     with engine.begin() as connection:
         connection.execute(text("UPDATE alembic_version SET version_num='0018_file_checksums'"))
     command.upgrade(_cfg(engine), "head")
-    assert _version(engine) == "0024_personnel_cert_fields"
+    assert _version(engine) == HEAD
     assert {"users", "recharge_orders", "alert_states", "alert_events"} <= set(
         inspect(engine).get_table_names()
     )
@@ -120,7 +133,7 @@ def test_migration_resume_after_partial_upgrade(tmp_path):
     command.upgrade(_cfg(engine), "0022_v0344_alert_outbox")
     assert _version(engine) == "0022_v0344_alert_outbox"
     command.upgrade(_cfg(engine), "head")
-    assert _version(engine) == "0024_personnel_cert_fields"
+    assert _version(engine) == HEAD
     assert "alert_archive" in inspect(engine).get_table_names()
 
 
@@ -166,7 +179,7 @@ def test_downgrade_then_upgrade_roundtrip(tmp_path):
     assert "event_id" not in _cols(engine, "alert_events")
     assert "lease_owner" not in _cols(engine, "reconciliation_scan_cursors")
     command.upgrade(_cfg(engine), "head")
-    assert _version(engine) == "0024_personnel_cert_fields"
+    assert _version(engine) == HEAD
     with engine.connect() as connection:
         assert connection.execute(text(
             "SELECT count(*) FROM reconciliation_scan_cursors WHERE scope='wechat:0'"

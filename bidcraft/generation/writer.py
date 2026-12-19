@@ -369,6 +369,48 @@ def _clip_lines(text: str, limit: int) -> str:
     return text[:cut] if cut > 0 else text[:limit]
 
 
+def outline_advisory_text(project: Project | None, *, cap: int = 1600) -> str:
+    """多模式编制的显式 advisory 文本（非核实事实）。
+
+    来自 ``Project.meta`` 的 ``outline_notes`` / ``outline_references``（由
+    save_outline 写入）：模式提示与历史复用参考。只作参考，绝不并入事实台账，
+    也不进入数字白名单；未核实的历史资料不得写成当前项目的事实。
+    """
+
+    meta = (project.meta or {}) if project is not None else {}
+    notes = [str(item) for item in (meta.get("outline_notes") or []) if str(item).strip()]
+    references = [
+        row for row in (meta.get("outline_references") or []) if isinstance(row, dict)
+    ]
+    if not notes and not references:
+        return ""
+    lines: list[str] = []
+    for note in notes[:8]:
+        lines.append(f"- {note[:300]}")
+    for row in references[:6]:
+        title = str(row.get("title") or row.get("source") or row.get("heading") or "").strip()
+        if not title:
+            continue
+        bits = [f"{title[:80]}"]
+        source = str(row.get("source") or "").strip()
+        if source and source != title:
+            bits.append(f"来源 {source[:80]}")
+        tier = row.get("trust_tier")
+        if tier:
+            bits.append(f"可信度 {tier}")
+        validity = row.get("validity") or {}
+        if isinstance(validity, dict) and validity.get("valid_to"):
+            state = "已过期" if validity.get("expired") else "有效期至"
+            bits.append(f"{state} {validity['valid_to']}")
+        citation = row.get("citation") or {}
+        if isinstance(citation, dict) and citation.get("trace"):
+            bits.append(f"引用位置 {str(citation['trace'])[:120]}")
+        lines.append("- [历史参考·未核实] " + " · ".join(bits))
+    if not lines:
+        return ""
+    return "\n".join(lines)[:cap]
+
+
 def continuity_digest(chapters: list[tuple[str, str]], *, recent: int = 3, cap: int = 4000) -> str:
     """Build a compact cross-chapter digest for long documents.
 
@@ -420,6 +462,7 @@ def write_chapter(
     facts_text: str = "",
     chapter_plan: Any = None,
     plan_text: str = "",
+    advisory_text: str = "",
 ) -> tuple[str, str]:
     heading = str(node["heading"])
     intent = str(node.get("intent") or "")
@@ -443,6 +486,7 @@ def write_chapter(
         needs=node.get("needs") or [],
         chapter_plan=chapter_plan,
         plan_text=plan_text,
+        advisory_text=advisory_text,
         context_tokens=getattr(getattr(client, "settings", None), "model_context_tokens", None),
         max_tokens=max(2000, min(8000, target * 2)),
     )
@@ -527,6 +571,7 @@ def generate_document(
 
     nodes = load_outline(db, project_id)
     project = db.get(Project, project_id)
+    advisory = outline_advisory_text(project)
     facts_text = ""
     # 历史处置经验是「未审核建议」，只作为提示词里的显式附段，绝不并入台账事实。
     # 只读聚合不写 KB/企业资产；按项目取一次，章节级过滤交给规划提示词。
@@ -624,6 +669,7 @@ def generate_document(
                 facts_text=facts_text,
                 chapter_plan=plan,
                 plan_text=plan_text,
+                advisory_text=advisory,
             )
             body = dedupe_body(body, previous_texts)
             if not body.strip():

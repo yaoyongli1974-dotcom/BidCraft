@@ -18,6 +18,7 @@ from ...evaluation.learning import (  # noqa: E402
     normalize_lesson_policy,
     revoke_lesson,
 )
+from ...generation import authoring  # noqa: E402
 from ...generation.chapter_plan import (  # noqa: E402
     invalidate_stale_plan,
     normalize_retrieval,
@@ -67,6 +68,7 @@ from ..shared import (  # noqa: F401
     FactUpdate,
     File,
     FileResponse,
+    FinalDeliveryRecoverRequest,
     Form,
     GenerateRequest,
     HTTPException,
@@ -1573,6 +1575,28 @@ def outline(ref: str) -> dict[str, Any]:
         return {"chapters": _outline_payload(db, project.id)}
 
 
+@router.get("/projects/{ref}/authoring/modes")
+def authoring_modes(ref: str) -> dict[str, Any]:
+    """多模式编制元数据（只读，viewer 可读）：模式清单、就绪度与推荐结构预览。"""
+
+    with session_scope() as db:
+        project, _role = _project(db, ref)
+        ledger = load_ledger(db, project.id)
+        package = load_package(project.package)
+        payload = authoring.modes_payload(db, project, ledger, package)
+        audit(
+            db,
+            project.id,
+            "authoring.modes",
+            {
+                "ready": payload["readiness"]["ready"],
+                "scoring_items": payload["scoring_item_count"],
+                "mode": payload["mode"],
+            },
+        )
+        return payload
+
+
 @router.post("/projects/{ref}/outline")
 def make_outline(ref: str, payload: OutlineRequest) -> dict[str, Any]:
     with session_scope() as db:
@@ -1580,13 +1604,47 @@ def make_outline(ref: str, payload: OutlineRequest) -> dict[str, Any]:
         _require_write(_role)
         ledger = load_ledger(db, project.id)
         package = load_package(project.package)
-        spec = build_outline(ledger, package, mode=payload.mode, total_words=payload.words)
+        mode = str(payload.mode or "auto")
+        custom_chapters = [item.model_dump() for item in payload.custom_chapters]
+        references: list[dict[str, Any]] = []
+        user = current_user() or {}
+        if mode == "history":
+            # 历史复用只推荐企业知识资产（带溯源与可信度），绝不并入事实台账。
+            references = authoring.history_references(
+                db, project, ledger, user_id=user.get("id")
+            )
+        spec = build_outline(
+            ledger,
+            package,
+            mode=mode,
+            total_words=payload.words,
+            custom_chapters=custom_chapters,
+            instructions=payload.instructions,
+            references=references,
+        )
         nodes = save_outline(db, project.id, spec)
         audit(
             db,
             project.id,
             "outline.save",
-            {"mode": spec.mode, "count": len(nodes)},
+            {
+                "mode": spec.mode,
+                "count": len(nodes),
+                "custom_chapters": len(custom_chapters),
+                "instructions": bool(payload.instructions),
+                "references": len(references),
+                "reference_traces": [
+                    {
+                        "id": row.get("id") or "",
+                        "source": row.get("source") or "",
+                        "document_id": row.get("document_id") or "",
+                        "trust_tier": row.get("trust_tier") or "",
+                        "valid_to": (row.get("validity") or {}).get("valid_to") or "",
+                        "trace": (row.get("citation") or {}).get("trace") or "",
+                    }
+                    for row in spec.references[:10]
+                ],
+            },
         )
         return {
             "mode": spec.mode,
@@ -1594,6 +1652,8 @@ def make_outline(ref: str, payload: OutlineRequest) -> dict[str, Any]:
                 {"id": node.id, "heading": node.heading, "target_words": node.target_words}
                 for node in nodes
             ],
+            "notes": list(spec.notes),
+            "references": list(spec.references),
         }
 
 
@@ -2827,9 +2887,53 @@ def _require_docx_integrity(path: Path) -> None:
         )
 
 
+def _export_final(
+    ref: str, payload: ExportRequest, fmt: str
+) -> tuple[Path, str]:
+    """v0.35.3 P1-02：purpose=final 的统一最终交付（候选→质检→门禁→原子发布）。
+
+    返回 ``(已发布文件路径, 下载文件名)`` —— 返回字节与已质检/已门禁校验的
+    候选文件 SHA256 完全一致（``final_deliveries`` 行 + ``export.final`` 审计）。
+    """
+
+    from ...final_delivery import FinalDeliveryError, deliver_final
+
+    # 短事务：鉴权 + 角色校验（final 需要写权限；强制豁免在服务内由 authorize_force 再校验）。
+    with session_scope() as db:
+        project, role = _project(db, ref)
+        _require_write(role)
+        # v0.35.3：final 的强制豁免仅限 owner/admin（任务书 P1-02）——服务内的
+        # authorize_force 抛的是 409 语义的 ExportGateError；这里提前给出 403，
+        # 同时释放 final_deliveries 活动占位的问题不存在（尚未创建行）。
+        if payload.force and role not in {"owner", "admin"}:
+            raise HTTPException(status_code=403, detail="仅项目负责人可强制最终交付")
+        project_id = project.id
+        user = current_user() or {}
+        actor = str(user.get("username") or "system")
+        actor_user_id = str(user.get("id") or "")
+    try:
+        result = deliver_final(
+            project_id=project_id,
+            fmt=fmt,
+            actor=actor,
+            actor_user_id=actor_user_id,
+            force=payload.force,
+            force_reason=payload.force_reason,
+            authorize_force=lambda: _require_owner(role),
+            source="http",
+        )
+    except FinalDeliveryError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.message) from exc
+    return Path(result["path"]), str(result["filename"])
+
+
 @router.post("/projects/{ref}/export")
 def export(ref: str, payload: ExportRequest) -> FileResponse:
     fmt = payload.format.lower()
+    purpose = getattr(payload, "purpose", "draft")
+    if purpose == "final":
+        path, filename = _export_final(ref, payload, fmt)
+        return FileResponse(path, filename=filename)
     # 1) 短事务：鉴权 + 硬门禁 + 取渲染所需的只读快照。
     with session_scope() as db:
         project, role = _project(db, ref)
@@ -2845,6 +2949,7 @@ def export(ref: str, payload: ExportRequest) -> FileResponse:
                 force=payload.force,
                 force_reason=payload.force_reason,
                 authorize_force=lambda: _require_owner(role),
+                purpose=purpose,
             )
         except ExportGateError as exc:
             raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
@@ -2913,8 +3018,103 @@ def export(ref: str, payload: ExportRequest) -> FileResponse:
     }[fmt if fmt != "markdown" else "md"]
     # 3) 渲染成功后再写审计（与原"同事务提交"的语义一致：失败不留痕）。
     with session_scope() as db:
-        audit(db, project_id, "export.run", {"format": fmt})
+        audit(
+            db,
+            project_id,
+            "export.run",
+            {"format": fmt, "purpose": getattr(payload, "purpose", "draft")},
+        )
     return FileResponse(path, filename=f"{safe[:60]}-{label}{path.suffix}")
+
+
+@router.get("/projects/{ref}/deliveries")
+def final_delivery_list(ref: str, limit: int = 20) -> list[dict[str, Any]]:
+    """最终交付记录（v0.35.3 P1-02，最新版本在前）：状态/指纹/质检报告/发布路径。"""
+
+    from ...final_delivery import delivery_payload, list_deliveries
+
+    with session_scope() as db:
+        project, _role = _project(db, ref)
+        capped, _start = _page_bounds(limit, 0)
+        rows = list_deliveries(db, project.id, limit=capped)
+        return [delivery_payload(row) for row in rows]
+
+
+@router.get("/projects/{ref}/deliveries/{delivery_id}")
+def final_delivery_detail(ref: str, delivery_id: str) -> dict[str, Any]:
+    from ...final_delivery import delivery_payload, get_delivery
+
+    with session_scope() as db:
+        project, _role = _project(db, ref)
+        row = get_delivery(db, project.id, delivery_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="最终交付记录不存在")
+        return delivery_payload(row)
+
+
+@router.post("/projects/{ref}/deliveries/{delivery_id}/download")
+def final_delivery_download(ref: str, delivery_id: str) -> FileResponse:
+    """下载已发布的正式交付件（仅 published 且文件指纹一致时可下载）。"""
+
+    from ...evaluation.delivery_quality import sha256_file
+    from ...final_delivery import get_delivery
+
+    with session_scope() as db:
+        project, _role = _project(db, ref)
+        row = get_delivery(db, project.id, delivery_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="最终交付记录不存在")
+        if row.status != "published":
+            raise HTTPException(status_code=409, detail="该最终交付尚未发布，不可下载")
+        path = Path(row.published_path or "")
+        if not path.is_file():
+            raise HTTPException(status_code=410, detail="正式交付文件已丢失，无法下载")
+        if row.published_sha256 and sha256_file(path) != row.published_sha256:
+            raise HTTPException(status_code=409, detail="正式交付文件已被修改，无法下载")
+        return FileResponse(path, filename=row.filename or path.name)
+
+
+@router.post("/projects/{ref}/deliveries/reconcile")
+def final_delivery_reconcile(ref: str) -> dict[str, Any]:
+    """核对最终交付记录与物理文件（owner/admin）：不一致时标记 recovery_required 并审计。"""
+
+    from ...final_delivery import reconcile_final_deliveries
+
+    with session_scope() as db:
+        project, role = _project(db, ref)
+        _require_owner(role)
+        report = reconcile_final_deliveries(db, project.id)
+        audit(db, project.id, "delivery.reconcile.request", {"issues": len(report["issues"])})
+        return report
+
+
+@router.post("/projects/{ref}/deliveries/{delivery_id}/recover")
+def final_delivery_recover(ref: str, delivery_id: str, payload: FinalDeliveryRecoverRequest) -> dict[str, Any]:
+    """安全恢复一条中断/异常的最终交付记录（owner/admin；原因 ≥4 字；写审计；幂等）。"""
+
+    from ...final_delivery import FinalDeliveryError, recover_final_delivery
+
+    reason = (payload.reason or "").strip()
+    if len(reason) < 4:
+        raise HTTPException(status_code=400, detail="恢复最终交付必须填写不少于 4 个字的原因")
+    with session_scope() as db:
+        project, role = _project(db, ref)
+        _require_owner(role)
+        user = current_user() or {}
+        actor = str(user.get("username") or "system")
+        actor_user_id = str(user.get("id") or "")
+        try:
+            result = recover_final_delivery(
+                db,
+                project_id=project.id,
+                delivery_id=delivery_id,
+                actor=actor,
+                actor_user_id=actor_user_id,
+                reason=reason,
+            )
+        except FinalDeliveryError as exc:
+            raise HTTPException(status_code=exc.status, detail=exc.message) from exc
+        return result
 
 
 @router.get("/projects/{ref}/packages")

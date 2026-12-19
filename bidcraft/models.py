@@ -1416,6 +1416,19 @@ class QualityFinding(Base):
     evidence: Mapped[dict] = mapped_column(JSON, default=dict)
     recommendation: Mapped[str] = mapped_column(Text, default="")
     status: Mapped[str] = mapped_column(String(20), default="open")
+    # --- v0.35.0 P0-03：整改闭环（全部可空；历史行保持 NULL，读取端按空值兼容）---
+    #: 指派人（项目成员）；用户删除时置 NULL，不级联删 finding。
+    assignee_id: Mapped[str | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    due_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    #: 证据文件元数据列表 {filename, size, sha256, mime, uploaded_by, uploaded_at}
+    #: （只存文件基名，不存服务器绝对路径，避免路径泄漏）。
+    evidence_files: Mapped[list] = mapped_column(JSON, default=list)
+    #: 整改历史（append-only）：{at, by, action, from, to, note, ...}
+    history: Mapped[list] = mapped_column(JSON, default=list)
+    reopened_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    reopened_by: Mapped[str | None] = mapped_column(String(80), nullable=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1600,4 +1613,533 @@ class AlertEventRow(Base):
     event_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, default=utc_now, index=True
+    )
+
+
+# ---------------------------------------------------------------------------
+# v0.35.0 P0-02：最终交付文件独立质检
+# 表/列在历史模型之后追加：既有 QualityReport 行的 artifact_* / source 保持
+# NULL，语义仍是「项目过程质量报告」，读取端必须按 NULL 兼容历史数据。
+# ---------------------------------------------------------------------------
+
+
+class DeliveryArtifact(Base):
+    """一次真实交付文件的登记（上传或导出产物），内容以 sha256 指纹为准。
+
+    ``stored_path`` 只是取回字节流的当前位置；报告与门禁一律以 ``sha256``
+    判断「这是哪份文件」。文件被替换后 sha256 不再匹配，历史报告自动失效。
+    """
+
+    __tablename__ = "delivery_artifacts"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), index=True
+    )
+    filename: Mapped[str] = mapped_column(String(255), default="")
+    stored_path: Mapped[str] = mapped_column(String(500), default="")
+    sha256: Mapped[str] = mapped_column(String(64), default="")
+    size: Mapped[int] = mapped_column(Integer, default=0)
+    # docx | pdf（只接受这两种最终交付格式）
+    file_format: Mapped[str] = mapped_column(String(12), default="docx")
+    # 关联的历史 Delivery 行（CLI/MCP 导出会写 deliveries；HTTP 导出不写）
+    source_delivery_id: Mapped[str | None] = mapped_column(
+        ForeignKey("deliveries.id", ondelete="SET NULL"), nullable=True
+    )
+    uploaded_by: Mapped[str] = mapped_column(String(80), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class DeliveryQaCheck(Base):
+    """一次最终交付文件质检：解析真实 DOCX/PDF 字节流产生规则化 finding。
+
+    报告本体复用 :class:`QualityReport`（``source='delivery'`` 标记文件级
+    质检，与项目过程报告共表但不互串）；本行是检查编排元数据（状态机、
+    artifact 指纹、 waiver 关联），便于按文件列出检查历史。
+    """
+
+    __tablename__ = "delivery_qa_checks"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), index=True
+    )
+    artifact_id: Mapped[str] = mapped_column(
+        ForeignKey("delivery_artifacts.id", ondelete="CASCADE"), index=True
+    )
+    # 检查输入的指纹快照：重算 sha256 与之不符时，报告必须视为失效。
+    artifact_sha256: Mapped[str] = mapped_column(String(64), default="")
+    # unchecked|checking|passed|needs_fix|blocked|waived
+    status: Mapped[str] = mapped_column(String(16), default="unchecked")
+    # full|critical|scoring|commercial|format|anonymization
+    report_type: Mapped[str] = mapped_column(String(20), default="full")
+    report_id: Mapped[str | None] = mapped_column(
+        ForeignKey("quality_reports.id", ondelete="SET NULL"), nullable=True
+    )
+    error: Mapped[str] = mapped_column(Text, default="")
+    created_by: Mapped[str] = mapped_column(String(80), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=utcnow, onupdate=utcnow
+    )
+
+
+class DeliveryQaWaiver(Base):
+    """交付质检豁免记录：owner/admin 明确担责后放行导出，逐条留痕。"""
+
+    __tablename__ = "delivery_qa_waivers"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), index=True
+    )
+    check_id: Mapped[str] = mapped_column(
+        ForeignKey("delivery_qa_checks.id", ondelete="CASCADE"), index=True
+    )
+    reason: Mapped[str] = mapped_column(Text, default="")
+    waived_by: Mapped[str] = mapped_column(String(80), default="")
+    waived_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+# QualityReport 的扩展列不能写进上面的类体（该类属于 v0.27 的历史模型），
+# 在此统一追加；读取端对历史 NULL 一律按「项目过程报告」兼容。
+QualityReport.artifact_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+QualityReport.artifact_sha256: Mapped[str | None] = mapped_column(
+    String(64), nullable=True
+)
+# project=项目过程质量（历史默认）；delivery=最终交付文件质检。历史 NULL 按 project 解释。
+QualityReport.source: Mapped[str | None] = mapped_column(String(16), nullable=True)
+# 版本链：本次报告基于的上一份报告 id（历史行 NULL）。
+QualityReport.previous_report_id: Mapped[str | None] = mapped_column(
+    String(36), nullable=True
+)
+
+
+# --------------------------------------------------------------------------- #
+# v0.35.0 P1-02：企业智能模板中心
+# --------------------------------------------------------------------------- #
+
+
+class BidTemplate(Base):
+    """招标文件模板（个人 / 企业 / 平台公共三个作用域）。
+
+    与 ``Project.is_template`` 的平台历史模板库并存：这里是受控模板资产，
+    带元数据、审核发布状态机、版本链与使用次数；``scope`` 决定谁可见：
+
+    * ``personal`` —— 仅创建人（owner_id）可见/可用；
+    * ``enterprise`` —— 企业成员可见，企业 owner 可管理；
+    * ``platform`` —— 平台公共模板（受控扩展位，仅超管可写）。
+
+    ``stored_path`` 指向当前生效版本的物理文件；``file_sha256`` 是上传时
+    重新计算的摘要，重复上传相同内容按内容去重（同模板内新版本）。
+    """
+
+    __tablename__ = "bid_templates"
+    __table_args__ = (
+        Index("ix_bid_templates_scope_owner", "scope", "owner_id"),
+        Index("ix_bid_templates_enterprise", "enterprise_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    # personal | enterprise | platform
+    scope: Mapped[str] = mapped_column(String(16), default="personal")
+    enterprise_id: Mapped[str | None] = mapped_column(
+        ForeignKey("enterprises.id", ondelete="CASCADE"), nullable=True
+    )
+    owner_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    # 行业类型（对应规则包 project_type：weakcurrent / fire / ...）
+    industry: Mapped[str] = mapped_column(String(40), default="")
+    # 工程类别（行业包名 / 规则包名，如 weakcurrent-cabling）
+    category: Mapped[str] = mapped_column(String(80), default="")
+    # 招标类型（公开招标 / 邀请招标 / 竞争性磋商 / 单一来源 ...）
+    tender_type: Mapped[str] = mapped_column(String(40), default="")
+    # 地区（如 北京 / 上海 / 广东 ...；空表示不限）
+    region: Mapped[str] = mapped_column(String(80), default="")
+    # 适用评分方法（综合评分法 / 最低评标价法 / 经评审的最低投标价法 ...）
+    scoring_method: Mapped[str] = mapped_column(String(80), default="")
+    # 来源（upload / project / platform）
+    source: Mapped[str] = mapped_column(String(24), default="upload")
+    # 当前版本号（每次上传新版本 +1）
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    created_by: Mapped[str] = mapped_column(String(80), default="")
+    # draft | pending | approved | published | rejected | archived
+    review_status: Mapped[str] = mapped_column(String(16), default="draft", index=True)
+    # 适用范围说明（自由文本：适用于哪些项目/标段）
+    applicable_scope: Mapped[str] = mapped_column(String(255), default="")
+    use_count: Mapped[int] = mapped_column(Integer, default=0)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    file_sha256: Mapped[str] = mapped_column(String(64), default="")
+    stored_path: Mapped[str] = mapped_column(String(1000), default="")
+    filename: Mapped[str] = mapped_column(String(255), default="")
+    size: Mapped[int] = mapped_column(Integer, default=0)
+    # 版本谱系：parent_id 指向被复制/派生来源的模板（同 scope）
+    parent_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    meta: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+
+
+class BidTemplateVersion(Base):
+    """模板版本快照：每次上传新版本追加一行，不覆盖旧版本。
+
+    实例化时新项目 ``meta["template_source"]`` 记录 ``template_id`` 与
+    ``version_id``/``version``，之后模板再出新版本不会自动改动已有项目。
+    """
+
+    __tablename__ = "bid_template_versions"
+    __table_args__ = (
+        UniqueConstraint("template_id", "version", name="uq_template_version"),
+        Index("ix_template_versions_template_created", "template_id", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    template_id: Mapped[str] = mapped_column(
+        ForeignKey("bid_templates.id", ondelete="CASCADE"), index=True
+    )
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    file_path: Mapped[str] = mapped_column(String(1000), default="")
+    file_sha256: Mapped[str] = mapped_column(String(64), default="")
+    filename: Mapped[str] = mapped_column(String(255), default="")
+    size: Mapped[int] = mapped_column(Integer, default=0)
+    meta: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_by: Mapped[str] = mapped_column(String(80), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    note: Mapped[str] = mapped_column(String(255), default="")
+
+
+# ---------------------------------------------------------------------------
+# v0.35.0 P0-01：文档脱敏（匿名化）。原文件只读，脱敏结果写新副本；
+# 高风险身份信息必须人工逐条确认，未确认绝不显示为已通过。
+# ---------------------------------------------------------------------------
+
+#: AnonymizationJob.status 取值：
+#: scanning | scanned | confirming | applied | failed | cancelled
+ANONYMIZATION_JOB_STATUSES = (
+    "scanning",
+    "scanned",
+    "confirming",
+    "applied",
+    "failed",
+    "cancelled",
+)
+
+
+class AnonymizationJob(Base):
+    """一次 DOCX 脱敏任务：扫描 → 人工确认 → 生成脱敏副本 → 复扫 → 报告。
+
+    ``source_sha256`` 记录原始文件指纹且永不改变（原文件只读）；``sanitized_*``
+    指向生成的脱敏副本（位于项目目录 ``anonymized/`` 下，不覆盖原件）。
+    ``counts`` 保存 found/auto/manual/pending 等统计，``findings`` 保存逐条
+    发现与人工裁决（verdict/note/confirmed_by/at），满足追溯要求。
+    """
+
+    __tablename__ = "anonymization_jobs"
+    __table_args__ = (
+        Index("ix_anonymization_jobs_project_status", "project_id", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), index=True
+    )
+    # 扫描输入：上传文件临时件 / 既有 SourceFile / 交付件 Delivery
+    source_kind: Mapped[str] = mapped_column(String(20), default="upload")  # upload|source|delivery
+    source_file_id: Mapped[str] = mapped_column(String(36), default="")
+    source_filename: Mapped[str] = mapped_column(String(255), default="")
+    source_stored_path: Mapped[str] = mapped_column(String(1000), default="")
+    #: 原始文件 SHA256——只记录，绝不改写原文件。
+    source_sha256: Mapped[str] = mapped_column(String(64), default="")
+    source_size: Mapped[int] = mapped_column(Integer, default=0)
+    # queued|scanning|scanned|confirming|applied|failed|cancelled
+    status: Mapped[str] = mapped_column(String(20), default="queued", index=True)
+    message: Mapped[str] = mapped_column(Text, default="")
+    #: 扫描发现与逐条人工裁决（含 verdict/action/note/confirmed_by/confirmed_at）。
+    findings: Mapped[list] = mapped_column(JSON, default=list)
+    #: 统计：found/unique/high_risk/auto/manual/pending/confirmed/unchecked/residual
+    counts: Mapped[dict] = mapped_column(JSON, default=dict)
+    #: 未检查项（如 OCR 不可用的图片）；unchecked 永不视为已通过。
+    unchecked: Mapped[list] = mapped_column(JSON, default=list)
+    #: 规则版本（anonymize_rules.RULES_VERSION）与项目级自定义敏感词快照。
+    rules_version: Mapped[str] = mapped_column(String(40), default="")
+    custom_terms: Mapped[list] = mapped_column(JSON, default=list)
+    #: 脱敏副本（新文件，不覆盖原件）
+    sanitized_stored_path: Mapped[str] = mapped_column(String(1000), default="")
+    sanitized_filename: Mapped[str] = mapped_column(String(255), default="")
+    sanitized_sha256: Mapped[str] = mapped_column(String(64), default="")
+    #: 复扫残留命中（清洗后仍存在的敏感项，空列表才算通过）。
+    residual: Mapped[list] = mapped_column(JSON, default=list)
+    #: documents.validator.validate_docx_package 的格式校验结果。
+    validation: Mapped[dict] = mapped_column(JSON, default=dict)
+    #: 最终报告 JSON 与 Markdown（GET /report 直接回读，不重算）。
+    report: Mapped[dict] = mapped_column(JSON, default=dict)
+    report_markdown: Mapped[str] = mapped_column(Text, default="")
+    #: 是否整体通过（无残留、无未确认高风险、格式校验无 error）。
+    passed: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_by: Mapped[str] = mapped_column(String(80), default="")
+    applied_by: Mapped[str] = mapped_column(String(80), default="")
+    applied_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+
+
+class AnonymizationFinding(Base):
+    """脱敏发现行（逐条人工确认的最小单位）。
+
+    ``finding_id`` 是 (category, matched_text) 的稳定哈希，同一文本多处出现
+    聚合为一行（``occurrences`` 记次数）。verdict：pending/confirmed/rejected/kept；
+    高风险项必须 confirmed 后 apply 才会改写，否则保持原样且任务不能算通过。
+    """
+
+    __tablename__ = "anonymization_findings"
+    __table_args__ = (
+        UniqueConstraint("job_id", "finding_id", name="uq_anonymization_job_finding"),
+        Index("ix_anonymization_findings_job_risk", "job_id", "risk"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    job_id: Mapped[str] = mapped_column(
+        ForeignKey("anonymization_jobs.id", ondelete="CASCADE"), index=True
+    )
+    project_id: Mapped[str] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), index=True
+    )
+    finding_id: Mapped[str] = mapped_column(String(40), default="")
+    category: Mapped[str] = mapped_column(String(40), default="")
+    # high | medium
+    risk: Mapped[str] = mapped_column(String(12), default="medium")
+    # replace | delete | keep_flag
+    action: Mapped[str] = mapped_column(String(16), default="replace")
+    matched_text: Mapped[str] = mapped_column(Text, default="")
+    placeholder: Mapped[str] = mapped_column(String(120), default="")
+    location: Mapped[str] = mapped_column(String(255), default="")
+    occurrences: Mapped[int] = mapped_column(Integer, default=1)
+    rule_label: Mapped[str] = mapped_column(String(120), default="")
+    context: Mapped[str] = mapped_column(Text, default="")
+    # pending | confirmed | rejected | kept
+    verdict: Mapped[str] = mapped_column(String(16), default="pending", index=True)
+    note: Mapped[str] = mapped_column(Text, default="")
+    confirmed_by: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+# ---------------------------------------------------------------------------
+# v0.35.0 P1-05：投标结果（中标/未中标/流标/废标）与失标原因。
+# 未录入结果的项目一律**不推断**为中标或未中标：指标只在有真实 BidOutcome
+# 行时计算中标率，空分母返回 null 而不是 0%。
+# ---------------------------------------------------------------------------
+
+#: BidOutcome.result 取值：
+#: won=中标；lost=未中标；failed=流标；cancelled=废标（及招标终止/取消）。
+BID_OUTCOME_RESULTS: tuple[str, ...] = ("won", "lost", "failed", "cancelled")
+
+
+class BidOutcome(Base):
+    """项目投标结果记录（每个项目至多一条，可修改）。
+
+    ``result`` 只接受 :data:`BID_OUTCOME_RESULTS` 的四个真实口径；
+    ``reason_code`` 为结构化失标原因（如 price / qualification / technical /
+    commercial / other），``reason_text`` 为自由说明。企业维度可选记录
+    ``enterprise_id``（由接口根据项目归属派生或由调用方给出，用于历史口径
+    留痕；指标按项目归属范围统计，不以此列单独放行）。
+    """
+
+    __tablename__ = "bid_outcomes"
+    __table_args__ = (
+        Index("ix_bid_outcomes_enterprise", "enterprise_id"),
+        Index("ix_bid_outcomes_result", "result"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), unique=True, index=True
+    )
+    enterprise_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    # won | lost | failed | cancelled
+    result: Mapped[str] = mapped_column(String(16), nullable=False, default="lost")
+    reason_code: Mapped[str] = mapped_column(String(40), default="")
+    reason_text: Mapped[str] = mapped_column(Text, default="")
+    contract_amount: Mapped[float | None] = mapped_column(Float, nullable=True)
+    recorded_by: Mapped[str] = mapped_column(String(80), default="")
+    recorded_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    note: Mapped[str] = mapped_column(Text, default="")
+
+
+# ---------------------------------------------------------------------------
+# v0.35.0 P1-04：投标任务协作与里程碑流程。
+# 里程碑是**流程闸门**而非进度条：advance 必须满足与真实项目状态绑定的
+# 前置条件（审批/质检/脱敏/解析/大纲等），不满足直接拒绝；回滚必须留因。
+# 任务支持协作人、附件（仅元数据，文件真实存放在项目目录 attachments/）、
+# 整改记录与基于时钟的逾期判定；更新用 updated_at 乐观并发（409）。
+# ---------------------------------------------------------------------------
+
+#: BidMilestone.status 取值：pending | active | done | blocked | skipped
+BID_MILESTONE_STATUSES: tuple[str, ...] = (
+    "pending",
+    "active",
+    "done",
+    "blocked",
+    "skipped",
+)
+
+#: BidTask.status 取值：open | in_progress | blocked | done | cancelled
+BID_TASK_STATUSES: tuple[str, ...] = (
+    "open",
+    "in_progress",
+    "blocked",
+    "done",
+    "cancelled",
+)
+
+#: BidTask.priority 取值：low | normal | high | urgent
+BID_TASK_PRIORITIES: tuple[str, ...] = ("low", "normal", "high", "urgent")
+
+
+class BidMilestone(Base):
+    """投标里程碑：项目内按 ``position`` 排序的流程阶段。
+
+    ``requirements`` 存放该阶段的自定义门槛（JSON 数组，自由结构），
+    ``conditions`` 由服务端维护最近一次前置条件校验快照（每项
+    {code, ok, detail}），供前端展示与审计追溯。删除项目级联删除；
+    任务对里程碑的引用为 SET NULL，里程碑删除后任务仍在。
+    """
+
+    __tablename__ = "bid_milestones"
+    __table_args__ = (
+        Index("ix_bid_milestones_project_position", "project_id", "position"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), index=True
+    )
+    #: 稳定键（如 registration / analysis / decision / scheme / commercial /
+    #: review / blind_check / final_qa / delivery / retro）；自定义阶段可用
+    #: 任意唯一键。
+    key: Mapped[str] = mapped_column(String(60), nullable=False)
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    position: Mapped[int] = mapped_column(Integer, default=0)
+    # pending | active | done | blocked | skipped
+    status: Mapped[str] = mapped_column(String(16), default="pending", index=True)
+    #: 阶段自定义门槛（JSON 数组；企业/项目级可配置）。
+    requirements: Mapped[list] = mapped_column(JSON, default=list)
+    #: 最近一次 advance/refresh 的前置条件校验快照。
+    conditions: Mapped[list] = mapped_column(JSON, default=list)
+    owner_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    due_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    completed_by: Mapped[str] = mapped_column(String(80), default="")
+    note: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+
+
+class BidTask(Base):
+    """投标协作任务：负责人 + 协作人 + 附件 + 整改记录。
+
+    ``attachments`` 只保存元数据（safe filename / sha256 / size / mime /
+    stored name），真实文件在 ``settings.project_dir(project_id)/attachments/``
+    下以 ``{task_id}_{stored_name}`` 落盘；删除任务或删除附件都会清理文件。
+    ``rectifications`` 为 append-only 整改记录数组；``overdue`` 按时钟实时计算，
+    不落库。
+    """
+
+    __tablename__ = "bid_tasks"
+    __table_args__ = (
+        Index("ix_bid_tasks_project_status", "project_id", "status"),
+        Index("ix_bid_tasks_milestone", "milestone_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), index=True
+    )
+    milestone_id: Mapped[str | None] = mapped_column(
+        ForeignKey("bid_milestones.id", ondelete="SET NULL"), nullable=True
+    )
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    description: Mapped[str] = mapped_column(Text, default="")
+    assignee_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    collaborators: Mapped[list] = mapped_column(JSON, default=list)
+    due_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # open | in_progress | blocked | done | cancelled
+    status: Mapped[str] = mapped_column(String(16), default="open", index=True)
+    # low | normal | high | urgent
+    priority: Mapped[str] = mapped_column(String(16), default="normal")
+    #: 附件元数据列表：{filename, stored_name, sha256, size, mime, uploaded_by, uploaded_at}
+    attachments: Mapped[list] = mapped_column(JSON, default=list)
+    #: 整改记录列表：{note, by, at, from_status, to_status}（append-only）。
+    rectifications: Mapped[list] = mapped_column(JSON, default=list)
+    created_by: Mapped[str] = mapped_column(String(80), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    milestone: Mapped[BidMilestone | None] = relationship(
+        foreign_keys=[milestone_id], lazy="joined"
+    )
+
+
+class FinalDelivery(Base):
+    """最终交付候选 → 发布记录（v0.35.3 P1-02）。
+
+    一次 ``purpose=final`` 交付对应一行：先生成不可变候选文件（只写
+    ``final_delivery/<id>/candidate.*``，绝不覆盖既有正式交付件），对候选
+    本身执行交付质检并绑定指纹，通过最终门禁后原子发布到
+    ``deliverables/<sha12>-<filename>`` 并登记 ``DeliveryArtifact``。
+
+    状态机：generating → candidate → validating → approved → published；
+    rejected（门禁拒绝）/ failed（生成或发布 IO 失败）/
+    recovery_required（发布后 DB↔文件不一致，待对账恢复）。
+
+    并发保护：``(project_id, active_key)`` 唯一约束 —— active_key 只在非终态
+    为 'active'，同一项目同时只允许一条进行中的最终交付；``(project_id,
+    version)`` 唯一约束保证交付版本号不重复。
+    """
+
+    __tablename__ = "final_deliveries"
+    __table_args__ = (
+        UniqueConstraint("project_id", "active_key", name="uq_final_delivery_active"),
+        UniqueConstraint("project_id", "version", name="uq_final_delivery_version"),
+        Index("ix_final_deliveries_project_status", "project_id", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), index=True
+    )
+    # generating|candidate|validating|approved|published|rejected|failed|recovery_required
+    status: Mapped[str] = mapped_column(String(20), default="generating", index=True)
+    file_format: Mapped[str] = mapped_column(String(12), default="docx")
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    #: 非终态 = 'active'（并发 claim）；终态置 NULL。
+    active_key: Mapped[str | None] = mapped_column(String(12), nullable=True)
+    filename: Mapped[str] = mapped_column(String(255), default="")
+    #: 候选文件指纹（质检报告与发布件都以此为准）
+    sha256: Mapped[str] = mapped_column(String(64), default="")
+    size: Mapped[int] = mapped_column(Integer, default=0)
+    candidate_path: Mapped[str] = mapped_column(String(500), default="")
+    published_path: Mapped[str] = mapped_column(String(500), default="")
+    published_sha256: Mapped[str] = mapped_column(String(64), default="")
+    artifact_id: Mapped[str | None] = mapped_column(
+        ForeignKey("delivery_artifacts.id", ondelete="SET NULL"), nullable=True
+    )
+    quality_report_id: Mapped[str | None] = mapped_column(
+        ForeignKey("quality_reports.id", ondelete="SET NULL"), nullable=True
+    )
+    qa_check_id: Mapped[str | None] = mapped_column(
+        ForeignKey("delivery_qa_checks.id", ondelete="SET NULL"), nullable=True
+    )
+    #: 适用暗标时必须等于候选 sha256（来自最近 applied+passed 暗标任务）
+    anonymization_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    forced: Mapped[bool] = mapped_column(Boolean, default=False)
+    force_reason: Mapped[str] = mapped_column(Text, default="")
+    rejection_reason: Mapped[str] = mapped_column(Text, default="")
+    actor: Mapped[str] = mapped_column(String(80), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=utcnow, onupdate=utcnow
     )

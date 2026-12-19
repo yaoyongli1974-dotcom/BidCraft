@@ -2,6 +2,51 @@
 
 按版本倒序。对外口径以 `docs/release-notes/` 下对应文件为准；本文件是仓库内的简明索引。
 
+## v0.35.3 (2026-12-18) · P1 缺陷修复与最终交付证据链闭环
+
+- **P1-01**：0031 迁移 SQLite/PostgreSQL 孤儿数据语义统一（逐外键检查、跳过有孤儿的外键不删数据、`anon_fk_migration_results` 结果可追溯、`PRAGMA foreign_key_check`、异常清理与 PRAGMA 恢复）；新增 SQLite 4 项 + 真实 PG 1 项测试。
+- **P1-02**：新增 `bidcraft/final_delivery.py` + `final_deliveries`（迁移 `0032_final_deliveries`）：`purpose=final` 导出走候选→质检→门禁→原子发布，下载字节 == 已质检文件 SHA256，并与 `anonymization.sanitized_sha256` 绑定；`/deliveries` 列表/详情/下载/对账端点；并发唯一约束与失败清理；非 owner 强制 403。
+- **P2-01**：HTTP/CLI/MCP 导出 `purpose` 语义统一（draft/preview/final，默认 draft）；CLI `--purpose`，MCP `export_document` 新增 `purpose`；final 共用 `deliver_final`。
+- **P2-02**：`tests/test_v035_e2e_acceptance.py` 新增真实 `purpose=final` 成功链、7 类阻断场景与强制豁免审计。
+- **附带修复**：人工图片替换后 `apply_sanitization` 必失败（media 短名被误判缺失部件）；`confirm_findings` JSON 快照回写与 apply 复扫 verdict 权威来源；0032 `forced` 列 `sa.false()` 兼容 PG。
+- **可靠性**：新增 `scripts/v0353_ocr_environment_check.py`（本机无 Tesseract → BLOCKED 如实报告）、`scripts/v0353_production_soak.py`（实测 10–50MB / 2-4-8 并发 / 故障注入 13/13 通过）、`scripts/v0353_docx_security.py` 与 `tests/test_v0353_docx_security.py`（14 项）。
+- **验证**：后端 3267 passed / 19 skipped；真实 PostgreSQL 集成全通过；前端 vitest 524 / tsc / eslint / build 通过；ruff、bandit gate 通过；Alembic 单 head `0032_final_deliveries`。
+
+## v0.35.2 (2026-12-17) · 发布证据门禁迁移
+
+- 发布证据门禁（`scripts/validate_release_evidence.py`）常量自 v0.34.9 迁移至 v0.35.2（BASE_VERSION=0.35.1），修复 main 与专项分支自 v0.34.9 之后所有推送上 `release evidence validation (fail-closed)` 因 `tag v0.34.9 SHA mismatch` 误报失败的既有问题（沿用 a0c2d17 同类迁移惯例）。
+- 版本号统一切换 0.35.2：pyproject/`bidcraft.__version__`/web package.json+lock/uv.lock/docker-compose 镜像标签。
+- 同步更新 `tests/test_v0344_release_evidence.py` fixture（49 用例通过）。
+
+## v0.35.1 (2026-12-17) · RC1 专项硬化修复
+
+v0.35.0 复审五项缺陷修复与一致性加固（详见 [docs/release-notes/v0.35.1.md](docs/release-notes/v0.35.1.md)）：
+
+- **暗标图片闭环**：图片 OCR/Logo 命中未处理或未替换即阻断通过；新增人工图片替换（格式/大小/伪装校验、关系完整性）；OCR 状态显式化（unchecked/failed/ok/no_text/replaced），未检查不计为通过；扫描/复扫 OCR 口径一致。
+- **SHA256 绑定**：交付质检仅关联 `applied` 且 `sanitized_sha256==artifact_sha256` 的暗标任务，取消最近任务兜底；无匹配返回未测量 + DQ-ANONYMIZATION-UNCHECKED；里程碑条件同步收紧。
+- **交付语义**：导出 `purpose=draft|preview|final`（默认 draft 兼容历史），final 需交付质检+暗标绑定+里程碑，豁免须权限+理由+审计。
+- **真实异步**：scan/scan-ref/apply 支持 `?async=true`（>8MB 强制），202 + jobqueue（租约/fencing/幂等/取消/409 互斥）。
+- **模板权限**：平台模板普通用户仅可读 enabled+published（全路径一致）。
+- **迁移**：0025 外键与 ORM 对齐，新增 `0031_anonymization_fk_integrity`（幂等补建，孤儿行跳过不删数据），单 head 0031。
+- **质检可靠性**：PDF 无文本层 BLOCKING（未测量不虚假通过）；DOCX 补页眉页脚/文本框/嵌套表格。
+- **验证**：后端 3229 passed / 19 skipped；PG 1052 passed / 3 skipped；前端 vitest 524、tsc、eslint、build 通过；压测实测 10–54MB 全链路秒级。
+
+## v0.35.0 (2026-12-16) · 产品竞争力提升与差异化能力
+
+对标小晓 AI 标书精灵，打通「解析 → 方案编制 → 商务 → 审核质检 → 暗标 → 交付」闭环；对外说明见 [docs/release-notes/v0.35.0.md](docs/release-notes/v0.35.0.md)。
+
+- **P0-01 暗标智能脱敏**：新增 `bidcraft/documents/anonymize*.py` 与 `bidcraft/anonymization.py`，真实 DOCX 扫描（正文/表格/嵌套表格/页眉页脚/封面/文本框/超链接/图片线索/核心与自定义属性/批注/修订/隐藏文本/people.xml），支持替换/删除/保留复核三种处理、企业/项目自定义词、原文件只读 + 原子脱敏副本 + 二次残留扫描 + 格式校验；OCR 不可用登记为「未检查」；API `/projects/{ref}/anonymization/*`，Job kind `anonymize`。
+- **P0-02 最终交付文件独立质检**：新增 `evaluation/delivery_quality.py`，解析真实 DOCX/PDF 字节流产出规则化 finding（rule_id/证据引文/文件 SHA256/页码未知不伪造），文件变更后旧报告与旧豁免失效；`export_gate.py` 接入交付质检门禁，owner/admin 强制导出与豁免写完整审计；API `/projects/{ref}/delivery-quality/*`，Job kind `delivery_qa`。
+- **P0-03 质检多版本差异与整改闭环**：新增 `evaluation/version_diff.py`（稳定指纹/位置键匹配，区分新增/修复/持续/重开/升降级/无法对应，可复现 digest）与 `evaluation/remediation.py`（指派/期限/整改证据上传下载/历史/重开留痕/逾期），`quality_reports` 与 `quality_findings` 扩展列；API `/evaluation/reports/diff` 与 finding 整改接口。
+- **P1-01 多模式编制**：新增 `quick/scoring-driven/custom/history` 四种入口与 `GET /projects/{ref}/authoring/modes`，复用事实台账、评分覆盖、知识检索、Reranker、章节规划与生成预算。
+- **P1-02 企业模板中心**：个人/企业/受控平台模板、版本与比较、启用停用、审核发布、智能匹配与实例化；迁移 0027。
+- **P1-03 知识资产复用**：10 类资产、生命周期（过期派生不落库）、按评分点/章节/设备/案例推荐（`reference_only`）与可追溯材料包。
+- **P1-04 里程碑与任务**：10 个默认投标阶段、前置条件校验、回退原因审计、任务/附件/整改记录与乐观锁；迁移 0028。
+- **P1-05 经营分析**：企业投标统计（未录入不推断）、行业/地区/类型/客户/时间分布、效率分析、项目投标结果登记；迁移 0029。
+- **数据库迁移**：新增 Alembic `0025_anonymization`、`0026_delivery_quality`、`0027_template_center`、`0028_bid_workflow`、`0029_bid_outcomes`、`0030_quality_remediation`（单 head `0030_quality_remediation`）。
+- **前端**：ExportTab 暗标入口、QualityTab 交付质检/版本比较/整改面板、OutlineTab 多模式入口、EnterpriseTab 模板中心、CollabTab 里程碑任务、OverviewTab 经营分析面板及 4 个新测试文件。
+- **验证**：后端全量 pytest 3199 passed / 19 skipped（PostgreSQL opt-in 缺本地服务）；新增专项 20 文件 139 用例；ruff 通过；迁移单 head 与回环测试通过；前端 vitest 75 文件 521 用例、tsc、eslint、vite build 通过。详见 `docs/development/v0.35.0/FINAL_ACCEPTANCE_REPORT.md`。
+
 ## v0.34.9 — 修复 (2026-12-12)
 
 大纲字数、静态缓存与上传上限收口（v0.34.9 发布后修复，不单独发版）：

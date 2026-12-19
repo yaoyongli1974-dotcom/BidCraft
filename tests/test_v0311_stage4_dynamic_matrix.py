@@ -19,8 +19,10 @@ TOKEN = "dynamic-matrix-token"
 
 ARGS = {
     "agent": ("run-1",),
+    "anonymize": (),
     "batch_check": ([],),
     "batch_export": ([], "xlsx"),
+    "delivery_qa": (),
     "evaluation": ("", "", ""),
     "generate": ("", False),
     "images": ("", []),

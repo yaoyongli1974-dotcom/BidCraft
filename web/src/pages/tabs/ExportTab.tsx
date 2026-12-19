@@ -18,6 +18,7 @@ import {
   type LucideIcon,
 } from 'lucide-react'
 import { useWorkspace } from '../useWorkspace'
+import { AnonymizationPanel } from '../../components/AnonymizationPanel'
 import { getRiskOverview } from '../../api/compliance'
 import type { ExportForceOptions } from '../../api/generation'
 import { downloadBlob, exportProject } from '../../api/generation'
@@ -55,9 +56,9 @@ const FORMATS: Array<
     id: 'pdf',
     title: 'PDF 成品',
     extension: '.pdf',
-    description: '用于打印或投标平台上传。服务端调用 LibreOffice 转换并刷新目录页码。',
+    description: '用于打印或投标平台上传。服务端调用 LibreOffice 转换并刷新目录页码（仅草稿/预览导出）。',
     icon: FileDown,
-    note: '需要服务端安装 LibreOffice',
+    note: '仅草稿/预览 · 需要 LibreOffice',
   },
   {
     id: 'xlsx',
@@ -87,6 +88,7 @@ export function ExportTab() {
   const [exporting, setExporting] = useState<string | null>(null)
   const [errors, setErrors] = useState<Record<string, string>>({})
   const [forceTarget, setForceTarget] = useState<(ExportFormat & { title: string }) | null>(null)
+  const [exportPurpose, setExportPurpose] = useState<'draft' | 'final'>('draft')
   const [forceReason, setForceReason] = useState('')
   const [forceError, setForceError] = useState('')
   const [records, setRecords] = useLocalStorageState<Record<string, ExportRecord[]>>(
@@ -162,7 +164,15 @@ export function ExportTab() {
     try {
       // 导出模板由后端从项目设置读取（PUT /projects/{ref}/export-template 保存），
       // ExportRequest 只接受 format/force/force_reason，不把 template 拼进导出请求。
-      const { blob, filename } = await exportProject(ref, format.id, force)
+      const options: ExportForceOptions = { ...(force || {}) }
+      if (options.purpose === undefined && exportPurpose === 'final') {
+        options.purpose = 'final'
+      }
+      const { blob, filename } = await exportProject(
+        ref,
+        format.id,
+        Object.keys(options).length ? options : undefined,
+      )
       downloadBlob(blob, filename)
       const record: ExportRecord = {
         filename,
@@ -261,6 +271,7 @@ export function ExportTab() {
 
   return (
     <div className="tab-content export-tab">
+      <AnonymizationPanel projectRef={ref} canWrite={canWrite} />
       <TabHeading
         eyebrow="导出交付"
         title="导出交付文件"
@@ -281,6 +292,22 @@ export function ExportTab() {
               <h3>选择导出格式</h3>
             </div>
             <span className="subtle">下载即保存到浏览器默认位置</span>
+          </div>
+
+          <div className="export-purpose-picker">
+            <label htmlFor="export-purpose">导出用途</label>
+            <select
+              id="export-purpose"
+              className="input input--sm"
+              value={exportPurpose}
+              aria-label="导出用途"
+              onChange={(event) =>
+                setExportPurpose(event.target.value === 'final' ? 'final' : 'draft')
+              }
+            >
+              <option value="draft">草稿导出（仅章节与风险门禁）</option>
+              <option value="final">最终交付（仅 Word · 需交付质检与暗标副本绑定）</option>
+            </select>
           </div>
 
           <div className="export-template-picker">
@@ -453,6 +480,8 @@ export function ExportTab() {
               <p>
                 PDF 由后端调用 LibreOffice 转换，首次导出可能较慢。若服务端未安装
                 LibreOffice，接口会返回错误，Word 与台账导出不受影响。
+                PDF 目前仅支持草稿/预览导出，暂不支持作为正式最终交付件（暗标脱敏与
+                SHA256 证据绑定基于 Word 交付件）。
               </p>
             </div>
           </div>

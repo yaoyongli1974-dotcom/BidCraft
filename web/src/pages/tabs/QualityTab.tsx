@@ -9,6 +9,9 @@ import {
   RefreshCw,
 } from 'lucide-react'
 import { useWorkspace } from '../useWorkspace'
+import { FindingRemediationPanel } from '../../components/FindingRemediationPanel'
+import { DeliveryQaPanel } from '../../components/DeliveryQaPanel'
+import { QualityDiffPanel } from '../../components/QualityDiffPanel'
 import {
   exportEvaluationReport,
   getEvaluationFindings,
@@ -960,6 +963,13 @@ export function QualityTab() {
           )}
         </section>
       )}
+      <QualityDiffPanel projectRef={ref} />
+      <DeliveryQaPanel
+        projectRef={ref}
+        canWrite={canWrite}
+        canWaive={canWrite && (project?.my_role === 'owner' || project?.my_role === 'admin')}
+      />
+      <FindingRemediationPanel projectRef={ref} canWrite={canWrite} />
     </div>
   )
 }

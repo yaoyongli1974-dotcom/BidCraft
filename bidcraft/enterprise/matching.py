@@ -20,9 +20,20 @@ from sqlalchemy import or_, select
 
 from .. import clock
 from ..knowledge import releasable_review_filter, tokens_for
+from ..knowledge_assets import (
+    APPROVED,
+    PUBLISHED,
+    asset_type_of,
+    is_expired,
+    lifecycle_state,
+)
 from ..models import KbChunk, KbDocument, Personnel, Qualification
 from ..qualifications import KIND_LABELS, status_of
 from . import assets, evidence
+
+#: v0.35.0 P1-03：企业材料包可注入的资产审核状态（仅已发布/已审核；历史 NULL
+#: 为 legacy 文档，保持既有放行语义）。草稿/待审核/已驳回/已停用一律不进入材料包。
+_PACKAGE_POLICY_STATES = frozenset({"", PUBLISHED, APPROVED})
 
 _ASSET_KINDS = ("performance", "equipment", "device", "机械", "设备", "仪器")
 _PUNCT = re.compile(r"[\s\-—_/\\,，。；;：:、（）()【】\[\]{}<>《》'\"“”‘’]+")
@@ -178,8 +189,22 @@ def _personnel_rows(
 
 
 def _document_rows(
-    db, user, enterprise_ids: list[str] | None, *, kinds: tuple[str, ...] = ()
+    db,
+    user,
+    enterprise_ids: list[str] | None,
+    *,
+    kinds: tuple[str, ...] = (),
+    asset_types: tuple[str, ...] = (),
+    include_blocked: bool = False,
 ) -> list[tuple[KbDocument, str]]:
+    """当前用户可见企业的文档（受审核门禁与可选资产分类过滤）。
+
+    历史 NULL 与 published 放行；v0.35.0 P1-03 增加 ``asset_types`` 过滤，
+    按 10 类资产分类（``KbDocument.kind`` + ``structured["asset_type"]``）筛选。
+    ``include_blocked=True`` 额外带出未发布文档（供材料包的 ``excluded`` 审计，
+    调用方仍不得把它们当作有效证据）。
+    """
+
     eids = _scope_ids(db, user, enterprise_ids)
     rows: list[tuple[KbDocument, str]] = []
     for enterprise_id in eids:
@@ -189,12 +214,14 @@ def _document_rows(
         kb = assets.enterprise_kb(db, enterprise, create=False)
         if kb is None:
             continue
-        statement = select(KbDocument).where(
-            KbDocument.kb_id == kb.id, releasable_review_filter()
-        )
+        statement = select(KbDocument).where(KbDocument.kb_id == kb.id)
+        if not include_blocked:
+            statement = statement.where(releasable_review_filter())
         if kinds:
             statement = statement.where(KbDocument.kind.in_(kinds))
         for row in db.scalars(statement.order_by(KbDocument.created_at)):
+            if asset_types and asset_type_of(row) not in asset_types:
+                continue
             rows.append((row, enterprise_id))
     return rows
 
@@ -214,12 +241,42 @@ def _document_text(db, document: KbDocument, limit: int = 1200) -> str:
 
 
 def _document_valid(row: KbDocument, today: date) -> tuple[bool, str]:
+    """文档有效性（实时计算）：过期即无效；未就绪（status != ready）也无效。
+
+    有效期与状态均与 ``knowledge_assets`` 口径一致：``valid_to`` 缺失时也会读取
+    ``structured["valid_to"]``，过期判定按北京时间日历日。
+    """
+
+    if is_expired(row, today=today):
+        return False, "expired"
     state = status_of(row.valid_to, today=today)
     if state == "expired":
         return False, "expired"
     if row.status and row.status != "ready":
         return False, row.status
     return True, state
+
+
+def _document_policy_ok(row: KbDocument) -> bool:
+    """材料包策略：只接受已发布/已审核（与历史 NULL 文档），草稿等一律不注入。"""
+
+    status = str(getattr(row, "review_status", None) or "")
+    return status in _PACKAGE_POLICY_STATES
+
+
+def _document_trace(row: KbDocument, enterprise_id: str, today: date) -> dict:
+    """材料包文档的审计/可追溯字段（真实 ID、哈希、有效期、生命周期）。"""
+
+    valid, state = _document_valid(row, today)
+    descriptor = evidence.document_descriptor(
+        row,
+        enterprise_id=enterprise_id,
+        valid=valid,
+        lifecycle=lifecycle_state(row, today=today),
+        expired=is_expired(row, today=today),
+    )
+    descriptor["validity"] = state
+    return descriptor
 
 
 def match_qualification(
@@ -348,8 +405,9 @@ def match_performance(
             reason = "业绩文档已过期或未就绪"
         results.append(
             {
-                **evidence.document_descriptor(row, enterprise_id=owner_enterprise_id),
+                **_document_trace(row, owner_enterprise_id, current),
                 "valid": valid,
+                "status": state,
                 "matched": matched,
                 "match": match,
                 "score": score,
@@ -463,7 +521,7 @@ def match_equipment(
     for row, owner_enterprise_id in _document_rows(
         db, user, scope, kinds=_ASSET_KINDS
     ):
-        valid, _state = _document_valid(row, current)
+        valid, state = _document_valid(row, current)
         haystack = " ".join(
             [row.source or "", " ".join(str(tag) for tag in row.tags or [])]
             + [_document_text(db, row, 400)]
@@ -475,8 +533,9 @@ def match_equipment(
             reason = "设备文档已过期或未就绪"
         results.append(
             {
-                **evidence.document_descriptor(row, enterprise_id=owner_enterprise_id),
+                **_document_trace(row, owner_enterprise_id, current),
                 "valid": valid,
+                "status": state,
                 "matched": matched,
                 "match": match,
                 "score": score,
@@ -552,6 +611,47 @@ def match_any(
     )
 
 
+#: 材料包策略默认值：只有已发布/已审核（含历史 legacy）资产可注入；过期不注入。
+PACKAGE_POLICY = {
+    "allowed_states": sorted(state or "legacy" for state in _PACKAGE_POLICY_STATES),
+    "legacy_allowed": True,
+    "expired_excluded": True,
+    "cross_enterprise_isolation": True,
+}
+
+
+def _package_documents(
+    db, user, enterprise_ids: list[str], current: date
+) -> tuple[list[dict], list[dict]]:
+    """材料包文档清单：拆成 ``(可注入的有效文档, 被策略/有效期排除的文档)``。
+
+    只有审核状态为 published/approved（或历史 NULL）且未过期的文档进入可注入
+    清单；草稿/待审核/已驳回/已停用或已过期的文档一律进 ``excluded``，并写明排除
+    原因，供审计追溯——既不静默丢失，也不当作有效证据。
+    """
+
+    included: list[dict] = []
+    excluded: list[dict] = []
+    for row, owner_enterprise_id in _document_rows(
+        db, user, enterprise_ids, include_blocked=True
+    ):
+        descriptor = _document_trace(row, owner_enterprise_id, current)
+        if not _document_policy_ok(row):
+            excluded.append(
+                {
+                    **descriptor,
+                    "valid": False,
+                    "excluded_reason": "not_published_or_approved",
+                }
+            )
+            continue
+        if not descriptor["valid"]:
+            excluded.append({**descriptor, "excluded_reason": descriptor["validity"]})
+            continue
+        included.append(descriptor)
+    return included, excluded
+
+
 def build_project_asset_package(
     db,
     user,
@@ -559,7 +659,13 @@ def build_project_asset_package(
     *,
     today: date | datetime | None = None,
 ) -> dict:
-    """Assemble the enterprise material package for one project's requirements."""
+    """Assemble the enterprise material package for one project's requirements.
+
+    v0.35.0 P1-03：材料包只纳入已发布/已审核（含历史 NULL）且未过期的企业资产；
+    过期或未发布资产不进 ``documents``/``items`` 的有效证据，只在 ``excluded``
+    里写明原因。所有引用都可回溯到真实 ID/哈希/有效期，并有 ``traceability``
+    审计摘要（不含正文）。
+    """
 
     from ..models import Project, Requirement
 
@@ -602,15 +708,10 @@ def build_project_asset_package(
         item["requirement_id"] = requirement.id
         item["mandatory"] = bool(requirement.mandatory)
         items.append(item)
-    documents = [
-        {
-            **evidence.document_descriptor(row, enterprise_id=owner_enterprise_id),
-            "valid": _document_valid(row, current)[0],
-        }
-        for row, owner_enterprise_id in _document_rows(db, user, enterprise_ids)
-    ]
+    documents, excluded = _package_documents(db, user, enterprise_ids, current)
     satisfied = sum(1 for item in items if item["matched"])
     unmet = [problem for item in items for problem in item["unmet"]]
+    traceability = _package_traceability(items, documents)
     return {
         "project_id": project.id,
         "project_name": project.name,
@@ -619,19 +720,74 @@ def build_project_asset_package(
         "enterprises": enterprises,
         "items": items,
         "documents": documents,
+        "excluded": excluded,
+        "policy": dict(PACKAGE_POLICY),
+        "traceability": traceability,
         "evidence": evidence.aggregate(items + documents),
         "summary": {
             "requirements": len(items),
             "satisfied": satisfied,
             "unmet": len(items) - satisfied,
             "documents": len(documents),
+            "excluded": len(excluded),
             "enterprises": len(enterprises),
         },
         "unmet": unmet,
     }
 
 
+def _package_traceability(items: list[dict], documents: list[dict]) -> dict:
+    """材料包审计摘要：每条引用的真实 ID / 哈希 / 来源，便于逐条复核。"""
+
+    refs: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for document in documents:
+        key = ("document", str(document.get("id") or ""))
+        if key[1] and key in seen:
+            continue
+        seen.add(key)
+        refs.append(
+            {
+                "asset_type": "document",
+                "id": document.get("id") or "",
+                "source": document.get("source") or "",
+                "sha256": document.get("sha256") or "",
+                "valid_to": document.get("valid_to"),
+                "lifecycle_state": document.get("lifecycle_state") or "",
+                "enterprise_id": document.get("enterprise_id") or "",
+                "asset_category": document.get("asset_category") or "",
+            }
+        )
+    for item in items:
+        for result in item.get("results") or []:
+            asset_type = str(result.get("asset_type") or "")
+            asset_id = str(result.get("id") or "")
+            if not asset_id or (asset_type, asset_id) in seen:
+                continue
+            seen.add((asset_type, asset_id))
+            refs.append(
+                {
+                    "asset_type": asset_type,
+                    "id": asset_id,
+                    "source": result.get("name") or result.get("source") or "",
+                    "sha256": (result.get("evidence") or [{}])[0].get("sha256", "")
+                    if isinstance(result.get("evidence"), list) and result.get("evidence")
+                    else "",
+                    "valid_to": result.get("valid_to"),
+                    "lifecycle_state": result.get("status") or "",
+                    "enterprise_id": result.get("enterprise_id") or "",
+                    "asset_category": result.get("asset_category") or "",
+                }
+            )
+    return {
+        "count": len(refs),
+        "references": refs,
+        "untraceable": sum(1 for ref in refs if not ref["id"]),
+    }
+
+
 __all__ = [
+    "PACKAGE_POLICY",
     "build_project_asset_package",
     "classify_requirement",
     "match_any",

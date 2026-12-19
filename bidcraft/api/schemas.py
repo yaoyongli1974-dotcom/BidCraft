@@ -144,17 +144,26 @@ class FactUpdate(BaseModel):
     supplier_note: str = ""
 
 
-class OutlineRequest(BaseModel):
-    mode: str = "auto"
-    # None 表示沿用规则包默认篇幅；显式传 words 时按总字数等比缩放各章目标字数。
-    words: int | None = Field(default=None, ge=1000, le=200000)
-
-
 class OutlineChapter(BaseModel):
     id: str | None = None
     heading: str = Field(min_length=1, max_length=200)
     intent: str = ""
     target_words: int = Field(default=1200, ge=100, le=50000)
+    #: v0.35.0 P1-01 自定义章节（mode=custom）可选字段：全部带默认值，
+    #: 既有 OutlineSave PUT 调用方（只传 id/heading/intent/target_words）不受影响。
+    requirements: str = Field(default="", max_length=2000)
+    technical_focus: str = Field(default="", max_length=1000)
+    constraints: str = Field(default="", max_length=1000)
+
+
+class OutlineRequest(BaseModel):
+    mode: str = "auto"
+    # None 表示沿用规则包默认篇幅；显式传 words 时按总字数等比缩放各章目标字数。
+    words: int | None = Field(default=None, ge=1000, le=200000)
+    #: v0.35.0 P1-01 多模式编制：mode=quick|custom|history（既有模式不变）。
+    #: custom 模式接受自定义章节（与 OutlineSave.chapters 同形）与全局补充指令。
+    custom_chapters: list[OutlineChapter] = Field(default_factory=list, max_length=40)
+    instructions: str = Field(default="", max_length=2000)
 
 
 class OutlineSave(BaseModel):
@@ -196,6 +205,14 @@ class ExportRequest(BaseModel):
     format: str = "docx"
     force: bool = False
     force_reason: str = ""
+    #: v0.35.0 P0-03：draft（默认，兼容历史请求）/ preview / final（最终交付）。
+    purpose: Literal["draft", "preview", "final"] = "draft"
+
+
+class FinalDeliveryRecoverRequest(BaseModel):
+    """恢复最终交付记录（v0.35.3 RC2）：owner/admin 明确填写原因。"""
+
+    reason: str = ""
 
 
 class IssueStatusUpdate(BaseModel):
@@ -692,6 +709,13 @@ class QualityFindingUpdate(BaseModel):
     note: str = ""
 
 
+class QualityFindingAssign(BaseModel):
+    # v0.35.0 P0-03：指派整改负责人（用户 id 或用户名）与整改期限。
+    assignee: str = ""
+    due_at: str | None = None
+    note: str = ""
+
+
 # --- v0.32 Phase 1：章节规划 ---
 class ChapterPlanGenerateRequest(BaseModel):
     #: 用户对本章的补充写作指令（会进入规划 prompt，不会凭空生成引用 ID）。
@@ -739,8 +763,207 @@ class KbAssetReview(BaseModel):
     note: str = ""
 
 
+class KbAssetMetadata(BaseModel):
+    """v0.35.0 P1-03：资产分类/适用行业/适用范围登记（10 类资产，不改变审核状态）。"""
+
+    asset_type: str = ""
+    industry: str = ""
+    applicable_scope: str = ""
+
+
+class EnterpriseRecommendRequest(BaseModel):
+    """企业命名空间的资产推荐（按项目 ref / 自由检索词）。"""
+
+    ref: str = ""
+    target: Literal["scoring", "chapter", "equipment", "case"] = "chapter"
+    q: str = ""
+    limit: int = Field(default=8, ge=1, le=30)
+
+
 class KbDuplicateGroupResolve(BaseModel):
     """查重候选组人工裁决：resolve（合并/采纳）或 dismiss（忽略）。"""
 
     decision: Literal["resolve", "dismiss"]
     note: str = ""
+
+
+# --- v0.35.0 P0-01：文档脱敏 ---
+class AnonymizationScanRequest(BaseModel):
+    """引用既有源文件/交付件发起脱敏扫描（二选一）。"""
+
+    source_file_id: str = ""
+    delivery_id: str = ""
+
+
+class AnonymizationVerdict(BaseModel):
+    """单条发现的裁决：verdict 必填；action/note 可选。"""
+
+    id: str = Field(min_length=1, max_length=64)
+    verdict: Literal["pending", "confirmed", "rejected", "kept"]
+    action: Literal["replace", "delete", "keep_flag"] | None = None
+    note: str = Field(default="", max_length=500)
+
+
+class AnonymizationConfirmRequest(BaseModel):
+    """批量人工裁决（高风险项必须显式 confirmed 才会被改写）。"""
+
+    verdicts: list[AnonymizationVerdict] = Field(default_factory=list, max_length=200)
+
+
+class AnonymizationApplyRequest(BaseModel):
+    """执行脱敏；保留 body 以便未来扩展（如导出选项）。"""
+
+    note: str = Field(default="", max_length=500)
+
+
+class AnonymizationImageReview(BaseModel):
+    """人工复核图片（OCR 未命中不等于图片安全，需显式复核）。
+
+    decision: reviewed_clean（确认图片不含身份信息/Logo）| flagged（发现身份信息，必须替换图片）
+    """
+
+    part: str = Field(default="", max_length=255)
+    media: str = Field(default="", max_length=255)
+    decision: Literal["reviewed_clean", "flagged"]
+    note: str = Field(default="", max_length=500)
+
+
+# --- v0.35.0 P1-02：智能模板中心 --------------------------------------------
+class TemplateCreate(BaseModel):
+    """上传模板（内容为 base64 / data URL；服务端重新校验并计算 sha256）。"""
+
+    name: str = Field(min_length=1, max_length=120)
+    filename: str = Field(min_length=1, max_length=255)
+    file_b64: str = Field(min_length=1, max_length=40 * 1024 * 1024)
+    content_b64: str | None = None
+    # personal | platform（enterprise 只能走 /enterprise/{id}/templates；
+    # 该路由会忽略 payload.scope，统一按企业作用域处理）
+    scope: Literal["personal", "enterprise", "platform"] = "personal"
+    enterprise_id: str | None = None
+    # 元数据：industry/category/tender_type/region/scoring_method/applicable_scope/source
+    meta: dict[str, Any] | None = None
+    note: str = Field(default="", max_length=255)
+
+
+class TemplateVersionCreate(BaseModel):
+    """上传模板新版本（追加版本行，不覆盖旧版本，不影响已有项目）。"""
+
+    filename: str = Field(min_length=1, max_length=255)
+    file_b64: str = Field(min_length=1, max_length=40 * 1024 * 1024)
+    content_b64: str | None = None
+    note: str = Field(default="", max_length=255)
+
+
+class TemplateUpdate(BaseModel):
+    """模板元数据 / 启用停用 / 审核发布状态流转（部分字段 PATCH）。"""
+
+    name: str | None = None
+    meta: dict[str, Any] | None = None
+    enabled: bool | None = None
+    # submit/approve/publish/reject/archive/reopen（状态机见 enterprise.templates）
+    review_status: str | None = None
+    note: str = Field(default="", max_length=255)
+
+
+class TemplateInstantiate(BaseModel):
+    """从模板创建项目：形状与项目复制一致；版本引用快照写入新项目 meta。"""
+
+    name: str | None = None
+    include_boq: bool = True
+    include_images: bool = True
+
+
+# ---------------------------------------------------------------------------
+# v0.35.0 P1-04：投标里程碑流程与任务协作
+# ---------------------------------------------------------------------------
+
+
+class BidMilestoneCreate(BaseModel):
+    """新增里程碑（自定义阶段）。``key`` 项目内唯一，``name`` 展示名。"""
+
+    key: str = Field(min_length=1, max_length=60)
+    name: str = Field(min_length=1, max_length=120)
+    position: int | None = None
+    owner_id: str | None = None
+    due_at: str | None = None
+    requirements: list[Any] = Field(default_factory=list)
+    note: str = ""
+
+
+class BidMilestoneUpdate(BaseModel):
+    """里程碑字段编辑（部分字段 PATCH）；``status=done`` 拒绝，须走推进。"""
+
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    owner_id: str | None = None
+    due_at: str | None = None
+    requirements: list[Any] | None = None
+    note: str | None = None
+    # pending | active | blocked | skipped（done 必须走 advance 接口）
+    status: str | None = None
+    updated_at: str | None = None
+
+
+class BidMilestoneAdvance(BaseModel):
+    """推进里程碑：可附说明；``updated_at`` 为乐观锁快照。"""
+
+    note: str = ""
+    updated_at: str | None = None
+
+
+class BidMilestoneRollback(BaseModel):
+    """回滚里程碑：``reason`` 必填（≥4 字），审计留痕。"""
+
+    reason: str = Field(min_length=4, max_length=500)
+    # active | pending | blocked | skipped
+    to_status: str = "active"
+    updated_at: str | None = None
+
+
+class BidTaskCreate(BaseModel):
+    """创建任务：负责人/协作人必须是项目成员（服务端校验）。"""
+
+    title: str = Field(min_length=1, max_length=200)
+    description: str = ""
+    milestone_id: str | None = None
+    assignee_id: str | None = None
+    collaborators: list[str] = Field(default_factory=list)
+    due_at: str | None = None
+    # low | normal | high | urgent
+    priority: str = "normal"
+
+
+class BidTaskUpdate(BaseModel):
+    """任务编辑（部分字段 PATCH）；``updated_at`` 乐观锁，过期 409。"""
+
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    description: str | None = None
+    milestone_id: str | None = None
+    assignee_id: str | None = None
+    collaborators: list[str] | None = None
+    due_at: str | None = None
+    priority: str | None = None
+    # open | in_progress | blocked | done | cancelled
+    status: str | None = None
+    updated_at: str | None = None
+
+
+class BidTaskRectify(BaseModel):
+    """追加整改记录（append-only）。"""
+
+    note: str = Field(min_length=1, max_length=2000)
+    updated_at: str | None = None
+
+
+# --- v0.35.0 P1-05：投标结果登记（经营数据分析）-----------------------------
+class BidOutcomeUpdate(BaseModel):
+    """记录/修改项目投标结果。
+
+    PATCH 语义：未给出的字段不修改；首次登记必须给出 ``result``。结果只接受
+    won/lost/failed/cancelled（中标/未中标/流标/废标），服务端不推断。
+    """
+
+    result: Literal["won", "lost", "failed", "cancelled"] | None = None
+    reason_code: str = Field(default="", max_length=40)
+    reason_text: str = Field(default="", max_length=2000)
+    contract_amount: float | None = None
+    note: str = Field(default="", max_length=2000)

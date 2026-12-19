@@ -89,7 +89,17 @@ def test_admin_reliability_summary_reports_revision():
     response = _admin_client().get("/admin/reliability/summary")
     assert response.status_code == 200
     body = response.json()
-    assert body["migration_current_revision"].startswith("0024")
+    from pathlib import Path
+
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
+    cfg = Config()
+    cfg.set_main_option(
+        "script_location", str(Path(__file__).resolve().parents[1] / "bidcraft" / "migrations")
+    )
+    head = ScriptDirectory.from_config(cfg).get_current_head()
+    assert body["migration_current_revision"] == head
     assert isinstance(body["reliability_metrics"], dict)
 
 

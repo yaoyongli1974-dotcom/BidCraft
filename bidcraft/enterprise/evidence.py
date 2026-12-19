@@ -13,6 +13,7 @@ import json
 from datetime import UTC, datetime
 from pathlib import Path
 
+from ..knowledge_assets import asset_type_of
 from ..models import KbDocument, Personnel, Qualification
 
 
@@ -138,8 +139,21 @@ def personnel_descriptor(row: Personnel) -> dict:
     }
 
 
-def document_descriptor(row: KbDocument, *, enterprise_id: str = "") -> dict:
-    return {
+def document_descriptor(
+    row: KbDocument,
+    *,
+    enterprise_id: str = "",
+    valid: bool | None = None,
+    lifecycle: str = "",
+    expired: bool | None = None,
+) -> dict:
+    """文档证据描述（可追溯）：ID/哈希/版本/有效期 + 生命周期与资产分类。
+
+    ``valid`` / ``lifecycle`` / ``expired`` 由调用方按当前日期实时计算后传入，
+    避免描述层自行判断日期；未传入时为 None/空串，不伪造结论。
+    """
+
+    descriptor = {
         "asset_type": "document",
         "id": row.id,
         "kind": row.kind or "",
@@ -153,7 +167,16 @@ def document_descriptor(row: KbDocument, *, enterprise_id: str = "") -> dict:
         "enterprise_id": enterprise_id,
         "shared": bool(enterprise_id),
         "evidence": document_evidence(row),
+        # 生命周期与可追溯扩展（additive，旧调用方忽略即可）。
+        "asset_category": asset_type_of(row),
+        "review_status": row.review_status,
+        "lifecycle_state": lifecycle,
     }
+    if valid is not None:
+        descriptor["valid"] = bool(valid)
+    if expired is not None:
+        descriptor["expired"] = bool(expired)
+    return descriptor
 
 
 def aggregate(documents: list[dict]) -> list[dict]:
