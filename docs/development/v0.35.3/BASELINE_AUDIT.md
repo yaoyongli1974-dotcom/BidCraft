@@ -11,7 +11,7 @@
 | 当前分支 | `feat/v0.35.0-competitive-upgrade` |
 | 基线 HEAD（= 标签 `v0.35.2` 指向） | `d75298dfc5cb5ab00444259bb9f185f2faeb4d8d` |
 | main HEAD（= origin/main） | `dcb3ad041fa5499f3a9910632df7469947c76b02` |
-| 专项分支领先 main | 11 个提交 |
+| 专项分支领先 main | 11 个提交（本报告为 v0.35.2 基线时点；v0.35.3 完成时点为 19 个，见 `rc2/BASELINE_AUDIT.md`） |
 | 专项分支落后 main | 0 个提交 |
 | 工作树 | 干净（无未提交/未跟踪改动） |
 | 最新 Release | `v0.35.2 — 发布证据门禁迁移`（指向 d75298d） |

@@ -56,9 +56,9 @@ const FORMATS: Array<
     id: 'pdf',
     title: 'PDF 成品',
     extension: '.pdf',
-    description: '用于打印或投标平台上传。服务端调用 LibreOffice 转换并刷新目录页码。',
+    description: '用于打印或投标平台上传。服务端调用 LibreOffice 转换并刷新目录页码（仅草稿/预览导出）。',
     icon: FileDown,
-    note: '需要服务端安装 LibreOffice',
+    note: '仅草稿/预览 · 需要 LibreOffice',
   },
   {
     id: 'xlsx',
@@ -306,7 +306,7 @@ export function ExportTab() {
               }
             >
               <option value="draft">草稿导出（仅章节与风险门禁）</option>
-              <option value="final">最终交付（需交付质检与暗标副本绑定）</option>
+              <option value="final">最终交付（仅 Word · 需交付质检与暗标副本绑定）</option>
             </select>
           </div>
 
@@ -480,6 +480,8 @@ export function ExportTab() {
               <p>
                 PDF 由后端调用 LibreOffice 转换，首次导出可能较慢。若服务端未安装
                 LibreOffice，接口会返回错误，Word 与台账导出不受影响。
+                PDF 目前仅支持草稿/预览导出，暂不支持作为正式最终交付件（暗标脱敏与
+                SHA256 证据绑定基于 Word 交付件）。
               </p>
             </div>
           </div>

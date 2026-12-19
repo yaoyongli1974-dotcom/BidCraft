@@ -65,4 +65,7 @@
 
 - 基线 HEAD：`d75298dfc5cb5ab00444259bb9f185f2faeb4d8d`（tag v0.35.2）
 - 阶段提交：`2d44c38`（P1-01）→ `527fe0b`（P1-02）→ `de27981`（P2-01）→ `b989478`（P2-02 E2E）→ `a43bcf7`（P5 图片闭环 + 可靠性脚本）→ `681394f`（0032 PG 兼容）→ 文档/版本提交（见 git log）
-- CI Run ID：**50173288959**（HEAD `23d0b69`）→ 18/18 作业 success。
+- CI Run ID：**50195717824**（HEAD `1a44ec7`）→ 18/18 作业 success。
+
+
+> RC2 复核附注（2026-12-19）：上述 CI 数字对应 v0.35.3 提交 `1a44ec7`；RC2 分支 `fix/v0.35.3-rc2-hardening` 的测试结果见 `docs/development/v0.35.3/rc2/TEST_REPORT.md`。
