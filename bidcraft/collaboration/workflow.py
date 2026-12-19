@@ -389,7 +389,7 @@ def _condition_blind_check(db: Session, project: Project) -> dict[str, Any]:
         review_pending = sum(
             1
             for r in image_records
-            if r.get("ocr_status") not in {"unchecked", "failed"}
+            if r.get("ocr_status") not in {"unchecked", "failed", "replaced"}
             and image_review_status(r) == IMAGE_REVIEW_PENDING
         )
         review_required = sum(

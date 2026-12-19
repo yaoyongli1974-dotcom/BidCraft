@@ -15,6 +15,7 @@ from .anonymize import (  # noqa: F401 - 便于调用方同点导入
     IMAGE_REVIEW_REPLACED,
     IMAGE_REVIEW_REVIEWED_CLEAN,
     ScanResult,
+    effective_ocr_status,
     image_review_status,
     sha256_file,
 )
@@ -37,6 +38,14 @@ def build_scan_report(
 
     findings = [finding.to_dict() for finding in scan.findings]
     counts = scan.counts()
+    counts["images_review_pending"] = sum(
+        1 for item in scan.images
+        if effective_ocr_status(item) not in {"unchecked", "failed"}
+        and image_review_status(item) == IMAGE_REVIEW_PENDING
+    )
+    counts["images_review_required"] = sum(
+        1 for item in scan.images if image_review_status(item) == IMAGE_REVIEW_OCR_DETECTED
+    )
     high_pending = [
         item
         for item in findings

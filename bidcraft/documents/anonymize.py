@@ -505,7 +505,7 @@ class _Collector:
         review_pending = sum(
             1
             for item in records
-            if item.get("ocr_status") not in {"unchecked", "failed"}
+            if effective_ocr_status(item) not in {"unchecked", "failed"}
             and image_review_status(item) == IMAGE_REVIEW_PENDING
         )
         review_required = image_review_required(records)
@@ -629,6 +629,24 @@ IMAGE_REVIEW_STATUSES = (
     IMAGE_REVIEW_REPLACED,
     IMAGE_REVIEW_OCR_DETECTED,
 )
+
+
+def effective_ocr_status(record: dict[str, Any]) -> str:
+    """图片 OCR 状态：已人工替换的图片视为已复核（replaced），不再算未检查。
+
+    复扫时替换图会真实 OCR；但历史数据/OCR 不可用时替换本身就是人工核验，
+    不能被计入 ``unchecked``，否则替换图片后仍无法通过。
+    """
+
+    if (
+        record.get("replacement_sha256")
+        and str(record.get("replacement_recheck") or "") != "failed"
+        and str(record.get("ocr_status") or "") in {"", "unchecked", "failed", "replaced"}
+    ):
+        return "replaced"
+    if str(record.get("ocr_status") or "") == "replaced" and not record.get("replacement_sha256"):
+        return "unchecked"
+    return str(record.get("ocr_status") or "unchecked")
 
 
 def image_review_status(record: dict[str, Any]) -> str:
