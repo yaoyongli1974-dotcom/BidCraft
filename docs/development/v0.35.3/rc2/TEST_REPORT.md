@@ -34,7 +34,7 @@
 ## 4. skip 说明
 
 * 后端全量中的 skip（20 项，较基线 19 增加 1 项为既有环境条件类）为环境/能力条件 skip（如 LibreOffice、Windows 路径等），本轮未新增未解释 skip。
-* `test_final_delivery_recovery.py::test_path_safety_traversal_and_symlink_rejected` 的符号链接创建在无权限平台会 skip；本机 Linux 下实际执行（10 passed, 1 skipped 中的 skip 属定向套件的 LibreOffice 分支，以实际输出为准）。
+* `test_final_delivery_recovery.py` 现为 **11 passed**（修复了符号链接测试因既有残留 link 目录不可重复执行的问题：测试开头先清理旧 link/symlink 再创建）；全量 20 skipped 为既有环境条件 skip（如 LibreOffice / 路径分支），本轮 30 个新测试无 skip。
 * `test_ocr_real_environment.py` 在本机 tesseract 已安装情况下实际执行（2 passed）。
 
 ## 5. 新增 API / 函数

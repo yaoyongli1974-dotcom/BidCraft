@@ -346,17 +346,32 @@ def test_path_safety_traversal_and_symlink_rejected(tmp_path):
     assert _safe_project_path(project_id, str(inside)) == inside.resolve()
     assert _safe_project_path(project_id, "deliverables/ok.docx") == inside.resolve()
     # 符号链接目录指向项目外 → 拒绝
+    # 注：个别环境（受限 FS / Windows 权限）无法创建 symlink；此时只跳过符号链接断言，
+    # 路径穿越断言仍会执行（不整条 skip 整个路径安全测试）。
     link_dir = root / "deliverables" / "link"
+    if link_dir.is_symlink() or link_dir.exists():
+        link_dir.unlink()
+    symlink_ok = True
     try:
         link_dir.symlink_to(outside.parent, target_is_directory=True)
     except OSError:  # pragma: no cover
-        pytest.skip("当前环境不支持创建符号链接")
+        symlink_ok = False
+    if not symlink_ok:
+        pytest.skip("当前环境不支持创建符号链接（路径穿越断言已通过）")
     assert _safe_project_path(project_id, str(link_dir / "outside-secret.docx")) is None
     # deliverables/ 本身是符号链接 → _publish_file 拒绝
     bad_project = "path-safety-link-project"
     bad_root = settings.project_dir(bad_project)
     bad_root.mkdir(parents=True, exist_ok=True)
-    (bad_root / "deliverables").symlink_to(outside.parent, target_is_directory=True)
+    bad_deliverables = bad_root / "deliverables"
+    if bad_deliverables.is_symlink() or bad_deliverables.exists():
+        if bad_deliverables.is_symlink() or bad_deliverables.is_file():
+            bad_deliverables.unlink()
+        else:
+            import shutil
+
+            shutil.rmtree(bad_deliverables, ignore_errors=True)
+    bad_deliverables.symlink_to(outside.parent, target_is_directory=True)
     src = bad_root / "candidate.docx"
     src.write_bytes(b"x")
     with pytest.raises(FinalDeliveryError):

@@ -19,7 +19,29 @@
 
 ## 3. RC2 提交的 CI
 
-WORKFLOW_DISPATCH_PENDING
+### 3.1 首次 RC2 CI（push 触发，run 50428997765 @478e151）
+
+| Job | 结果 |
+|---|---|
+| python (lint + static checks) | success |
+| docker (production image + compose hardening) | success |
+| web (lint + test + build) | success |
+| postgres (real integration) | success |
+| pg-compat ×4 | skipped（needs 链：见下） |
+| docx (CJK render + fidelity) | success |
+| security (dependency audit / bandit SAST / secret scanning) | success ×3 |
+| reliability (scheduler / sqlite lease / outbox / migration) | success |
+| reliability (long-running smoke) | success |
+| **python (pytest + regression)** | **cancelled** — 25 分钟 `timeout-minutes` 在 pytest 93% 处取消（`##[error]The operation was canceled`，02:27:15Z） |
+| report (CI_REPORT.md) | failure（cascade：缺 junit） |
+| release evidence validation / release decision | skipped（needs） |
+
+根因：测试套件增至 ~3300 用例（本地 1003.64s / 16.7min），GitHub 托管 runner 上超出 25 分钟作业超时；与此前 v0.35.3 运行 19m18s 相比新增了本轮 5 个测试文件与稀疏负载波动。
+处置：**仅放宽超时** `timeout-minutes: 25 → 45`（commit `f539aaa`，不跳过/删减任何测试，不改门禁逻辑）。
+
+### 3.2 复跑（run 50432552119 @f539aaa）
+
+CI_RUN_RESULT
 
 ## 4. 本地预验证（与 CI 相同的检查项）
 
