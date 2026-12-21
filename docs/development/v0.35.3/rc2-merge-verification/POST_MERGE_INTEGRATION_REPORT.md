@@ -5,6 +5,8 @@
 目标分支：`main`
 PR：#22 `feat: release v0.35.3 RC2 competitive upgrade and merge verification`
 
+> 本报告记录的是 PR #22 合并及其后 main 集成验证时的历史证据（2026-12-19 至 2026-12-20）。后续 CI、main SHA 或 Dependabot 状态发生变化时，不应据此覆盖或改写本文记录的历史事实。
+
 ## 1. 合并授权依据
 
 负责人于本轮对话中明确指令：
