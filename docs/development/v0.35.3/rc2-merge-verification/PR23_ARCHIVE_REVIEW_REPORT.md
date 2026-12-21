@@ -82,4 +82,4 @@ R1–R5 状态与报告及任务书要求一致，未因 PR #22 合并或 main C
 
 ## 16. 最新 CI 更新
 
-待最终 PR HEAD CI 完成后补充真实 Run ID、SHA、18/18 job 结果。
+最终 PR HEAD `3478b1b6584a0cd8e0c6b1c9dd7b8391d1bfbe24` 对应 PR CI `50816712358`（`pull_request`，2026-12-21 完成）：**completed / success，18/18 jobs success、0 failures、0 cancelled、0 in progress**（含 release evidence validation、release decision、report、python pytest、postgres、pg-compat ×4、web、docker、安全与可靠性全部成功）。同 SHA 的 push CI `50816701833` 同步触发（无需作为 PR 必需门禁等待）。无针对文档归档的专用 Markdown lint；已执行 `git diff --check`，并人工核对标题层级、表格、SHA/URL/路径、测试口径与风险状态。
