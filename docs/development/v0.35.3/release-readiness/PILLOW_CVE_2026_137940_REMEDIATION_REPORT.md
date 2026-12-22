@@ -52,7 +52,8 @@
 
 - 修复前（main、PR #25 run `50960138571`/`50960129909`）：`pillow 13.0.0 CVE-2026-137940`，安全审计失败，report job 级联失败。
 - 修复后（本临时缓解分支，依赖未变）：本地 `uv export --frozen ... && pip-audit` 仍报同样 1 个漏洞；这是**预期且必须如实保留**的失败状态。
-- PR #27 实际 CI：PR run `51091243455`（pull_request）与 push run `51091108199`，均针对 HEAD `727260f2c9`；两个 run 均为 14 success、`security (dependency audit)` failure（`pillow 13.0.0 CVE-2026-137940`）、`report (CI_REPORT.md)` 级联 failure、release evidence validation/decision 2 skipped；其余 python/pytest/postgres/pg-compat ×4/web/docker/docx/bandit/secret scan/reliability ×2 全 success。
+- PR #27 实际 CI：PR run `51100362759`（pull_request，@`66517e1`，2026-12-22T16:07:15Z 完成）与 push run `51100343371`（attempt 2，@`66517e1`，2026-12-22T16:45:59Z 完成）均只剩预期内失败：`security (dependency audit)` failure（`pillow 13.0.0 CVE-2026-137940`）、`report (CI_REPORT.md)` 级联 failure、release evidence validation/decision 2 skipped；其余 14/18 jobs（python lint/pytest、postgres、pg-compat ×4、web、docker、docx、bandit、secret scan、reliability ×2）全部 success。
+- 首轮 PR run `51100343371` attempt 1 的 `python (pytest + regression)` 另出现与补丁无关的 `tests/test_v0344_sqlite_lease.py::test_sqlite_lease_refresh_extends_expiry` 50ms TTL 时序偶发失败，本地单独复跑 13 passed/1 skipped，重跑后 pytest 全量通过；未修改该无关测试，也未弱化门禁。
 - 独立代码与安全审查（PR #27 @`727260f`）：结论 CONDITIONAL PASS，未发现图片复核门禁绕过或 CVE 路径可达；提出格式白名单、合法模式兼容、AST 加固与报告口径等改进，均已在本轮提交修复并重新验证。
 - 因无正式修复版，完整 PR/Push CI 的 dependency audit 必然仍失败；本轮不把旧 main CI 的绿色结果当当前结论，不声称 CI 已恢复。
 - 创建安全修复 PR 后，以该 PR 的实际 CI Run 为准；若仍失败，保持 FAIL/BLOCKED 记录，不绕过门禁。
