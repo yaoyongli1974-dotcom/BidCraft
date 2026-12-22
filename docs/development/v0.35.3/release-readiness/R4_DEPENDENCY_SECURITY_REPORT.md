@@ -1,0 +1,63 @@
+# R4 依赖与安全隐患报告（DEPENDENCY SECURITY REPORT）
+
+日期：2026-12-22
+范围：v0.35.3 发布准备度验收项 R4（依赖漏洞与待处理升级）
+基线：main @ `6ff65a03da130b55e83fef38de65611ffd62940a`
+结论状态：**BLOCKED**
+
+> 本轮未合并、未更新任何 Dependabot PR，未生成 SBOM。所有状态为观测结果，不代表放行。
+
+## 1. 待处理 Dependabot PR（11 个，全部 base = main）
+
+| PR | 类别 | 观测到的检查状态 |
+| --- | --- | --- |
+| #1 | action major | green / 36 checks |
+| #2 | action major | green / 36 checks |
+| #20 | action major | green / 36 checks |
+| #3 | action major | 18 success |
+| #4 | action major | 含 report/release-evidence 失败 |
+| #12 | npm major | 含 report/release-evidence 失败 |
+| #14 | npm major | 含 report/release-evidence 失败 |
+| #5 | action major | 有失败项 |
+| #10 | action major | 有失败项 |
+| #15 | npm major | 有失败项 |
+| #21 | npm major | 有失败项 |
+
+合计 **11 个 open Dependabot PR**：`#1,#2,#3,#4,#5,#10,#12,#14,#15,#20,#21`，base 均为 `main`。
+
+## 2. 主要升级内容（待决策，未合并）
+
+- GitHub Actions major：`setup-uv 5→7`、`checkout 4→7`、`setup-node 4→7`、`upload-artifact 4→7`、`action-gh-release 2→3`。
+- 前端 major：`react`/`@types/react 18→19`、`jest-dom 7→8`、`@types/node 22→26`、`lucide-react 0.x→1.x`。
+- 分组补丁：Python group 12 patches、npm group 7 patches。
+
+## 3. 漏洞扫描实测
+
+- npm（在 `web/` 下执行）：
+  - `npm audit --omit=dev --audit-level=high --json` → **0 vulnerabilities**（production）
+  - 完整 `npm audit --json` → **0 vulnerabilities**（含 dev）
+  - 结论：审计时刻 npm 依赖树无已知漏洞。
+- main CI security dependency audit：**green**。
+- GitHub 安全 API：
+  - Dependabot alerts API → **403，`Dependabot alerts are disabled`**（无法查看公开告警）。
+  - Code scanning alerts → **404，no analysis**（无分析结果）。
+  - Secret scanning alerts → **404，disabled**（未启用）。
+- `uv.lock --check` → exit 0；`uv.lock` 当前 `bidcraft` 版本 **0.35.3**。
+- `web/package-lock.json` 当前锁定：React **18.3.1**、`@types/react` **18.3.31**、`@types/node` **22.20.5**、`jest-dom` **7.0.1**、`lucide` **0.468.0**（即尚未应用上述 major 升级）。
+- **未生成 SBOM**。
+
+## 4. 阻塞原因
+
+R4 = BLOCKED，原因并非“已确认有漏洞”，而是：
+
+1. **安全告警不可见**：Dependabot alerts 被禁用（403），code/secret scanning 无结果（404）；因此无法确认仓库/依赖整体安全状态，npm audit 的 0 漏洞不能替代平台级告警可见性。
+2. **待决策升级且部分 CI 失败**：11 个 open PR 涉及多项 major 升级，其中 #4/#12/#14 有 report/release-evidence 失败，#5/#10/#15/#21 有失败项；在决策与修复前不能放行。
+
+## 5. 影响、处置与残余风险
+
+- **影响**：无法对 v0.35.3 给出“依赖/安全无阻断”的结论；安全姿态不可完整验证。
+- **处置**：保持 BLOCKED；不标记为 ACCEPTED_RISK；不合并/更新任何 Dependabot PR；不生成 SBOM（除非负责人另行要求）。
+- **残余风险**：未启用告警可能隐藏真实漏洞；major 升级可能带来兼容性变化与 CI 不稳定。
+- **责任角色**：安全/依赖负责人（告警可见性）+ 维护负责人（升级决策与 CI 修复）。
+- **负责人需决策**：启用 Dependabot alerts（并视需要 code/secret scanning），或给出明确的“接受依赖风险”决策；逐 PR 决定合并/延后并修复失败检查；是否需要 SBOM。
+- **发布影响**：整体发布结论受此阻塞（见 `RELEASE_READINESS_REPORT.md`）。
