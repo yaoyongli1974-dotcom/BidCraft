@@ -220,9 +220,9 @@ def _ocr_runner():
 IMAGE_REPLACEMENT_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp"})
 MAX_IMAGE_REPLACEMENT_BYTES = 5 * 1024 * 1024
 MAX_IMAGE_REPLACEMENT_PIXELS = 16_000_000
-#: 仅允许常规栅格模式；mode I/F 可能触发 Pillow 整数数学路径或高内存占用。
-ALLOWED_REPLACEMENT_IMAGE_MODES = frozenset({"1", "L", "LA", "P", "RGB", "RGBA"})
-FORBIDDEN_REPLACEMENT_IMAGE_FORMATS = frozenset({"TIFF"})
+#: 仅允许常规栅格格式与模式；mode I/F 及 TIFF 可能触及 Pillow 整数数学路径或高内存占用。
+ALLOWED_REPLACEMENT_IMAGE_FORMATS = frozenset({"PNG", "JPEG", "GIF", "BMP", "WEBP"})
+ALLOWED_REPLACEMENT_IMAGE_MODES = frozenset({"1", "L", "LA", "P", "RGB", "RGBA", "CMYK", "YCbCr"})
 
 
 def validate_replacement_image(filename: str, data: bytes) -> dict[str, Any]:
@@ -259,8 +259,8 @@ def validate_replacement_image(filename: str, data: bytes) -> dict[str, Any]:
         raise AnonymizationError(400, "替换文件不是可正常解码的图片") from exc
     if not fmt or width <= 0 or height <= 0:
         raise AnonymizationError(400, "替换文件不是可正常解码的图片")
-    if fmt in FORBIDDEN_REPLACEMENT_IMAGE_FORMATS:
-        raise AnonymizationError(400, "不支持 TIFF 替换图片，请改用 PNG/JPG/GIF/BMP/WEBP")
+    if fmt not in ALLOWED_REPLACEMENT_IMAGE_FORMATS:
+        raise AnonymizationError(400, "替换图片实际格式不受支持，请使用 PNG/JPG/GIF/BMP/WEBP")
     if mode not in ALLOWED_REPLACEMENT_IMAGE_MODES:
         raise AnonymizationError(400, "不支持该图片模式，请转换为常规 RGB/RGBA/灰度图")
     if width * height > MAX_IMAGE_REPLACEMENT_PIXELS:
@@ -1312,9 +1312,9 @@ def job_payload(job: AnonymizationJob, *, include_findings: bool = True) -> dict
 
 
 __all__ = [
+    "ALLOWED_REPLACEMENT_IMAGE_FORMATS",
     "ALLOWED_REPLACEMENT_IMAGE_MODES",
     "ANONYMIZE_SUFFIXES",
-    "FORBIDDEN_REPLACEMENT_IMAGE_FORMATS",
     "IMAGE_REPLACEMENT_SUFFIXES",
     "MAX_IMAGE_REPLACEMENT_BYTES",
     "MAX_IMAGE_REPLACEMENT_PIXELS",

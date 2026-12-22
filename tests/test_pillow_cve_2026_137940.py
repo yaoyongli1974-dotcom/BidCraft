@@ -22,6 +22,9 @@ import pytest
 REPO = Path(__file__).resolve().parents[1]
 
 
+FORBIDDEN_ATTRS = frozenset({"ImageMath", "lambda_eval", "unsafe_eval", "eval", "DIV_I", "MOD_I"})
+
+
 def _source_files() -> list[Path]:
     return sorted((REPO / "bidcraft").rglob("*.py"))
 
@@ -32,19 +35,31 @@ def test_no_imagemath_math_call_in_production_code():
     for path in _source_files():
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in ast.walk(tree):
-            if isinstance(node, ast.Attribute) and node.attr in {
-                "ImageMath",
-                "lambda_eval",
-                "unsafe_eval",
-            }:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if "ImageMath" in alias.name:
+                        offenders.append(
+                            f"{path.relative_to(REPO)}:{node.lineno}:import {alias.name}"
+                        )
+            elif isinstance(node, ast.ImportFrom):
+                if node.module and "ImageMath" in node.module:
+                    offenders.append(f"{path.relative_to(REPO)}:{node.lineno}:from {node.module}")
+                for alias in node.names:
+                    if "ImageMath" in alias.name:
+                        offenders.append(
+                            f"{path.relative_to(REPO)}:{node.lineno}:import {alias.name}"
+                        )
+            elif isinstance(node, ast.Attribute) and node.attr in FORBIDDEN_ATTRS:
+                # 只关注与 ImageMath 相关的属性；避免误报规则/模板中的普通 eval 命名。
                 offenders.append(f"{path.relative_to(REPO)}:{node.lineno}:{node.attr}")
-            if isinstance(node, ast.ImportFrom) and node.module and "ImageMath" in node.module:
-                offenders.append(f"{path.relative_to(REPO)}:{node.lineno}:{node.module}")
     assert not offenders, f"生产代码不应调用 ImageMath：{offenders}"
 
 
 def test_vulnerability_reproduces_only_in_isolated_child_process():
-    """证明当前 Pillow 仍受影响；子进程崩溃不传播到 pytest 主进程。"""
+    """证明当前 Pillow 13.0.0 仍受影响；子进程崩溃不传播到 pytest 主进程。
+
+    注意：当 Pillow 升级到包含 f1d7ae1 的正式修复版后，应更新或移除本断言。
+    """
     code = """
 from PIL import Image, ImageMath
 a = Image.new('I', (1, 1), -(2 ** 31))
@@ -73,6 +88,17 @@ def _png_bytes() -> bytes:
     return buffer.getvalue()
 
 
+def _jpeg_bytes() -> bytes:
+    from io import BytesIO
+
+    from PIL import Image
+
+    image = Image.new("RGB", (2, 2), "blue")
+    buffer = BytesIO()
+    image.save(buffer, format="JPEG")
+    return buffer.getvalue()
+
+
 def _mode_i_tiff_bytes() -> bytes:
     from io import BytesIO
 
@@ -98,6 +124,18 @@ def test_replacement_image_rejects_tiff_and_mode_i():
     assert result["mode"] == "RGB"
     assert result["width"] > 0 and result["height"] > 0
     assert result["sha256"]
+
+
+def test_replacement_image_rejects_unallowed_content_and_accepts_jpeg():
+    """按真实解码格式做白名单校验，拒绝未允许内容（TIFF）与后缀伪装；合法 JPEG 正常通过。"""
+    from bidcraft.anonymization import AnonymizationError, validate_replacement_image
+
+    with pytest.raises(AnonymizationError):
+        validate_replacement_image("logo.png", _mode_i_tiff_bytes())
+
+    result = validate_replacement_image("logo.jpg", _jpeg_bytes())
+    assert result["format"] == "JPEG"
+    assert result["mode"] == "RGB"
 
 
 def test_replacement_image_rejects_excessive_pixels(monkeypatch):

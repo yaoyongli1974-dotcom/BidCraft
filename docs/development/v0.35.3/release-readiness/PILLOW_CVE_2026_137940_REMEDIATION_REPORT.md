@@ -34,10 +34,10 @@
 
 文件：`bidcraft/anonymization.py`、`tests/test_pillow_cve_2026_137940.py`。
 
-- 人工替换图片格式继续限制 PNG/JPG/GIF/BMP/WEBP；显式拒绝 TIFF（漏洞公告给出的 mode I 构造来源）。
-- 新增模式白名单：`1/L/LA/P/RGB/RGBA`，拒绝 mode I/F 等非常规栅格模式。
+- 人工替换图片格式继续限制扩展名 PNG/JPG/GIF/BMP/WEBP；按真实解码格式做白名单校验（拒绝 TIFF、后缀伪装及任何其他格式）。
+- 新增模式白名单：`1/L/LA/P/RGB/RGBA/CMYK/YCbCr`，拒绝 mode I/F 等可能进入 Pillow 整数数学路径或高内存占用的非常规栅格模式。
 - 新增像素上限 `MAX_IMAGE_REPLACEMENT_PIXELS = 16_000_000`（与 `bidcraft/images.py` 既有生成/上传上限一致），拒绝超大输入。
-- 返回记录新增 `mode`，便于审计与排障。
+- `validate_replacement_image` 返回 `format/mode`；`replace_image` 当前未把 `mode` 单独持久化到图片/审计字段，审核仍以 `ocr_status`、`replacement_sha256`、`verdict` 与审计事件为准。
 - 专项测试：
   - AST 断言生产代码不引用 `ImageMath/lambda_eval/unsafe_eval`。
   - 独立子进程验证当前 Pillow 13.0.0 的 INT32_MIN % -1 会 SIGFPE（子进程崩溃不传播 pytest 主进程）。
@@ -52,6 +52,8 @@
 
 - 修复前（main、PR #25 run `50960138571`/`50960129909`）：`pillow 13.0.0 CVE-2026-137940`，安全审计失败，report job 级联失败。
 - 修复后（本临时缓解分支，依赖未变）：本地 `uv export --frozen ... && pip-audit` 仍报同样 1 个漏洞；这是**预期且必须如实保留**的失败状态。
+- PR #27 实际 CI：PR run `51091243455`（pull_request）与 push run `51091108199`，均针对 HEAD `727260f2c9`；两个 run 均为 14 success、`security (dependency audit)` failure（`pillow 13.0.0 CVE-2026-137940`）、`report (CI_REPORT.md)` 级联 failure、release evidence validation/decision 2 skipped；其余 python/pytest/postgres/pg-compat ×4/web/docker/docx/bandit/secret scan/reliability ×2 全 success。
+- 独立代码与安全审查（PR #27 @`727260f`）：结论 CONDITIONAL PASS，未发现图片复核门禁绕过或 CVE 路径可达；提出格式白名单、合法模式兼容、AST 加固与报告口径等改进，均已在本轮提交修复并重新验证。
 - 因无正式修复版，完整 PR/Push CI 的 dependency audit 必然仍失败；本轮不把旧 main CI 的绿色结果当当前结论，不声称 CI 已恢复。
 - 创建安全修复 PR 后，以该 PR 的实际 CI Run 为准；若仍失败，保持 FAIL/BLOCKED 记录，不绕过门禁。
 
