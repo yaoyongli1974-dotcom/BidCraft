@@ -219,10 +219,14 @@ def _ocr_runner():
 #: 人工替换图片允许的扩展名与大小上限。
 IMAGE_REPLACEMENT_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp"})
 MAX_IMAGE_REPLACEMENT_BYTES = 5 * 1024 * 1024
+MAX_IMAGE_REPLACEMENT_PIXELS = 16_000_000
+#: 仅允许常规栅格格式与模式；mode I/F 及 TIFF 可能触及 Pillow 整数数学路径或高内存占用。
+ALLOWED_REPLACEMENT_IMAGE_FORMATS = frozenset({"PNG", "JPEG", "GIF", "BMP", "WEBP"})
+ALLOWED_REPLACEMENT_IMAGE_MODES = frozenset({"1", "L", "LA", "P", "RGB", "RGBA", "CMYK", "YCbCr"})
 
 
 def validate_replacement_image(filename: str, data: bytes) -> dict[str, Any]:
-    """校验人工上传的替换图片：扩展名白名单 + 大小 + 真实格式可解码。"""
+    """校验人工上传的替换图片：扩展名/格式/模式/大小/像素数 + 真实格式可解码。"""
 
     suffix = Path(str(filename or "")).suffix.lower()
     if suffix not in IMAGE_REPLACEMENT_SUFFIXES:
@@ -248,14 +252,22 @@ def validate_replacement_image(filename: str, data: bytes) -> dict[str, Any]:
         raise AnonymizationError(400, "替换文件不是可正常解码的图片") from exc
     try:
         with Image.open(io.BytesIO(data)) as image:
-            fmt = (image.format or "").lower()
+            fmt = (image.format or "").upper()
+            mode = image.mode or ""
             width, height = int(image.width or 0), int(image.height or 0)
     except Exception as exc:  # noqa: BLE001
         raise AnonymizationError(400, "替换文件不是可正常解码的图片") from exc
     if not fmt or width <= 0 or height <= 0:
         raise AnonymizationError(400, "替换文件不是可正常解码的图片")
+    if fmt not in ALLOWED_REPLACEMENT_IMAGE_FORMATS:
+        raise AnonymizationError(400, "替换图片实际格式不受支持，请使用 PNG/JPG/GIF/BMP/WEBP")
+    if mode not in ALLOWED_REPLACEMENT_IMAGE_MODES:
+        raise AnonymizationError(400, "不支持该图片模式，请转换为常规 RGB/RGBA/灰度图")
+    if width * height > MAX_IMAGE_REPLACEMENT_PIXELS:
+        raise AnonymizationError(413, "替换图片像素数超过上限")
     return {
         "format": fmt,
+        "mode": mode,
         "width": width,
         "height": height,
         "size": len(data),
@@ -1300,9 +1312,12 @@ def job_payload(job: AnonymizationJob, *, include_findings: bool = True) -> dict
 
 
 __all__ = [
+    "ALLOWED_REPLACEMENT_IMAGE_FORMATS",
+    "ALLOWED_REPLACEMENT_IMAGE_MODES",
     "ANONYMIZE_SUFFIXES",
     "IMAGE_REPLACEMENT_SUFFIXES",
     "MAX_IMAGE_REPLACEMENT_BYTES",
+    "MAX_IMAGE_REPLACEMENT_PIXELS",
     "MAX_SOURCE_BYTES",
     "AnonymizationError",
     "active_job",
