@@ -61,3 +61,13 @@ R2 仅为 CONDITIONAL，R3 为 ACCEPTED_LIMITATION；二者均不改变整体 BL
 - 本轮仅创建 7 份文档：`R1_REAL_TENDER_CORPUS_REPORT.md`、`R2_OCR_IMAGE_REVIEW_REPORT.md`、`R3_PDF_FINAL_POLICY_REPORT.md`、`R4_DEPENDENCY_SECURITY_REPORT.md`、`R5_INDEPENDENT_REVIEW_REPORT.md`、`RELEASE_RISK_REGISTER.md`、`RELEASE_READINESS_REPORT.md`。
 - 未修改任何代码、测试或配置；未 commit、未 push；未创建 Tag/Release；未执行部署或生产数据库迁移。
 - 所有指标与状态以同目录分项报告中的实测命令/输出为准；未发明任何结果。
+
+## 7. 2026-12-23 更新（PR #27 合并后的当前安全状态）
+
+> 本节追加当前事实；上文为 2026-12-22 初次审查历史记录，不覆盖。
+
+- 当前 main：`3eb272035b4fedaaaa7cf4a290cb9b06f0331c10`（PR #27 merge commit）。
+- PR #27 合并临时缓解：图片替换入口限制格式白名单/模式白名单/像素上限，拒绝 TIFF 与 mode I/F；代码无 ImageMath 调用路径；测试与独立复核见 `PILLOW_CVE_2026_137940_REMEDIATION_REPORT.md`。
+- 当前 main CI `51357888971` @`3eb2720`：18 jobs 中 14 success；`security (dependency audit)` 仍因 `pillow 13.0.0 CVE-2026-137940` failure；`report` 级联 failure；release evidence/decision skipped。**完整 CI 尚未恢复绿色。**
+- R4 仍为 **BLOCKED**；R1（BLOCKED）、R2（CONDITIONAL）、R3（ACCEPTED_LIMITATION）、R5（OPEN）状态不变。整体结论仍 **BLOCKED**，且无负责人接受临时风险的记录；正式发布准入仍未通过。
+- 11 个 open Dependabot PR 仍保持 open（2026-12-23T15:00Z 复核）；Dependabot alerts API 仍 403 disabled。

@@ -34,3 +34,11 @@
 - 归档报告 5 份：`docs/development/v0.35.3/rc2-merge-verification/`（MERGE_VERIFICATION、POST_MERGE_INTEGRATION、PR_FINAL_REVIEW、PR23_ARCHIVE_REVIEW、PR23_FINAL_ARCHIVE）。
 - 合并历史：PR22 `aaac2af`（`2026-12-19T15:41:30Z`）、PR23 `4a28e8b`（`2026-12-21T14:55:02Z`）、PR24 `6ff65a0`（`2026-12-21T16:54:44Z`）。
 - 本轮仅产出 7 份文档，未改代码/测试/配置，未提交/推送，未创建 Tag/Release/部署。
+
+## 5. 2026-12-23 更新（历史基线保留）
+
+- 上文 §1–§4 为 2026-12-22 初次审查基线（main `6ff65a0`）的历史记录，不覆盖。
+- 当前 main 已因 PR #27 合并移动到 `3eb272035b4fedaaaa7cf4a290cb9b06f0331c10`；PR #27 为 Pillow CVE-2026-137940 临时缓解，不改变依赖版本，也不清除 pip-audit 失败。
+- 当前 main CI `51357888971` @`3eb2720`：14/18 success，`security (dependency audit)` failure（`pillow 13.0.0 CVE-2026-137940`）、`report` failure 级联、release evidence/decision skipped。
+- R4 保持 **BLOCKED**；其余 R1 BLOCKED、R2 CONDITIONAL、R3 ACCEPTED_LIMITATION、R5 OPEN 状态不变；整体发布准入仍 **BLOCKED**。
+- 2026-12-23T15:00Z 复核：11 个开放 Dependabot PR 仍 open，Dependabot alerts API 仍 403 disabled。

@@ -61,3 +61,19 @@ R4 = BLOCKED，原因并非“已确认有漏洞”，而是：
 - **责任角色**：安全/依赖负责人（告警可见性）+ 维护负责人（升级决策与 CI 修复）。
 - **负责人需决策**：启用 Dependabot alerts（并视需要 code/secret scanning），或给出明确的“接受依赖风险”决策；逐 PR 决定合并/延后并修复失败检查；是否需要 SBOM。
 - **发布影响**：整体发布结论受此阻塞（见 `RELEASE_READINESS_REPORT.md`）。
+
+## 6. 2026-12-23 更新（PR #27 合并后的当前安全状态）
+
+> 本节记录 PR #27 合并至 main 后的最新实测事实；第 1–5 节为 2026-12-22 初次审查的历史记录，不覆盖。
+
+- 当前 main：`3eb272035b4fedaaaa7cf4a290cb9b06f0331c10`（PR #27 merge commit，合并时间 `2026-12-23T14:36:25Z`）。
+- PR #27（`fix/pillow-cve-2026-137940`）已合并临时缓解：
+  - 官方漏洞 **CVE-2026-137940 / GHSA-rr9w-vmjp-9cg9** 影响 `Pillow <= 13.0.0`，PyPI 最新正式版仍为 `13.0.0`，**无正式修复版本**。
+  - 生产代码无 `ImageMath` DIV_I/MOD_I 调用路径；人工替换图片入口增加格式白名单（PNG/JPEG/GIF/BMP/WEBP，拒绝 TIFF）、模式白名单（排除 mode I/F）和 16,000,000 像素上限；OCR 走独立 tesseract 子进程。
+  - PR #27 完整证据见 `docs/development/v0.35.3/release-readiness/PILLOW_CVE_2026_137940_REMEDIATION_REPORT.md`。
+- **pip-audit 失败证据保留（当前仍失败）**：`pillow 13.0.0 CVE-2026-137940`，matching main run `51357888971`（push @`3eb2720`，`2026-12-23T14:36:28Z → 14:55:59Z`）：
+  - 18 jobs 中 14 success；`security (dependency audit)` **failure**；`report (CI_REPORT.md)` 级联 failure；`release evidence validation`、`release decision` skipped。
+  - python lint/pytest、postgres、pg-compat ×4、web、docker、docx、bandit、secret scan、reliability ×2 均 success。
+  - 这证明临时缓解已在 main 生效，但**依赖漏洞未消除，安全门禁仍未恢复绿色**。
+- 2026-12-23T15:00Z 重新获取：11 个 open Dependabot PR（#1,#2,#3,#4,#5,#10,#12,#14,#15,#20,#21）仍全部 open，base 为 main；Dependabot alerts API 仍返回 403（`Dependabot alerts are disabled`）。
+- **R4 状态保持 `BLOCKED`**；不得标记为 ACCEPTED_RISK，也不得用 npm audit 0 或临时缓解掩盖 pip-audit 失败。需负责人接受临时风险并等待 Pillow 正式修复版发布后完成依赖升级与门禁恢复。
