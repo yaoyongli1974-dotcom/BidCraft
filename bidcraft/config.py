@@ -82,6 +82,11 @@ DEFAULT_MAX_PARSED_CHARS = 8_000_000
 DEFAULT_MAX_PARSED_TABLES = 2_000
 DEFAULT_MAX_PARSED_PAGES = 5_000
 
+#: PDF 安全边界：单文件大小、单次解析页数与解析子进程超时。
+DEFAULT_MAX_PDF_UPLOAD_BYTES = 50 * 1024 * 1024
+DEFAULT_PDF_MAX_PAGES = 2_000
+DEFAULT_PDF_PARSE_TIMEOUT = 30.0
+
 #: 进程内滑动窗口限流的保守默认值（可通过环境变量调整）。
 DEFAULT_RATE_WINDOW_SECONDS = 300
 DEFAULT_LOGIN_IP_LIMIT = 60
@@ -542,6 +547,22 @@ class Settings:
             os.getenv("BIDCRAFT_MAX_PARSED_PAGES", str(DEFAULT_MAX_PARSED_PAGES))
         )
     )
+    #: 单个 PDF 文件的大小上限与内置解析器页数/超时限制（防止恶意 PDF 耗尽资源）。
+    max_pdf_upload_bytes: int = field(
+        default_factory=lambda: int(
+            os.getenv("BIDCRAFT_MAX_PDF_UPLOAD_BYTES", str(DEFAULT_MAX_PDF_UPLOAD_BYTES))
+        )
+    )
+    pdf_max_pages: int = field(
+        default_factory=lambda: int(
+            os.getenv("BIDCRAFT_PDF_MAX_PAGES", str(DEFAULT_PDF_MAX_PAGES))
+        )
+    )
+    pdf_parse_timeout: float = field(
+        default_factory=lambda: float(
+            os.getenv("BIDCRAFT_PDF_PARSE_TIMEOUT", str(DEFAULT_PDF_PARSE_TIMEOUT))
+        )
+    )
 
     def __post_init__(self) -> None:
         # 先校验原始输入：负数/NaN/inf/bool 不能被后面的 clamp 静默洗白。
@@ -572,6 +593,9 @@ class Settings:
         self.max_parsed_chars = max(1, int(self.max_parsed_chars))
         self.max_parsed_tables = max(1, int(self.max_parsed_tables))
         self.max_parsed_pages = max(1, int(self.max_parsed_pages))
+        self.max_pdf_upload_bytes = max(1, int(self.max_pdf_upload_bytes))
+        self.pdf_max_pages = max(1, min(10000, int(self.pdf_max_pages)))
+        self.pdf_parse_timeout = max(0.1, min(300.0, float(self.pdf_parse_timeout)))
         self.plugin_timeout = max(5.0, min(120.0, self.plugin_timeout))
         self.pending_charge_ttl_seconds = max(0, self.pending_charge_ttl_seconds)
         self.generation_lease_ttl_seconds = max(60, self.generation_lease_ttl_seconds)
