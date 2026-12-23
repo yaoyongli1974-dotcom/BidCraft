@@ -1,0 +1,24 @@
+{
+  "checked_at": "2026-12-23T15:41:39Z",
+  "current_project_version": "13.0.0",
+  "latest_pypi_version": "13.0.0",
+  "candidate_release_version": "13.0.0",
+  "release_tag": "13.0.0",
+  "release_commit": "293218ad059d994baf1777d882911bed6a49704a",
+  "upstream_fix_commit": "f1d7ae17507a9131ee5f7599dd045a6ef4d40e08",
+  "fix_commit_in_release_history": false,
+  "pypi_release_available": true,
+  "verification_status": "UPSTREAM_FIX_MERGED_NOT_RELEASED",
+  "evidence_urls": [
+    "https://github.com/advisories/GHSA-rr9w-vmjp-9cg9",
+    "https://github.com/python-pillow/Pillow/pull/10641",
+    "https://github.com/python-pillow/Pillow/commit/f1d7ae17507a9131ee5f7599dd045a6ef4d40e08",
+    "https://github.com/python-pillow/Pillow/releases",
+    "https://github.com/python-pillow/Pillow/tags",
+    "https://pypi.org/project/pillow/13.0.0/",
+    "https://github.com/python-pillow/Pillow/releases/tag/13.0.0"
+  ],
+  "failure_reason": null,
+  "fix_commit_in_main": true,
+  "recommended_action": "等待 Pillow 官方正式发行包含修复提交的版本；不得将 main 分支修复视作已发布。"
+}
