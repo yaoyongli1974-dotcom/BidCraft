@@ -165,11 +165,14 @@ uvx --from bandit bandit -q -ll -f json -r bidcraft -o /tmp/opencode/bandit_pypd
 
 ## 8. 远端提交、PR 与 CI 证据
 
-- PR：待推送后更新（分支 `security/pypdf-cve-2026-150312-fix`）。
-- 最终代码/文档提交 SHA：待推送后更新。
-- Pull Request CI Run ID：待推送后更新。
-- Push CI Run ID：待推送后更新。
-- 期望：全部非依赖审计任务通过；`security (dependency audit)` 仍因 `pillow 13.0.0 CVE-2026-137940` 失败（真实门禁保留），`report (CI_REPORT.md)` 级联失败，`release evidence validation` / `release decision` 按仓库规则 skipped（与既有 Pillow 门禁状态一致）。
+- PR：#29（https://github.com/yaoyongli1974-dotcom/BidCraft/pull/29），状态 OPEN，基础分支 `main`。
+- 代码/文档提交 HEAD：`47928e614950a7b6b3d931d08a87fc0b69fb11c7`（本报告回填提交可能在其后新增 docs-only 提交，最终 PR HEAD 以 GitHub PR 最新记录/最终汇报为准）。
+- Pull Request CI：Run `51395340543`（event `pull_request`，head `47928e614950a7b6b3d931d08a87fc0b69fb11c7`），completed / failure，18 jobs 中 **14 success**；
+  - failure：`security (dependency audit)`（仅 `pillow 13.0.0 CVE-2026-137940`；CI 日志确认不再出现 pypdf/CVE-2026-150312）+ `report (CI_REPORT.md)` 级联 failure；
+  - skipped：`release evidence validation (fail-closed)`、`release decision (cloud evidence, fail-closed)`（上游失败级联，与既有 Pillow 门禁状态一致）；
+  - 其余 pytest、postgres、pg-compat ×4、web、docker、docx、security scanning、reliability、python lint 等全部 success。
+- Push CI：Run `51395137315`（event `push`，head `47928e614950a7b6b3d931d08a87fc0b69fb11c7`），completed / failure，18 jobs 中 **14 success**，失败/跳过 Job 与 PR CI 完全一致。
+- 本地全量后端回归：`.venv/bin/python -m pytest -q -o addopts="" --ignore=tests/postgres` → **3332 passed, 19 skipped, 48 warnings in 1021.60s**（log `/tmp/opencode/pypdf_full_pytest.log`）。
 
 ## 9. 剩余风险与人工处理事项
 

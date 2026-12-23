@@ -87,5 +87,18 @@ uvx --from bandit bandit -q -ll -f json -r bidcraft -o /tmp/opencode/bandit_pypd
 
 ## 6. 远端 CI 记录
 
-- Pull Request / Push CI Run ID、最终 HEAD SHA 与各 Job 结果：待推送后回填/以 PR 最新验证汇报为准。
-- 预期 `security (dependency audit)` 仍因 Pillow CVE 真实失败；其余依赖外门禁需通过；不通过修改/跳过门禁制造绿色状态。
+- PR：#29（https://github.com/yaoyongli1974-dotcom/BidCraft/pull/29）
+- 代码提交 HEAD：`47928e614950a7b6b3d931d08a87fc0b69fb11c7`
+- Pull Request CI Run：`51395340543`（event `pull_request`，head 同上）— completed/failure，14/18 success：
+  - `security (dependency audit)` failure — CI 日志实际输出：
+    ```text
+    Found 1 known vulnerability in 1 package
+    pillow 13.0.0  CVE-2026-137940
+    ```
+    **pypdf / CVE-2026-150312 已不在 CI 审计结果中**；
+  - `report (CI_REPORT.md)` 级联 failure；
+  - `release evidence validation (fail-closed)`、`release decision (cloud evidence, fail-closed)` skipped；
+  - 其余 14 个 Job（pytest、postgres、pg-compat ×4、web、docker、docx、security bandit/secret、dependency? 除 audit 外、reliability ×2、python lint）success。
+- Push CI Run：`51395137315`（event `push`，head 同上）— completed/failure，14/18 success，失败/跳过项与 PR CI 一致。
+- 以上为代码提交的远端验证；后续 docs-only 回填提交会触发对应新 CI，最终 HEAD 与最新 Run ID 记录于专项最终汇报/PR 页面。
+- 未修改或弱化 pip-audit 门禁；未通过 ignore/allowlist 制造绿色 CI。
