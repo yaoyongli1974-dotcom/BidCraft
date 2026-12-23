@@ -1,0 +1,177 @@
+name: pillow-upstream-monitor
+
+on:
+  schedule:
+    # 每周一 03:17 UTC 检查 Pillow 官方正式发行版本是否包含 CVE-2026-137940 修复。
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: pillow-upstream-monitor
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  monitor:
+    name: Pillow upstream fix release monitor
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: |
+            pyproject.toml
+            uv.lock
+
+      - name: Install Python
+        run: uv python install 3.13
+
+      - name: Sync dependencies (locked, dev)
+        run: uv sync --frozen --python 3.13 --extra dev
+
+      - name: Test Pillow upstream monitor
+        run: uv run --frozen pytest -q tests/security/test_pillow_upstream_fix_check.py
+
+      - name: Check Pillow upstream fix release
+        id: check
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set +e
+          uv run --frozen python scripts/security/check_pillow_upstream_fix.py --output artifacts/security/pillow_upstream_status.json
+          code=$?
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Upload Pillow upstream status
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pillow-upstream-status
+          path: artifacts/security/pillow_upstream_status.json
+          if-no-files-found: error
+
+      - name: Write GitHub Actions summary
+        if: always()
+        run: |
+          uv run --frozen python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          path = Path("artifacts/security/pillow_upstream_status.json")
+          lines = ["## Pillow upstream fix monitor", ""]
+          if not path.exists():
+              lines += [
+                  "检查结果文件缺失，状态：`UNKNOWN`（fail-closed），**MANUAL REVIEW REQUIRED**。",
+                  "",
+              ]
+          else:
+              data = json.loads(path.read_text(encoding="utf-8"))
+              status = data.get("verification_status", "UNKNOWN")
+              lines += [
+                  f"- Verification status: `{status}`",
+                  f"- Checked at: `{data.get('checked_at')}`",
+                  f"- Project Pillow version: `{data.get('current_project_version')}`",
+                  f"- Latest PyPI version: `{data.get('latest_pypi_version')}`",
+                  f"- Candidate release version: `{data.get('candidate_release_version')}`",
+                  f"- Release tag: `{data.get('release_tag')}`",
+                  f"- Release commit: `{data.get('release_commit')}`",
+                  f"- Upstream fix commit: `{data.get('upstream_fix_commit')}`",
+                  f"- Fix commit in release history: `{data.get('fix_commit_in_release_history')}`",
+                  f"- Fix commit in upstream main: `{data.get('fix_commit_in_main')}`",
+                  f"- PyPI release available: `{data.get('pypi_release_available')}`",
+                  f"- Failure reason: `{data.get('failure_reason') or '-'}`",
+                  f"- Manual review required: `{data.get('manual_review_required')}`",
+                  "",
+                  "### Release production source verification",
+                  "",
+                  f"- Source path: `src/_imagingmath.c` at release commit",
+                  f"- Source SHA256: `{data.get('release_source_sha256')}`",
+                  f"- Release source fix verified: `{data.get('release_source_fix_verified')}`",
+                  f"- Reason: {data.get('release_source_verification_reason') or '-'}",
+                  "",
+                  "### PyPI sdist verification",
+                  "",
+                  f"- Distribution status: `{data.get('distribution_verification_status')}`",
+                  f"- sdist filename: `{data.get('pypi_sdist_filename')}`",
+                  f"- sdist SHA256 expected: `{data.get('pypi_sdist_sha256_expected')}`",
+                  f"- sdist SHA256 actual: `{data.get('pypi_sdist_sha256_actual')}`",
+                  f"- sdist source fix verified: `{data.get('pypi_sdist_source_fix_verified')}`",
+                  f"- Reason: {data.get('pypi_sdist_verification_reason') or '-'}",
+                  f"- Wheel file count: `{len(data.get('pypi_wheel_files') or [])}`",
+                  "",
+                  "### Evidence",
+              ]
+              for url in data.get("evidence_urls", []):
+                  lines.append(f"- {url}")
+              if status == "OFFICIAL_RELEASE_FIX_VERIFIED":
+                  lines += [
+                      "",
+                      "> 已确认官方 Release 最终源码与 PyPI sdist 均包含修复提交语义："
+                      "请负责人启动独立 Pillow 依赖升级专项。本监控不自动修改依赖或创建 PR。",
+                  ]
+              elif status == "RELEASE_SOURCE_FIX_VERIFIED":
+                  lines += [
+                      "",
+                      "> Release 最终生产源码已确认保留修复，但 PyPI sdist 无法证明与正式 Release 一致"
+                      "（SDIST HASH/SOURCE/ARCHIVE 待核验）：**MANUAL REVIEW REQUIRED**，"
+                      "不得自动触发依赖升级。",
+                  ]
+              elif status == "PYPI_SDIST_FIX_VERIFIED":
+                  lines += [
+                      "",
+                      "> PyPI sdist 生产源码已确认保留修复，但 Release 最终源码未通过一致核验："
+                      "**MANUAL REVIEW REQUIRED**，不得自动触发依赖升级。",
+                  ]
+              elif status == "OFFICIAL_RELEASE_CANDIDATE_FOUND":
+                  lines += [
+                      "",
+                      "> 发现候选正式发行但未能完整核验 Release/SDIST 生产源码修复："
+                      "**MANUAL REVIEW REQUIRED**，保持 pip-audit 失败。",
+                  ]
+              elif status == "UPSTREAM_FIX_MERGED_NOT_RELEASED":
+                  lines += [
+                      "",
+                      "> 上游修复已合并但尚无包含修复的正式发行版；保持 pip-audit 失败，"
+                      "不得视为漏洞已修复。",
+                  ]
+              elif status == "UPSTREAM_FIX_NOT_MERGED":
+                  lines += ["", "> 上游修复尚未合并；保持当前临时缓解与 pip-audit 失败证据。"]
+              elif status == "UNKNOWN":
+                  lines += [
+                      "",
+                      "> 检查失败或数据不完整，状态未知（fail-closed）：**MANUAL REVIEW REQUIRED**，"
+                      "不得视为安全。",
+                  ]
+              if data.get("manual_review_required") and status not in {
+                  "RELEASE_SOURCE_FIX_VERIFIED",
+                  "PYPI_SDIST_FIX_VERIFIED",
+                  "OFFICIAL_RELEASE_CANDIDATE_FOUND",
+                  "UNKNOWN",
+              }:
+                  lines += ["", "> **MANUAL REVIEW REQUIRED**"]
+          lines += [
+              "",
+              "本工作流仅只读核验，不修改 Pillow 版本、pyproject.toml、uv.lock 或 pip-audit 门禁。",
+          ]
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary:
+              with open(summary, "a", encoding="utf-8") as fh:
+                  fh.write("\n".join(lines) + "\n")
+          print("\n".join(lines))
+          PY
+
+      - name: Fail on unknown or failed check
+        if: always()
+        run: |
+          if [ "${{ steps.check.outputs.exit_code }}" != "0" ]; then
+            echo "Pillow upstream check did not complete with a verified status (exit=${{ steps.check.outputs.exit_code }}); fail-closed." >&2
+            exit 1
+          fi
