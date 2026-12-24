@@ -8,6 +8,7 @@ import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
+from typing import Any
 
 from sqlalchemy import event, select
 from sqlalchemy.orm import Session
@@ -16,6 +17,7 @@ from . import clock, provenance, substantive, terms, textqa
 from .config import settings
 from .ledger import build_ledger, load_ledger, save_ledger
 from .models import Issue, Project, Requirement, SourceFile
+from .parsing import llm_extract
 from .parsing.extract import extract
 from .parsing.llm_extract import extract_with_llm, merge_extraction
 from .parsing.loader import OversizedUploadError, Table, load_document
@@ -273,9 +275,9 @@ def read_parse_inputs(db: Session, project_id: str) -> tuple[str, list[dict[str,
         {
             "id": source.id,
             "filename": source.filename,
-            # 同一事务内刚上传、尚未 commit 的文件走暂存路径；
-            # 老事务/重解析走库里已落盘的正式路径。
             "stored_path": str(staged_paths.get(source.stored_path, source.stored_path)),
+            "checksum": str(source.checksum or ""),
+            "source_document_id": source.id,
         }
         for source in sources
     ]
@@ -329,15 +331,48 @@ def _apply_parse_limits(
 _PARSE_ENDPOINT: ContextVar[object | None] = ContextVar("bidcraft_parse_endpoint", default=None)
 
 
+_PARSE_POLICY: ContextVar[str] = ContextVar("bidcraft_parse_policy", default="compat")
+_PARSE_SOURCE_IDENTITY: ContextVar[dict[str, str] | None] = ContextVar("bidcraft_parse_source_identity", default=None)
+
+
 @contextmanager
-def parse_endpoint_context(endpoint: object | None = None):
-    """在解析计算期间传递已解析的对话模型端点（不额外持有数据库会话）。"""
+def parse_endpoint_context(endpoint: object | None = None, *, policy: str | None = None):
+    """在解析计算期间传递模型端点与解析策略（不额外持有数据库会话）。"""
 
     token = _PARSE_ENDPOINT.set(endpoint)
+    policy_token = _PARSE_POLICY.set(policy if policy in {"compat", "require_llm", "allow_rules_fallback"} else "compat")
     try:
         yield
     finally:
+        _PARSE_POLICY.reset(policy_token)
         _PARSE_ENDPOINT.reset(token)
+
+
+@contextmanager
+def parse_source_identity_context(identity: dict[str, str] | None = None):
+    token = _PARSE_SOURCE_IDENTITY.set(identity or {})
+    try:
+        yield
+    finally:
+        _PARSE_SOURCE_IDENTITY.reset(token)
+
+
+def normalize_parse_policy(policy: str | None) -> str:
+    if policy in {"compat", "require_llm", "allow_rules_fallback"}:
+        return policy
+    if policy in {None, ""}:
+        return "compat"
+    raise ValueError("parse_policy 仅支持 compat / require_llm / allow_rules_fallback")
+
+
+class ParsePolicyError(Exception):
+    """require_llm 策略下不满足大模型解析验收：禁止写入规则回退结果。"""
+
+    def __init__(self, status: str, reason: str, audit: dict | None = None):
+        super().__init__(reason)
+        self.status = status
+        self.reason = reason
+        self.audit = audit or {}
 
 
 def resolve_parse_endpoint(db: Session | None):
@@ -356,6 +391,7 @@ def parse_documents(
     *,
     endpoint: object | None = None,
     client: object | None = None,
+    parse_policy: str | None = None,
 ) -> tuple[object, dict, dict[str, dict]]:
     """纯计算阶段：打开文件、OCR、抽取与台账构建，不访问数据库。
 
@@ -435,11 +471,23 @@ def parse_documents(
         warnings.append(warning)
         notes.append(warning)
     extracted = extract(raw_text, package, pages=pages, tables=tables)
-    llm_meta = None
-    llm_stats: dict[str, int] | None = None
+    policy = normalize_parse_policy(parse_policy if parse_policy is not None else _PARSE_POLICY.get())
     active_endpoint = endpoint if endpoint is not None else _PARSE_ENDPOINT.get()
     if active_endpoint is None and settings.model_configured:
         active_endpoint = settings
+    llm_meta = None
+    llm_stats: dict[str, int] | None = None
+    audit: dict[str, Any] = {
+        "parse_policy": policy,
+        "provider": getattr(active_endpoint, "provider", "") or "",
+        "model": getattr(active_endpoint, "model_name", "") or "",
+        "prompt_version": getattr(llm_extract, "PROMPT_VERSION", ""),
+    }
+    identity = _PARSE_SOURCE_IDENTITY.get() or {}
+    if client is not None:
+        client_endpoint = getattr(client, "endpoint", None)
+        if client_endpoint is not None and not settings.parse_llm_external_authorized(client_endpoint):
+            raise ParsePolicyError("RULES_ONLY", "未获外部模型数据外发授权，禁止向第三方云端模型发送招标文本", audit)
     if getattr(settings, "parse_llm", True) and (
         client is not None
         or (
@@ -447,13 +495,19 @@ def parse_documents(
             and getattr(active_endpoint, "model_configured", False)
         )
     ):
-        llm_meta = extract_with_llm(
-            raw_text,
-            package,
-            pages=pages,
-            endpoint=active_endpoint,
-            client=client,
-        )
+        try:
+            llm_meta = extract_with_llm(
+                raw_text,
+                package,
+                pages=pages,
+                endpoint=active_endpoint,
+                client=client,
+                parse_policy=policy,
+                source_document_id=identity.get("source_document_id", ""),
+                source_file_hash=identity.get("source_file_hash", ""),
+            )
+        except llm_extract.LlmParsePolicyError as exc:
+            raise ParsePolicyError(exc.status, exc.reason, exc.audit) from exc
         if llm_meta.used:
             llm_stats = merge_extraction(extracted, llm_meta.result)
             notes.append(
@@ -463,10 +517,16 @@ def parse_documents(
             )
         for warning in llm_meta.warnings:
             notes.append(f"大模型解析：{warning}")
-    elif not settings.offline and getattr(settings, "parse_llm", True):
-        notes.append(
-            "大模型解析：未配置对话模型，本次仅使用规则解析，可能遗漏原文明确内容"
-        )
+        audit = {**audit, **llm_meta.audit}
+        parse_status = llm_meta.status
+    else:
+        reason = "未配置对话模型或离线模式，仅使用规则解析"
+        if not settings.offline and getattr(settings, "parse_llm", True):
+            notes.append("大模型解析：未配置对话模型，本次仅使用规则解析，可能遗漏原文明确内容")
+        parse_status = "RULES_ONLY"
+        audit.update({"status": parse_status, "fallback_reason": reason, "llm_attempted": False})
+        if policy == "require_llm":
+            raise ParsePolicyError(parse_status, reason, audit)
     ledger = build_ledger(
         package, extracted, source_filename=", ".join(s["filename"] for s in sources)
     )
@@ -476,6 +536,20 @@ def parse_documents(
         "pages": len(pages),
         "parse_warnings": warnings,
         "truncated": bool(warnings),
+        "parse_status": parse_status,
+        "parse_policy": policy,
+        "llm_attempted": bool(audit.get("llm_attempted", False)),
+        "llm_audit": audit,
+        "manual_review_required": bool(audit.get("manual_review_required", False)),
+        "manual_review_items": (llm_meta.manual_review_items if llm_meta else []),
+        "source_snapshots": [
+            {
+                "id": s["id"],
+                "checksum": s.get("checksum", ""),
+                "stored_path": s["stored_path"],
+            }
+            for s in sources
+        ],
     }
     if llm_meta is not None:
         info["llm"] = {
@@ -486,16 +560,51 @@ def parse_documents(
             "rejected": llm_meta.rejected,
             "fields_added": (llm_stats or {}).get("fields_added", 0),
             "fields_replaced": (llm_stats or {}).get("fields_replaced", 0),
+            "status": llm_meta.status,
+            "accepted_items": llm_meta.accepted_items,
+            "manual_review_fields": len(llm_meta.manual_review_items),
+            "coverage": llm_meta.coverage,
+            "audit": llm_meta.audit,
         }
     return ledger, info, updates
 
 
-def persist_parse(db: Session, project_id: str, ledger: object, updates: dict) -> None:
-    """短写事务：把解析结果回写 SourceFile / Project 与事实台账。"""
+def persist_parse(
+    db: Session,
+    project_id: str,
+    ledger: object,
+    updates: dict,
+    *,
+    info: dict | None = None,
+    expected_sources: list[dict[str, str]] | None = None,
+) -> None:
+    """短写事务：把解析结果回写 SourceFile / Project 与事实台账。
+
+    ``expected_sources`` 非空时重新核对源文件 id/哈希/路径：解析期间若源文件被
+    删除或替换，旧结果不得覆盖新状态（抛 ValueError → HTTP 409）。
+    """
 
     project = db.get(Project, project_id)
     if project is None:
         raise ValueError(f"项目不存在: {project_id}")
+    if expected_sources is not None:
+        current = {
+            row.id: row
+            for row in db.scalars(
+                select(SourceFile).where(
+                    SourceFile.project_id == project_id, SourceFile.role == "tender"
+                )
+            )
+        }
+        expected_ids = {item["id"] for item in expected_sources}
+        if set(current) != expected_ids:
+            raise ValueError("解析期间源文件集合已变化，请重新解析")
+        for item in expected_sources:
+            row = current[item["id"]]
+            if item.get("checksum") and row.checksum and item["checksum"] != row.checksum:
+                raise ValueError("解析期间源文件已被替换，旧结果不得覆盖新状态")
+            if item.get("stored_path") and row.stored_path != item["stored_path"]:
+                raise ValueError("解析期间源文件路径已变化，旧结果不得覆盖新状态")
     source_ids = list(updates)
     if source_ids:
         rows = list(db.scalars(select(SourceFile).where(SourceFile.id.in_(source_ids))))
@@ -514,17 +623,28 @@ def persist_parse(db: Session, project_id: str, ledger: object, updates: dict) -
         "number": ledger.value("project.number"),
         "tender_number": ledger.value("tender.number"),
     }
+    if info is not None:
+        project.meta["last_parse"] = {
+            "status": info.get("parse_status"),
+            "policy": info.get("parse_policy"),
+            "llm_audit": info.get("llm_audit"),
+        }
     db.flush()
 
 
-def parse_project(db: Session, project_id: str) -> tuple[object, dict]:
+def parse_project(
+    db: Session, project_id: str, *, parse_policy: str | None = None
+) -> tuple[object, dict]:
     """兼容原接口：在同一会话内完成读取、解析与落库。"""
 
     package_name, source_specs = read_parse_inputs(db, project_id)
     ledger, info, updates = parse_documents(
-        package_name, source_specs, endpoint=resolve_parse_endpoint(db)
+        package_name,
+        source_specs,
+        endpoint=resolve_parse_endpoint(db),
+        parse_policy=parse_policy,
     )
-    persist_parse(db, project_id, ledger, updates)
+    persist_parse(db, project_id, ledger, updates, info=info)
     return ledger, info
 
 

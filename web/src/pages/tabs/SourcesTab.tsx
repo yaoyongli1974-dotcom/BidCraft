@@ -15,8 +15,10 @@ import {
 } from 'lucide-react'
 import { useWorkspace } from '../useWorkspace'
 import { deleteSource, parseProject, sourceFileUrl, uploadSource } from '../../api/project'
+import type { ParsePolicy } from '../../api/project'
+import { ApiError } from '../../lib/http'
 import { messageOf } from '../../lib/http'
-import type { ParseResult, SourceFile, UploadResult } from '../../lib/types'
+import type { SourceFile } from '../../lib/types'
 import {
   className,
   formatDate,
@@ -45,18 +47,6 @@ const ROLE_LABEL: Record<string, string> = {
 interface ParseFeedback {
   notes: string[]
   missing: string[]
-}
-
-type ParseResponse = UploadResult | ParseResult
-
-/** 后端明确返回 parse_mode/llm_used 时优先采用，旧后端则从提示文案兜底识别。 */
-function usedRuleParsing(result: ParseResponse): boolean {
-  if (result.parse_mode) return result.parse_mode !== 'llm'
-  if (typeof result.llm_used === 'boolean') return !result.llm_used
-  if (result.llm && typeof result.llm.used === 'boolean') return !result.llm.used
-  return (result.notes || []).some(
-    (note) => note.includes('仅使用规则解析') || note.includes('回退为规则解析'),
-  )
 }
 
 export function SourcesTab() {
@@ -108,16 +98,40 @@ export function SourcesTab() {
     })
   }
 
-  const confirmRuleFallback = async (): Promise<boolean> =>
+  const confirmRuleFallback = async (reason = ''): Promise<boolean> =>
     confirm({
       title: '本次解析未使用大模型',
-      description:
-        '本次招标文件解析已回退为规则解析，可能遗漏原文中已明确写出的内容，事实台账可能不完整。',
-      note: '解析已经完成，点击「确认并继续」后刷新并展示结果；建议配置大模型后重新解析。',
+      description: `${reason || '大模型解析未通过验收或不可用'}。继续后将仅使用规则解析，可能遗漏原文中已明确写出的内容，事实台账可能不完整。`,
+      note: '本次操作尚未写入正式台账；点击「确认并继续」后将按规则解析重试，建议配置大模型后重新解析。',
       confirmLabel: '确认并继续',
       cancelLabel: '取消',
       tone: 'warning',
     })
+
+  /** require_llm 策略失败时后端 409 且不写入业务状态，先询问用户是否允许规则回退再重试。 */
+  const runWithFallbackPolicy = async <T,>(run: (policy: ParsePolicy) => Promise<T>): Promise<T | null> => {
+    try {
+      return await run('require_llm')
+    } catch (error) {
+      const detail = error instanceof ApiError ? error.detail : null
+      const isLlmRequired =
+        error instanceof ApiError &&
+        error.status === 409 &&
+        Boolean(
+          (detail && typeof detail === 'object' && (detail as { code?: string }).code === 'LLM_REQUIRED_FAILED') ||
+      (typeof detail === 'string' && detail.includes('LLM_REQUIRED_FAILED')) ||
+          (error.payload && typeof error.payload === 'object' &&
+            (error.payload as { detail?: { code?: string } }).detail?.code === 'LLM_REQUIRED_FAILED'),
+        )
+      if (!isLlmRequired) throw error
+      const reason =
+        detail && typeof detail === 'object' && 'message' in detail
+          ? String((detail as { message?: unknown }).message || '')
+          : ''
+      if (!(await confirmRuleFallback(reason))) return null
+      return run('allow_rules_fallback')
+    }
+  }
 
   const primaryId = sources
     .filter((source) => source.role === 'tender')
@@ -143,19 +157,24 @@ export function SourcesTab() {
       )
     }
     if (!valid.length) return
+    // 无模型/离线/关闭解析：在上传前明确确认并传入 allow_rules_fallback；
+    // 有模型：先以 require_llm 执行，失败且无任何写入时再确认后重试规则回退。
+    const preflightPolicy: ParsePolicy = ruleParseReason ? 'allow_rules_fallback' : 'require_llm'
     if (!(await confirmRuleParseBefore('本次上传解析'))) return
 
     const collectedNotes: string[] = []
     const collectedWarnings: string[] = []
     let lastMissing: string[] = []
-    let ruleFallback = false
     for (const file of valid) {
       setUploading({ name: file.name, percent: 0 })
       try {
-        const result = await uploadSource(ref, file, (percent) =>
-          setUploading({ name: file.name, percent }),
+        const result = await runWithFallbackPolicy((policy) =>
+          uploadSource(ref, file, (percent) => setUploading({ name: file.name, percent }), policy),
         )
-        if (!ruleParseReason && usedRuleParsing(result)) ruleFallback = true
+        if (!result) {
+          setUploading(null)
+          return
+        }
         collectedNotes.push(...(result.notes || []))
         collectedWarnings.push(...(result.identity_warnings || []))
         lastMissing = result.missing_required || []
@@ -164,7 +183,7 @@ export function SourcesTab() {
       }
     }
     setUploading(null)
-    if (ruleFallback && !(await confirmRuleFallback())) return
+    if (preflightPolicy === 'allow_rules_fallback' && collectedNotes.length === 0) return
     setFeedback({ notes: collectedNotes, missing: lastMissing })
     try {
       await Promise.all([reloadProject(), reloadSources()])
@@ -201,10 +220,8 @@ export function SourcesTab() {
     setParsing(true)
     setFeedback(null)
     try {
-      const result = await parseProject(ref)
-      if (!ruleParseReason && usedRuleParsing(result) && !(await confirmRuleFallback())) {
-        return
-      }
+      const result = await runWithFallbackPolicy((policy) => parseProject(ref, policy))
+      if (!result) return
       setFeedback({
         notes: result.notes || [],
         missing: result.missing_required || [],
@@ -232,12 +249,10 @@ export function SourcesTab() {
     if (willReparse && !(await confirmRuleParseBefore('删除后的台账重建'))) return
     setDeleting(source.id)
     try {
-      const result = await deleteSource(ref, source.id)
-      if (willReparse && !ruleParseReason && usedRuleParsing(result)) {
-        if (!(await confirmRuleFallback())) {
-          await Promise.all([reloadProject(), reloadSources()])
-          return
-        }
+      const result = await runWithFallbackPolicy((policy) => deleteSource(ref, source.id, policy))
+      if (!result) {
+        await Promise.all([reloadProject(), reloadSources()])
+        return
       }
       await Promise.all([reloadProject(), reloadSources()])
       toast.success('已删除并重建台账', `已移除「${source.filename}」。`)

@@ -20,6 +20,7 @@ class FactItem(BaseModel):
     confidence: float = 0.0
     required: bool = False
     source: SourceRef = Field(default_factory=SourceRef)
+    evidence: dict[str, Any] = Field(default_factory=dict)
 
 
 class MaterialItem(BaseModel):
@@ -29,6 +30,7 @@ class MaterialItem(BaseModel):
     qty: float | None = None
     note: str = ""
     source_quote: str = ""
+    evidence: dict[str, Any] = Field(default_factory=dict)
 
 
 class ParameterItem(BaseModel):
@@ -39,6 +41,7 @@ class ParameterItem(BaseModel):
     category: str = ""
     mandatory: bool = True
     source_quote: str = ""
+    evidence: dict[str, Any] = Field(default_factory=dict)
 
 
 class ScoringItemModel(BaseModel):
@@ -48,6 +51,14 @@ class ScoringItemModel(BaseModel):
     category: str = ""
     section_hint: str = ""
     source_quote: str = ""
+    #: 评分项结构补充信息（可选，旧记录默认空）
+    score_type: str = ""
+    parent: str = ""
+    range_min: float | None = None
+    range_max: float | None = None
+    bonus: float | None = None
+    deduction: float | None = None
+    evidence: dict[str, Any] = Field(default_factory=dict)
 
 
 class RequirementItem(BaseModel):
@@ -60,12 +71,14 @@ class RequirementItem(BaseModel):
     # L1 提取证据：页码与条款编号（有则用，无则为 0 / 空串）
     page: int = 0
     clause_no: str = ""
+    evidence: dict[str, Any] = Field(default_factory=dict)
 
 
 class RiskItem(BaseModel):
     level: str = "major"
     text: str
     source_quote: str = ""
+    evidence: dict[str, Any] = Field(default_factory=dict)
 
 
 class FactLedger(BaseModel):

@@ -6,7 +6,7 @@ import sys
 import threading
 import uuid
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Body, Query
 from sqlalchemy import case, or_
 
 _core = sys.modules['bidcraft.api.app']  # 运行期查找，保持 monkeypatch 生效
@@ -31,8 +31,11 @@ from ...generation.coverage import (  # noqa: E402
 )
 from ...parsing.extract import extract_fields  # noqa: E402
 from ...pipeline import (  # noqa: E402
+    ParsePolicyError,
     defer_unlink,
+    normalize_parse_policy,
     parse_endpoint_context,
+    parse_source_identity_context,
     resolve_parse_endpoint,
 )
 from ...tender_identity import identity_warnings  # noqa: E402
@@ -1302,19 +1305,40 @@ def sources(
 
 
 def _parse_diagnostics(info: dict[str, Any]) -> dict[str, Any]:
-    """Return parse mode metadata so the UI can warn before using rule-only results."""
+    """统一解析状态与审计元数据，兼容旧字段 parse_mode/llm_used/llm。"""
 
     llm_info = info.get("llm")
     llm_used = bool(isinstance(llm_info, dict) and llm_info.get("used"))
+    status = str(info.get("parse_status") or ("LLM_SUCCEEDED" if llm_used else "RULES_ONLY"))
     return {
         "parse_mode": "llm" if llm_used else "rule",
         "llm_used": llm_used,
         "llm": llm_info if isinstance(llm_info, dict) else None,
+        "parse_status": status,
+        "parse_policy": info.get("parse_policy", "compat"),
+        "llm_attempted": bool(info.get("llm_attempted", False)),
+        "llm_audit": info.get("llm_audit") or {},
+        "manual_review_required": bool(info.get("manual_review_required", False)),
+        "manual_review_items": info.get("manual_review_items") or [],
     }
 
 
+def _policy_http_error(exc: ParsePolicyError) -> HTTPException:
+    detail = {
+        "message": "大模型解析未通过验收，require_llm 策略禁止写入规则回退结果",
+        "code": "LLM_REQUIRED_FAILED",
+        "parse_status": exc.status,
+        "audit": exc.audit,
+    }
+    return HTTPException(status_code=409, detail=detail)
+
+
 @router.post("/projects/{ref}/sources")
-async def upload(ref: str, file: UploadFile = File(...)) -> dict[str, Any]:
+async def upload(
+    ref: str,
+    file: UploadFile = File(...),
+    parse_policy: str | None = Form(default=None),
+) -> dict[str, Any]:
     raw_name = (file.filename or "").strip()
     if raw_name and raw_name not in {"/", "\\"}:
         suffix = Path(raw_name).suffix.lower()
@@ -1338,11 +1362,24 @@ async def upload(ref: str, file: UploadFile = File(...)) -> dict[str, Any]:
             # 编号基线必须在解析前取：parse_project 会把新抽取的编号写回 meta。
             baseline_meta = dict(project.meta or {})
             profile_name = str(profile.load(project).get("project_name") or "")
-            source = add_source(db, project, target)
+            policy = normalize_parse_policy(parse_policy)
+            source = None
             try:
-                ledger, info = parse_project(db, project.id)
+                source = add_source(db, project, target)
+                with parse_endpoint_context(
+                    resolve_parse_endpoint(db), policy=policy
+                ), parse_source_identity_context(
+                    {"source_document_id": source.id, "source_file_hash": source.checksum}
+                ):
+                    ledger, info = parse_project(db, project.id, parse_policy=policy)
+            except ParsePolicyError as exc:
+                if source is not None:
+                    _discard_source(db, source)
+                audit(db, project.id, "source.parse_policy_rejected", exc.audit)
+                raise _policy_http_error(exc) from exc
             except Exception as exc:
-                _discard_source(db, source)
+                if source is not None:
+                    _discard_source(db, source)
                 if isinstance(exc, ValueError):
                     raise HTTPException(status_code=400, detail=str(exc)) from exc
                 raise
@@ -1387,7 +1424,11 @@ async def upload(ref: str, file: UploadFile = File(...)) -> dict[str, Any]:
 
 
 @router.delete("/projects/{ref}/sources/{source_id}")
-def delete_source(ref: str, source_id: str) -> dict[str, Any]:
+def delete_source(
+    ref: str,
+    source_id: str,
+    parse_policy: str | None = Query(default=None),
+) -> dict[str, Any]:
     """删除误传的招标文件，并用剩余招标文件重建事实台账。
 
     文件删除通过 defer_unlink 绑定事务：后续解析失败回滚时原件仍在。
@@ -1421,11 +1462,31 @@ def delete_source(ref: str, source_id: str) -> dict[str, Any]:
                 )
             )
         )
+        # 重建解析 growth：先按权威源快照在纯计算阶段完成，再与删除动作一起在
+        # 短写事务提交；require_llm 策略失败时整笔回滚，源文件与台账均不变。
+        policy = normalize_parse_policy(parse_policy)
         parse_info: dict[str, Any] | None = None
         if remaining:
-            ledger, info = parse_project(db, project.id)
-            notes = list(info.get("notes") or [])
-            parse_info = info
+            snapshot = [
+                {
+                    "id": r.id,
+                    "filename": r.filename,
+                    "stored_path": r.stored_path,
+                    "checksum": r.checksum or "",
+                }
+                for r in remaining
+            ]
+            with parse_endpoint_context(resolve_parse_endpoint(db), policy=policy):
+                try:
+                    rebuilt_ledger, rebuilt_info, rebuilt_updates = parse_documents(
+                        project.package, snapshot
+                    )
+                except ParsePolicyError as exc:
+                    raise _policy_http_error(exc) from exc
+            persist_parse(db, project.id, rebuilt_ledger, rebuilt_updates, info=rebuilt_info, expected_sources=snapshot)
+            ledger = rebuilt_ledger
+            notes = list(rebuilt_info.get("notes") or [])
+            parse_info = rebuilt_info
         else:
             # 没有招标文件可解析：清空台账而不是调用 parse_project（会抛错）。
             for model in (Fact, Material, Parameter, ScoringItem, Requirement, Risk):
@@ -1463,7 +1524,10 @@ def source_file(ref: str, source_id: str) -> FileResponse:
 
 
 @router.post("/projects/{ref}/parse")
-def reparse(ref: str) -> dict[str, Any]:
+def reparse(
+    ref: str,
+    parse_policy: str | None = Body(default=None),
+) -> dict[str, Any]:
     # 重解析会做 OCR/文档抽取（秒级到分钟级），拆成"短读事务 → 纯解析 →
     # 短写事务"三段，避免整段时间占用数据库写连接；响应结构与原来一致。
     with session_scope() as db:
@@ -1475,13 +1539,28 @@ def reparse(ref: str) -> dict[str, Any]:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         parse_endpoint = resolve_parse_endpoint(db)
+        policy = normalize_parse_policy(parse_policy)
+        source_snapshots = [
+            {
+                "id": s["id"],
+                "filename": s["filename"],
+                "stored_path": s["stored_path"],
+                "checksum": s.get("checksum", ""),
+            }
+            for s in source_specs
+        ]
     try:
-        with parse_endpoint_context(parse_endpoint):
+        with parse_endpoint_context(parse_endpoint, policy=policy):
             ledger, info, updates = parse_documents(package_name, source_specs)
+    except ParsePolicyError as exc:
+        raise _policy_http_error(exc) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     with session_scope() as db:
-        persist_parse(db, project_id, ledger, updates)
+        try:
+            persist_parse(db, project_id, ledger, updates, info=info, expected_sources=source_snapshots)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         project = db.get(Project, project_id)
         audit(db, project.id, "parse.run", {"notes": len(info["notes"])})
         if info.get("parse_warnings"):
