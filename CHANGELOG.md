@@ -2,6 +2,15 @@
 
 按版本倒序。对外口径以 `docs/release-notes/` 下对应文件为准；本文件是仓库内的简明索引。
 
+## v0.35.4 (2026-12-24) · 大模型招标解析与规则解析确认
+
+- **招标解析强制经过大模型**：新增 `bidcraft/parsing/llm_extract.py`，解析流程默认调用已配置的对话模型，分片提取并补全事实台账字段、资格/实质性要求、风险、评分项、参数与材料清单；模型输出必须能在原文中找到依据（含引文/字段值溯源校验），模型字段优先、规则抽取兜底；解析 notes 返回调用次数与补全/修正字段数。支持 `BIDCRAFT_PARSE_LLM`（默认开启）、分片字符数/最大片段数/输出 token 配置。
+- **模型端点事务外传递**：重解析沿用「短读事务 → 纯解析 → 短写事务」结构，通过 `ContextVar` 传递对话模型端点，不在解析期间持有数据库连接。
+- **无模型/规则解析明确确认**：上传、重解析、删除源文件重建在未配置大模型、离线模式、关闭大模型解析或运行时回退规则解析时，前端弹出明确提示并要求用户点击“确认并继续”后才执行；取消则中止操作。`/health` 增加 `parse_llm`，上传/重解析/删除响应增加 `parse_mode`、`llm_used`、`llm` 诊断信息。
+- **PDF 安全修复**：修复 pypdf CVE-2026-150312，固定 `pypdf==7.2.0`，增加 PDF 大小/页数/解析超时边界与解析安全测试（详见 `docs/development/v0.35.3/release-readiness/PYPDF_CVE_2026_150312_REMEDIATION_REPORT.md`）。
+- **发布门禁常量迁移**：`scripts/validate_release_evidence.py` 与对应测试 fixture 迁移至 v0.35.4（BASE_VERSION=0.35.3）。
+- **验证**：ruff、相关后端回归（大模型解析、API、PDF 安全、重解析性能、删除源文件、发布证据校验）、前端 vitest（规则解析确认 6 用例）与 tsc/vite build 通过；版本一致性检查通过。
+
 ## v0.35.3 (2026-12-18) · P1 缺陷修复与最终交付证据链闭环
 
 - **P1-01**：0031 迁移 SQLite/PostgreSQL 孤儿数据语义统一（逐外键检查、跳过有孤儿的外键不删数据、`anon_fk_migration_results` 结果可追溯、`PRAGMA foreign_key_check`、异常清理与 PRAGMA 恢复）；新增 SQLite 4 项 + 真实 PG 1 项测试。

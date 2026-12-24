@@ -31,9 +31,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-BASE_VERSION = "0.35.2"
-VERSION = "0.35.3"
-TAG = "v0.35.3"
+BASE_VERSION = "0.35.3"
+VERSION = "0.35.4"
+TAG = "v0.35.4"
 
 REQUIRED_TOP_FIELDS = (
     "version", "base_version", "base_commit", "release_commit", "tag",
