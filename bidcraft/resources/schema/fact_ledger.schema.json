@@ -45,6 +45,11 @@
         },
         "source": {
           "$ref": "#/$defs/SourceRef"
+        },
+        "evidence": {
+          "additionalProperties": true,
+          "title": "Evidence",
+          "type": "object"
         }
       },
       "required": [
@@ -90,6 +95,11 @@
           "default": "",
           "title": "Source Quote",
           "type": "string"
+        },
+        "evidence": {
+          "additionalProperties": true,
+          "title": "Evidence",
+          "type": "object"
         }
       },
       "required": [
@@ -133,6 +143,11 @@
           "default": "",
           "title": "Source Quote",
           "type": "string"
+        },
+        "evidence": {
+          "additionalProperties": true,
+          "title": "Evidence",
+          "type": "object"
         }
       },
       "required": [
@@ -176,6 +191,11 @@
           "default": "",
           "title": "Clause No",
           "type": "string"
+        },
+        "evidence": {
+          "additionalProperties": true,
+          "title": "Evidence",
+          "type": "object"
         }
       },
       "required": [
@@ -199,6 +219,11 @@
           "default": "",
           "title": "Source Quote",
           "type": "string"
+        },
+        "evidence": {
+          "additionalProperties": true,
+          "title": "Evidence",
+          "type": "object"
         }
       },
       "required": [
@@ -244,6 +269,69 @@
           "default": "",
           "title": "Source Quote",
           "type": "string"
+        },
+        "score_type": {
+          "default": "",
+          "title": "Score Type",
+          "type": "string"
+        },
+        "parent": {
+          "default": "",
+          "title": "Parent",
+          "type": "string"
+        },
+        "range_min": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Range Min"
+        },
+        "range_max": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Range Max"
+        },
+        "bonus": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Bonus"
+        },
+        "deduction": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Deduction"
+        },
+        "evidence": {
+          "additionalProperties": true,
+          "title": "Evidence",
+          "type": "object"
         }
       },
       "required": [
