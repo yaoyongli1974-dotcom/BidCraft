@@ -2,15 +2,26 @@
 
 from __future__ import annotations
 
+import ipaddress
+import json
+import math
 import re
+import socket
 import time
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
+import httpcore
 import httpx
 from sqlalchemy import select
 
-from .config import settings
+from .config import (
+    _canonical_endpoint_values,
+    authorize_model_discovery_request,
+    canonical_parse_llm_endpoint,
+    settings,
+)
 from .models import ModelConfig
 from .security import decrypt_secret
 
@@ -256,6 +267,7 @@ def test_model(config: ModelConfig) -> tuple[bool, str, int]:
 
 
 
+
 _CONTEXT_KEYS = {
     "context_length",
     "context_window",
@@ -283,19 +295,30 @@ _OUTPUT_KEYS = {
     "max_new_tokens",
     "maxoutputtokens",
 }
-_DISCOVERY_TIMEOUT = 8.0
-_OLLAMA_SHOW_TIMEOUT = 4.0
+_MAX_PARAMETER_VALUE = 10_000_000
+_MAX_MODEL_ID_CHARS = 200
+_MAX_MODEL_NAME_CHARS = 200
+_MAX_DEPTH = 6
+
+
+class DiscoveryNetworkError(ValueError):
+    """Raised when discovery cannot safely resolve/connect to an endpoint."""
 
 
 def _positive_int(value) -> int | None:
     if isinstance(value, bool) or value is None:
         return None
-    if isinstance(value, (int, float)):
-        number = int(value)
-        return number if number > 0 else None
+    if isinstance(value, int):
+        return value if 0 < value <= _MAX_PARAMETER_VALUE else None
+    if isinstance(value, float):
+        if not math.isfinite(value) or value <= 0 or value > _MAX_PARAMETER_VALUE:
+            return None
+        if not value.is_integer():
+            return None
+        return int(value)
     if isinstance(value, str):
         text = value.strip().lower().replace(",", "")
-        match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([km])?", text)
+        match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)\s*([km])?", text)
         if match:
             number = float(match.group(1))
             suffix = match.group(2)
@@ -303,8 +326,9 @@ def _positive_int(value) -> int | None:
                 number *= 1000
             elif suffix == "m":
                 number *= 1_000_000
-            result = int(number)
-            return result if result > 0 else None
+            if number <= 0 or number > _MAX_PARAMETER_VALUE or not number.is_integer():
+                return None
+            return int(number)
     return None
 
 
@@ -320,7 +344,7 @@ def _collect_positive_ints(value, predicate, found: list[int], depth: int = 0) -
             normalized = _normalize_key(key)
             if predicate(normalized):
                 number = _positive_int(item)
-                if number:
+                if number is not None:
                     found.append(number)
             elif isinstance(item, (dict, list)):
                 _collect_positive_ints(item, predicate, found, depth + 1)
@@ -340,13 +364,18 @@ def _is_output_key(key: str) -> bool:
     return key in _OUTPUT_KEYS or key.endswith(".max_output_tokens")
 
 
-def _extract_context_length(item: dict) -> int | None:
+def _extract_context_length(item: dict) -> tuple[int | None, str]:
     found: list[int] = []
     _collect_positive_ints(item, _is_context_key, found)
-    return max(found) if found else None
+    unique = sorted(set(found))
+    if len(unique) > 1:
+        return None, "AMBIGUOUS"
+    if unique:
+        return unique[0], "REPORTED"
+    return None, "UNKNOWN"
 
 
-def _extract_max_output(item: dict) -> int | None:
+def _extract_max_output(item: dict) -> tuple[int | None, str]:
     # A model's context length is not a safe substitute for its output limit.
     found: list[int] = []
     _collect_positive_ints(
@@ -354,46 +383,131 @@ def _extract_max_output(item: dict) -> int | None:
         lambda key: _is_output_key(key) and not _is_context_key(key),
         found,
     )
-    return max(found) if found else None
+    unique = sorted(set(found))
+    if len(unique) > 1:
+        return None, "AMBIGUOUS"
+    if unique:
+        return unique[0], "REPORTED"
+    return None, "UNKNOWN"
 
 
-def _discovery_metadata(item: dict) -> dict:
-    metadata: dict = {}
-    for key in (
-        "family",
-        "families",
-        "parameter_size",
-        "quantization_level",
-        "format",
-        "size",
-        "capabilities",
-        "type",
-        "owned_by",
-    ):
-        value = item.get(key)
-        if value not in (None, "", [], {}):
-            metadata[key] = value
-    details = item.get("details")
+def _safe_metadata_scalar(value: object) -> object | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if not text or len(text) > 400:
+            return None
+        if any(ord(ch) < 32 for ch in text):
+            return None
+        lowered = text.lower()
+        if lowered.startswith(("http://", "https://", "bearer ", "basic ")):
+            return None
+        if "authorization" in lowered or "api_key" in lowered or "apikey" in lowered:
+            return None
+        return text
+    if isinstance(value, list):
+        if len(value) > 30:
+            return None
+        safe_list = []
+        for entry in value:
+            scalar = _safe_metadata_scalar(entry)
+            if scalar is not None:
+                safe_list.append(scalar)
+        return safe_list or None
+    if isinstance(value, dict):
+        if len(value) > 60:
+            return None
+        safe_dict: dict[str, object] = {}
+        for key, entry in value.items():
+            name = str(key).strip()
+            if not name or len(name) > 100 or any(ord(ch) < 32 for ch in name):
+                continue
+            lowered = name.lower()
+            if any(part in lowered for part in ("api_key", "apikey", "authorization", "password", "secret", "token")) and lowered not in {
+                "max_tokens",
+                "max_completion_tokens",
+                "max_output_tokens",
+                "context_length",
+            }:
+                continue
+            scalar = _safe_metadata_scalar(entry)
+            if scalar is not None:
+                safe_dict[name] = scalar
+        return safe_dict or None
+    return None
+
+
+def _bounded_metadata(item: dict, max_bytes: int) -> dict:
+    metadata = _safe_metadata_scalar(item)
+    if not isinstance(metadata, dict):
+        return {}
+    metadata = dict(metadata)
+    details = metadata.get("details")
     if isinstance(details, dict):
         for key in ("family", "families", "parameter_size", "quantization_level", "format"):
             if details.get(key) not in (None, "", [], {}) and key not in metadata:
                 metadata[key] = details[key]
+    raw = json.dumps(metadata, ensure_ascii=False, separators=(",", ":"), default=str)
+    if len(raw.encode("utf-8")) > max_bytes:
+        # Drop the largest/noisiest non-essential entries rather than failing discovery.
+        pruned = dict(metadata)
+        for key in sorted(pruned, key=lambda k: len(json.dumps(pruned[k], ensure_ascii=False)), reverse=True):
+            if key in {"owned_by", "family", "parameter_size", "quantization_level"}:
+                continue
+            pruned.pop(key, None)
+            if len(json.dumps(pruned, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8")) <= max_bytes:
+                break
+        raw = json.dumps(pruned, ensure_ascii=False, separators=(",", ":"), default=str)
+        if len(raw.encode("utf-8")) > max_bytes:
+            return {}
+        return pruned
     return metadata
+
+
+def _clean_model_id(value: object) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    if not text or len(text) > _MAX_MODEL_ID_CHARS:
+        return ""
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        return ""
+    if "\x00" in text or "http://" in text.lower() or "https://" in text.lower():
+        return ""
+    return text
+
+
+def _clean_model_name(value: object, fallback: str) -> str:
+    if not isinstance(value, str):
+        return fallback
+    text = value.strip()
+    if not text or len(text) > _MAX_MODEL_NAME_CHARS or any(ord(ch) < 32 for ch in text):
+        return fallback
+    return text
 
 
 def _mask_secret(text: str, secret: str) -> str:
     if secret and secret in text:
         return text.replace(secret, "***")
+    if "Bearer " in text:
+        return re.sub(r"Bearer\s+\S+", "Bearer ***", text, flags=re.IGNORECASE)
     return text
 
 
-def _discovery_failure(message: str, elapsed, secret: str = "") -> dict:
-    return {
+def _discovery_failure(message: str, elapsed, secret: str = "", *, reason: str = "") -> dict:
+    result = {
         "ok": False,
+        "status": "FAILED",
         "message": _mask_secret(message, secret)[:300],
         "models": [],
         "latency_ms": elapsed(),
     }
+    if reason:
+        result["reason"] = reason
+    return result
 
 
 def _discovery_headers(api_key: str) -> dict[str, str]:
@@ -403,20 +517,490 @@ def _discovery_headers(api_key: str) -> dict[str, str]:
     return headers
 
 
-def _ollama_show(base: str, name: str, headers: dict[str, str]) -> dict:
+def _classify_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return "reserved"
+    if ip.is_loopback:
+        return "loopback"
+    if ip.is_link_local:
+        return "link_local"
+    if ip.is_multicast:
+        return "multicast"
+    if ip.is_unspecified:
+        return "unspecified"
+    if ip.is_reserved:
+        return "reserved"
+    if ip.is_private:
+        return "private"
+    if ip.is_global:
+        return "public"
+    return "reserved"
+
+
+def _discover_dns(host: str, port: int) -> list[str]:
+    return _resolve_addresses(host, port)
+
+
+class DiscoveryNetworkAdapter:
+    """Test seam for production DNS validation and pinned-address connection."""
+
+    resolve = staticmethod(_discover_dns)
+
+    @staticmethod
+    def client(addresses: list[str], request_timeout: float) -> httpx.Client:
+        return _make_discovery_client(addresses, request_timeout)
+
+
+def _resolve_addresses(host: str, port: int) -> list[str]:
     try:
-        response = httpx.post(
+        infos = DiscoveryNetworkAdapter.resolve(host, port)
+    except (socket.gaierror, OSError) as exc:
+        raise DiscoveryNetworkError("无法解析目标主机") from exc
+    addresses: list[str] = []
+    for family, _type, _proto, _canon, sockaddr in infos:
+        if family not in {socket.AF_INET, socket.AF_INET6} or not sockaddr:
+            continue
+        raw = sockaddr[0]
+        try:
+            normalized = str(ipaddress.ip_address(raw))
+        except ValueError:
+            continue
+        if normalized not in addresses:
+            addresses.append(normalized)
+    if not addresses:
+        raise DiscoveryNetworkError("目标主机没有可用地址")
+    return addresses
+
+
+def _validate_discovery_addresses(
+    host: str,
+    port: int,
+    *,
+    allow_trusted_private: bool,
+    provider: str,
+) -> list[str]:
+    # Provider labels are display metadata only; every network decision is based
+    # on the resolved address classes below.
+    del provider
+    addresses = _resolve_addresses(host, port)
+    classes = {ip: _classify_ip(ipaddress.ip_address(ip)) for ip in addresses}
+    values = set(classes.values())
+    if "link_local" in values or "multicast" in values or "unspecified" in values or "reserved" in values:
+        raise DiscoveryNetworkError("目标地址属于禁止访问的网络类型")
+    if values <= {"loopback"}:
+        return addresses
+    if "loopback" in values:
+        raise DiscoveryNetworkError("目标主机同时解析到 loopback 与非 loopback 地址")
+    if allow_trusted_private and values <= {"private"}:
+        return addresses
+    if values <= {"public"}:
+        return addresses
+    if "private" in values:
+        raise DiscoveryNetworkError("私网地址未登记为可信模型服务")
+    raise DiscoveryNetworkError("目标地址类型混合，禁止连接")
+
+
+class _PinnedNetworkBackend(httpcore.SyncBackend):
+    """Connect only to validated addresses, while preserving hostname for TLS SNI."""
+
+    def __init__(self, addresses: list[str]):
+        super().__init__()
+        self._addresses = list(addresses)
+
+    def connect_tcp(  # type: ignore[override]
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options=None,
+    ) -> httpcore.NetworkStream:
+        last_error: Exception | None = None
+        for address in self._addresses:
+            try:
+                return super().connect_tcp(
+                    address,
+                    port,
+                    timeout=timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except (OSError, httpcore.ConnectError) as exc:  # pragma: no cover - exercised via fake backends
+                last_error = exc
+                continue
+        raise DiscoveryNetworkError(str(last_error) if last_error else "无法连接目标地址")
+
+
+def _validated_discovery_url(
+    base_url: str,
+    *,
+    provider: str,
+    allow_trusted_private: bool,
+) -> tuple[str, list[str]]:
+    canonical, error = canonical_parse_llm_endpoint(base_url)
+    if canonical is None:
+        raise DiscoveryNetworkError(error)
+    parsed = urlsplit(canonical)
+    host = (parsed.hostname or "").lower()
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    addresses = _validate_discovery_addresses(
+        host,
+        port,
+        allow_trusted_private=allow_trusted_private,
+        provider=provider,
+    )
+    return canonical, addresses
+
+
+def _make_discovery_client(addresses: list[str], request_timeout: float) -> httpx.Client:
+    transport = httpx.HTTPTransport(
+        verify=True,
+        trust_env=False,
+        retries=0,
+        limits=httpx.Limits(max_connections=1, max_keepalive_connections=0),
+    )
+    pool = getattr(transport, "_pool", None)
+    if pool is None or not hasattr(pool, "_network_backend"):
+        raise DiscoveryNetworkError("当前 HTTP 客户端不支持固定的网络后端")
+    pool._network_backend = _PinnedNetworkBackend(addresses)
+    return httpx.Client(
+        transport=transport,
+        follow_redirects=False,
+        timeout=httpx.Timeout(request_timeout),
+    )
+
+
+def _read_limited_json(
+    client: httpx.Client,
+    method: str,
+    url: str,
+    *,
+    headers: dict[str, str],
+    json_body: dict | None,
+    max_bytes: int,
+    deadline: float,
+    secret: str,
+) -> dict | list:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("发现请求超过总时间预算")
+    timeout = httpx.Timeout(min(remaining, settings.model_discovery_request_timeout_seconds))
+    try:
+        with client.stream(
+            method,
+            url,
+            headers=headers,
+            json=json_body,
+            timeout=timeout,
+        ) as response:
+            if 300 <= response.status_code < 400:
+                raise DiscoveryNetworkError(
+                    f"目标端点返回重定向（HTTP {response.status_code}），已拒绝自动跟随"
+                )
+            if response.status_code in {401, 403}:
+                raise PermissionError(f"鉴权失败（HTTP {response.status_code}）")
+            if response.status_code >= 400:
+                raise DiscoveryNetworkError(f"端点返回 HTTP {response.status_code}")
+            chunks: list[bytes] = []
+            total = 0
+            for chunk in response.iter_bytes():
+                if time.monotonic() > deadline:
+                    raise TimeoutError("发现请求超过总时间预算")
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ValueError("模型列表响应体超过大小限制")
+                chunks.append(chunk)
+            raw = b"".join(chunks)
+    except httpx.TimeoutException as exc:
+        raise TimeoutError("请求超时") from exc
+    except httpx.HTTPError as exc:
+        message = _mask_secret(str(exc), secret)
+        raise DiscoveryNetworkError(f"连接失败：{message}") from exc
+    return _parse_checked_json(raw, max_bytes=max_bytes, secret=secret)
+
+
+def _check_json_depth(value: object, depth: int = 0) -> None:
+    if depth > _MAX_DEPTH:
+        raise ValueError("端点 JSON 嵌套过深")
+    if isinstance(value, dict):
+        if len(value) > 600:
+            raise ValueError("端点 JSON 字段过多")
+        for key, item in value.items():
+            if isinstance(key, str) and len(key) > 200:
+                raise ValueError("端点 JSON 字段名过长")
+            _check_json_depth(item, depth + 1)
+    elif isinstance(value, list):
+        if len(value) > 500:
+            raise ValueError("端点 JSON 数组过长")
+        for item in value[:500]:
+            _check_json_depth(item, depth + 1)
+
+
+def _parse_checked_json(
+    raw: bytes,
+    *,
+    max_bytes: int,
+    secret: str = "",
+) -> dict | list:
+    if len(raw) > max_bytes:
+        raise ValueError("端点响应体超过大小限制")
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError("端点返回不是有效 JSON") from exc
+    _check_json_depth(payload)
+    return payload
+
+
+def _model_record(
+    record: dict,
+    *,
+    fallback_id: str = "",
+    default_owned_by: str = "",
+    source: str,
+    max_metadata_bytes: int,
+) -> tuple[dict | None, str]:
+    raw_id = record.get("id") if record.get("id") is not None else record.get("model")
+    if raw_id is None:
+        raw_id = record.get("name")
+    model_id = _clean_model_id(raw_id if raw_id is not None else fallback_id)
+    if not model_id:
+        return None, "invalid_model_id"
+    display = _clean_model_name(
+        record.get("display_name") or record.get("name") or model_id,
+        model_id,
+    )
+    context_length, context_status = _extract_context_length(record)
+    max_output, output_status = _extract_max_output(record)
+    metadata = _bounded_metadata(record, max_metadata_bytes)
+    confidence = "unknown"
+    if context_status == "REPORTED" or output_status == "REPORTED":
+        confidence = "reported"
+    item = {
+        "id": model_id,
+        "name": display,
+        "context_length": context_length,
+        "max_output_tokens": max_output,
+        "context_length_status": context_status,
+        "max_output_tokens_status": output_status,
+        "owned_by": _safe_metadata_scalar(record.get("owned_by")) or default_owned_by,
+        "metadata": metadata,
+        "metadata_source": source,
+        "confidence": confidence,
+    }
+    return item, ""
+
+
+def _bounded_ollama_show(
+    client: httpx.Client,
+    base: str,
+    model_id: str,
+    headers: dict[str, str],
+    deadline: float,
+    secret: str,
+) -> dict | None:
+    try:
+        payload = _read_limited_json(
+            client,
+            "POST",
             f"{base}/api/show",
             headers=headers,
-            json={"name": name},
-            timeout=min(TIMEOUT, _OLLAMA_SHOW_TIMEOUT),
+            json_body={"name": model_id},
+            max_bytes=settings.model_discovery_max_metadata_bytes,
+            deadline=deadline,
+            secret=secret,
         )
-        if response.status_code != 200:
-            return {}
-        payload = response.json()
-        return payload if isinstance(payload, dict) else {}
-    except (httpx.HTTPError, ValueError):
-        return {}
+    except TimeoutError:
+        return None
+    except (DiscoveryNetworkError, PermissionError, ValueError):
+        return None
+    if isinstance(payload, dict):
+        # Large Base64/modelfile blobs are not needed and can be megabytes long.
+        # Also refuse responses that report an unsafely nested structure.
+        compact = {k: v for k, v in payload.items() if k not in {"modelfile", "template"}}
+        try:
+            _check_json_depth(compact)
+        except ValueError:
+            return None
+        return compact
+    return None
+
+
+def _discover_ollama(
+    base_url: str,
+    *,
+    provider: str,
+    api_key: str,
+    started: float,
+    deadline: float,
+) -> dict:
+    def elapsed() -> int:
+        return int((time.monotonic() - started) * 1000)
+
+    trusted_set = _canonical_endpoint_values(settings.model_discovery_trusted_private_endpoints)
+    candidate_base = api_base(base_url)
+    # Ollama's native API lives at the server root even when users keep /v1.
+    ollama_base = candidate_base.removesuffix("/v1")
+    canonical, addresses = _validated_discovery_url(
+        ollama_base,
+        provider=provider,
+        allow_trusted_private=ollama_base in trusted_set,
+    )
+    headers = _discovery_headers(api_key)
+    with DiscoveryNetworkAdapter.client(addresses, settings.model_discovery_request_timeout_seconds) as client:
+        try:
+            payload = _read_limited_json(
+                client,
+                "GET",
+                f"{canonical}/api/tags",
+                headers=headers,
+                json_body=None,
+                max_bytes=settings.model_discovery_max_response_bytes,
+                deadline=deadline,
+                secret=api_key,
+            )
+        except PermissionError as exc:
+            return _discovery_failure(str(exc), elapsed, api_key, reason="auth_failed")
+        except TimeoutError:
+            return _discovery_failure("发现请求超时", elapsed, api_key, reason="timeout")
+        except (DiscoveryNetworkError, ValueError) as exc:
+            return _discovery_failure(f"Ollama 发现失败：{exc}", elapsed, api_key, reason="network")
+        raw = payload.get("models") if isinstance(payload, dict) else None
+        raw_list = raw if isinstance(raw, list) else []
+        if not raw_list:
+            return _discovery_failure("Ollama 未返回可用模型", elapsed, api_key, reason="empty")
+        max_models = settings.model_discovery_max_models
+        truncated = len(raw_list) > max_models
+        entries: list[dict] = []
+        invalid = 0
+        for item in raw_list[:max_models]:
+            if not isinstance(item, dict):
+                invalid += 1
+                continue
+            record, _reason = _model_record(
+                item,
+                default_owned_by="ollama",
+                source="ollama_metadata",
+                max_metadata_bytes=settings.model_discovery_max_metadata_bytes,
+            )
+            if record is None:
+                invalid += 1
+                continue
+            entries.append(record)
+        if not entries:
+            return _discovery_failure("Ollama 未返回有效模型", elapsed, api_key, reason="invalid")
+        models: list[dict] = []
+        failed_shows = 0
+        timeouts = 0
+        max_workers = settings.model_discovery_max_concurrency
+        pool = ThreadPoolExecutor(max_workers=max_workers)
+        try:
+            def finish(record: dict, future) -> None:
+                nonlocal failed_shows, timeouts
+                show = None
+                if future is None:
+                    if time.monotonic() >= deadline:
+                        timeouts += 1
+                else:
+                    remaining = max(0.0, deadline - time.monotonic())
+                    done, _pending = wait([future], timeout=remaining + 0.05)
+                    if done:
+                        try:
+                            show = future.result()
+                        except (OSError, ValueError, TimeoutError, httpx.HTTPError):
+                            show = None
+                    else:
+                        future.cancel()
+                        timeouts += 1
+                if show is None:
+                    failed_shows += 1
+                    models.append(
+                        {
+                            **record,
+                            "context_length_status": "UNKNOWN",
+                            "max_output_tokens_status": "UNKNOWN",
+                        }
+                    )
+                    return
+                merged = {**record, **{k: v for k, v in show.items() if k not in {"modelfile", "template"}}}
+                context_length, context_status = _extract_context_length(merged)
+                max_output, output_status = _extract_max_output(merged)
+                metadata = _bounded_metadata(
+                    {**(record.get("metadata") or {}), **(show or {})},
+                    settings.model_discovery_max_metadata_bytes,
+                )
+                models.append(
+                    {
+                        **record,
+                        "context_length": context_length,
+                        "max_output_tokens": max_output,
+                        "context_length_status": context_status,
+                        "max_output_tokens_status": output_status,
+                        "metadata": metadata,
+                        "metadata_source": (
+                            "ollama_show"
+                            if (context_status != "UNKNOWN" or metadata.get("capabilities"))
+                            else "ollama_metadata"
+                        ),
+                        "confidence": (
+                            "reported"
+                            if (context_status == "REPORTED" or output_status == "REPORTED")
+                            else "unknown"
+                        ),
+                    }
+                )
+
+            pending: list[tuple[dict, object]] = []
+            for record in entries:
+                if time.monotonic() >= deadline:
+                    failed_shows += 1
+                    timeouts += 1
+                    models.append(
+                        {
+                            **record,
+                            "context_length_status": "UNKNOWN",
+                            "max_output_tokens_status": "UNKNOWN",
+                        }
+                    )
+                    continue
+                future = pool.submit(
+                    _bounded_ollama_show,
+                    client,
+                    canonical,
+                    record["id"],
+                    headers,
+                    deadline,
+                    api_key,
+                )
+                pending.append((record, future))
+                if len(pending) >= max_workers:
+                    done_record, done_future = pending.pop(0)
+                    finish(done_record, done_future)
+            for record, future in pending:
+                finish(record, future)
+        finally:
+            # Never leave timed-out probes running in background threads.
+            pool.shutdown(wait=True, cancel_futures=True)
+        partial = failed_shows > 0 or truncated or invalid > 0
+        status = "PARTIAL" if partial else "OK"
+        message_parts = [f"已从 Ollama 获取 {len(models)} 个模型"]
+        if partial:
+            message_parts.append(
+                f"其中 {failed_shows} 个模型详情未获取（{'超时' if timeouts else '部分失败'}）"
+            )
+        if truncated:
+            message_parts.append(f"模型数量超过上限 {max_models}，仅返回前 {max_models} 个")
+        if invalid:
+            message_parts.append(f"已忽略 {invalid} 条无效模型记录")
+        return {
+            "ok": True,
+            "status": status,
+            "message": "；".join(message_parts),
+            "models": models,
+            "latency_ms": elapsed(),
+            "failed_model_count": failed_shows,
+            "truncated": truncated,
+        }
 
 
 def discover_models(
@@ -428,102 +1012,82 @@ def discover_models(
 ) -> dict:
     """Read model IDs and metadata from an admin-configured endpoint.
 
-    The returned payload never contains the API key. Context length and output
-    limits are only reported when the endpoint itself exposes them; we do not
-    guess values from model names.
+    The returned payload never contains the API key. Outbound discovery goes
+    through the unified authorization service, validates all DNS answers and
+    connects only to pinned addresses (no redirects, no API key leaks).
     """
     del kind  # Reserved for provider-specific discovery policy; listing is shared.
     started = time.monotonic()
+    deadline = started + settings.model_discovery_budget_seconds
 
     def elapsed() -> int:
         return int((time.monotonic() - started) * 1000)
 
     base = api_base(base_url)
     if not base:
-        return _discovery_failure("未填写 Base URL", elapsed, api_key)
+        return _discovery_failure("未填写 Base URL", elapsed, api_key, reason="invalid_url")
+
+    allowed, reason = authorize_model_discovery_request(
+        provider,
+        base_url,
+        settings_obj=settings,
+    )
+    if not allowed:
+        return _discovery_failure(f"未授权模型发现：{reason}", elapsed, api_key, reason="unauthorized")
+
+    canonical, _error = canonical_parse_llm_endpoint(base)
+    if canonical is None:
+        return _discovery_failure("Base URL 格式不正确，请填写 http(s) 根地址", elapsed, api_key, reason="invalid_url")
+
+    if provider == "ollama":
+        try:
+            return _discover_ollama(
+                base_url,
+                provider=provider,
+                api_key=api_key,
+                started=started,
+                deadline=deadline,
+            )
+        except DiscoveryNetworkError as exc:
+            return _discovery_failure(f"Ollama 发现失败：{exc}", elapsed, api_key, reason="ssrf_blocked")
+
+    trusted_set = _canonical_endpoint_values(settings.model_discovery_trusted_private_endpoints)
+    allow_trusted_private = canonical in trusted_set
     try:
-        parsed = urlsplit(base)
-        if (
-            parsed.scheme not in {"http", "https"}
-            or not parsed.hostname
-            or parsed.username is not None
-            or parsed.password is not None
-            or parsed.query
-            or parsed.fragment
-        ):
-            return _discovery_failure("Base URL 格式不正确，请填写 http(s) 根地址", elapsed, api_key)
-    except ValueError:
-        return _discovery_failure("Base URL 格式不正确", elapsed, api_key)
+        canonical, addresses = _validated_discovery_url(
+            canonical,
+            provider=provider,
+            allow_trusted_private=allow_trusted_private,
+        )
+    except DiscoveryNetworkError as exc:
+        return _discovery_failure(f"端点地址被安全检查拒绝：{exc}", elapsed, api_key, reason="ssrf_blocked")
+
+    if urlsplit(canonical).scheme == "http" and (
+        not any(_classify_ip(ipaddress.ip_address(a)) == "loopback" for a in addresses)
+        and not allow_trusted_private
+    ):
+        return _discovery_failure("非本地/非可信部署模型服务仅允许 HTTPS", elapsed, api_key, reason="insecure_scheme")
 
     headers = _discovery_headers(api_key)
-    if provider == "ollama":
-        # Ollama's native API lives at the server root even when users keep the
-        # OpenAI-compatible /v1 suffix in the Base URL field.
-        ollama_base = base.removesuffix("/v1")
+    with DiscoveryNetworkAdapter.client(addresses, settings.model_discovery_request_timeout_seconds) as client:
         try:
-            response = httpx.get(
-                f"{ollama_base}/api/tags", headers=headers, timeout=_DISCOVERY_TIMEOUT
+            payload = _read_limited_json(
+                client,
+                "GET",
+                f"{canonical}/models",
+                headers=headers,
+                json_body=None,
+                max_bytes=settings.model_discovery_max_response_bytes,
+                deadline=deadline,
+                secret=api_key,
             )
-        except httpx.HTTPError as exc:
-            return _discovery_failure(f"Ollama 连接失败：{exc}", elapsed, api_key)
-        if response.status_code in {401, 403}:
-            return _discovery_failure(f"鉴权失败（HTTP {response.status_code}）", elapsed, api_key)
-        if response.status_code >= 400:
-            return _discovery_failure(f"Ollama 返回 HTTP {response.status_code}", elapsed, api_key)
-        try:
-            payload = response.json()
-        except ValueError:
-            return _discovery_failure("Ollama /api/tags 返回不是有效 JSON", elapsed, api_key)
-        raw = payload.get("models") if isinstance(payload, dict) else None
-        raw_list = raw if isinstance(raw, list) else []
-        models: list[dict] = []
-        for item in raw_list[:100]:
-            if not isinstance(item, dict):
-                continue
-            model_id = str(
-                item.get("name") or item.get("model") or item.get("id") or ""
-            ).strip()
-            if not model_id:
-                continue
-            show = _ollama_show(ollama_base, model_id, headers)
-            merged = {**item, **{k: v for k, v in show.items() if k != "modelfile"}}
-            display_name = str(
-                item.get("display_name")
-                or item.get("name")
-                or show.get("name")
-                or model_id
-            ).strip()
-            models.append(
-                {
-                    "id": model_id,
-                    "name": display_name or model_id,
-                    "context_length": _extract_context_length(merged),
-                    "max_output_tokens": _extract_max_output(merged),
-                    "owned_by": str(item.get("owned_by") or "ollama"),
-                    "metadata": _discovery_metadata(merged),
-                }
-            )
-        if not models:
-            return _discovery_failure("Ollama 未返回可用模型", elapsed, api_key)
-        return {
-            "ok": True,
-            "message": f"已从 Ollama 获取 {len(models)} 个模型",
-            "models": models,
-            "latency_ms": elapsed(),
-        }
+        except PermissionError as exc:
+            return _discovery_failure(str(exc), elapsed, api_key, reason="auth_failed")
+        except TimeoutError:
+            return _discovery_failure("发现请求超时", elapsed, api_key, reason="timeout")
+        except (DiscoveryNetworkError, ValueError) as exc:
+            return _discovery_failure(f"获取模型列表失败：{exc}", elapsed, api_key, reason="network")
 
-    try:
-        response = httpx.get(f"{base}/models", headers=headers, timeout=_DISCOVERY_TIMEOUT)
-    except httpx.HTTPError as exc:
-        return _discovery_failure(f"连接失败：{exc}", elapsed, api_key)
-    if response.status_code in {401, 403}:
-        return _discovery_failure(f"鉴权失败（HTTP {response.status_code}）", elapsed, api_key)
-    if response.status_code >= 400:
-        return _discovery_failure(f"获取模型列表失败（HTTP {response.status_code}）", elapsed, api_key)
-    try:
-        payload = response.json()
-    except ValueError:
-        return _discovery_failure("模型列表响应不是有效 JSON", elapsed, api_key)
     if isinstance(payload, list):
         raw = payload
     elif isinstance(payload, dict):
@@ -534,42 +1098,45 @@ def discover_models(
         raw = []
     if not isinstance(raw, list):
         raw = []
-    models = []
-    for item in raw[:200]:
+    max_models = settings.model_discovery_max_models
+    truncated = len(raw) > max_models
+    models: list[dict] = []
+    invalid = 0
+    for item in raw[:max_models]:
         if isinstance(item, str):
-            model_id = item.strip()
-            record: dict = {"id": model_id, "name": model_id}
+            record, reason = _model_record(
+                {"id": item},
+                source="endpoint_metadata",
+                max_metadata_bytes=settings.model_discovery_max_metadata_bytes,
+            )
         elif isinstance(item, dict):
-            record = item
-            model_id = str(
-                item.get("id") or item.get("model") or item.get("name") or ""
-            ).strip()
+            record, reason = _model_record(
+                item,
+                source="endpoint_metadata",
+                max_metadata_bytes=settings.model_discovery_max_metadata_bytes,
+            )
         else:
+            invalid += 1
             continue
-        if not model_id:
+        if record is None:
+            invalid += 1
             continue
-        display_name = str(
-            record.get("name")
-            or record.get("display_name")
-            or model_id
-        ).strip()
-        models.append(
-            {
-                "id": model_id,
-                "name": display_name or model_id,
-                "context_length": _extract_context_length(record),
-                "max_output_tokens": _extract_max_output(record),
-                "owned_by": str(record.get("owned_by") or ""),
-                "metadata": _discovery_metadata(record),
-            }
-        )
+        models.append(record)
     if not models:
-        return _discovery_failure("端点未返回可用模型", elapsed, api_key)
+        return _discovery_failure("端点未返回可用模型", elapsed, api_key, reason="empty")
+    status = "PARTIAL" if invalid or truncated else "OK"
+    parts = [f"已获取 {len(models)} 个模型"]
+    if truncated:
+        parts.append(f"模型数量超过上限 {max_models}，仅返回前 {max_models} 个")
+    if invalid:
+        parts.append(f"已忽略 {invalid} 条无效模型记录")
     return {
         "ok": True,
-        "message": f"已获取 {len(models)} 个模型",
+        "status": status,
+        "message": "；".join(parts),
         "models": models,
         "latency_ms": elapsed(),
+        "truncated": truncated,
     }
 
 def _test_chat(config: ModelConfig, headers: dict, base: str, elapsed) -> tuple[bool, str, int]:

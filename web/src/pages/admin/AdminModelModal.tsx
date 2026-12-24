@@ -49,6 +49,9 @@ export function AdminModelModal({
   const [selectedDiscovered, setSelectedDiscovered] = useState('')
   const [discoverMessage, setDiscoverMessage] = useState('')
   const [discoverOk, setDiscoverOk] = useState(false)
+  const [maxTokensAutoFilled, setMaxTokensAutoFilled] = useState(false)
+  const [maxTokensTouched, setMaxTokensTouched] = useState(false)
+  const [contextAutoFilled, setContextAutoFilled] = useState(false)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [touched, setTouched] = useState(false)
@@ -61,6 +64,9 @@ export function AdminModelModal({
     setSelectedDiscovered('')
     setDiscoverMessage('')
     setDiscoverOk(false)
+    setMaxTokensAutoFilled(false)
+    setMaxTokensTouched(false)
+    setContextAutoFilled(false)
     setError(null)
     setTouched(false)
     if (mode === 'edit' && model) {
@@ -114,10 +120,38 @@ export function AdminModelModal({
     setSelectedDiscovered(item.id)
     setModelId(item.id)
     if (!name.trim()) setName(item.name || item.id)
-    setContextLength(item.context_length ? String(Math.round(item.context_length)) : '')
-    if (item.max_output_tokens) {
-      setMaxTokens(Math.min(200000, Math.max(1, Math.round(item.max_output_tokens))))
+    const contextReported = item.context_length_status === 'REPORTED'
+    const contextValue = contextReported ? Number(item.context_length) : NaN
+    if (Number.isFinite(contextValue) && contextValue > 0) {
+      setContextLength(String(Math.round(contextValue)))
+      setContextAutoFilled(true)
+    } else if (contextAutoFilled) {
+      // Only clear a previously auto-filled suggestion; keep human-entered values.
+      setContextLength('')
+      setContextAutoFilled(false)
     }
+    const outputReported = item.max_output_tokens_status === 'REPORTED'
+    const outputValue = outputReported ? Number(item.max_output_tokens) : NaN
+    const hasManualMaxTokens = maxTokensTouched || (mode === 'edit' && !maxTokensAutoFilled)
+    if (Number.isFinite(outputValue) && outputValue > 0 && !hasManualMaxTokens) {
+      setMaxTokens(Math.min(200000, Math.max(1, Math.round(outputValue))))
+      setMaxTokensAutoFilled(true)
+    }
+  }
+
+  const describeValue = (item: DiscoveredModel, field: 'context' | 'output') => {
+    const value = field === 'context' ? item.context_length : item.max_output_tokens
+    const status = field === 'context' ? item.context_length_status : item.max_output_tokens_status
+    if (status === 'AMBIGUOUS') return '端点返回冲突值，需人工确认'
+    if (value && status === 'REPORTED') return `${value} tokens`
+    return '未获取到，需人工填写'
+  }
+
+  const sourceLabel = (item: DiscoveredModel) => {
+    if (item.metadata_source === 'ollama_show') return '本地模型元数据'
+    if (item.metadata_source === 'ollama_metadata') return '本地模型列表'
+    if (item.metadata_source === 'endpoint_metadata') return '端点报告值'
+    return '未获取到来源'
   }
 
   const runDiscover = async () => {
@@ -433,7 +467,9 @@ export function AdminModelModal({
                   {discovered.map((item) => (
                     <option key={item.id} value={item.id}>
                       {item.name || item.id} · {item.id}
-                      {item.context_length ? ` · 上下文 ${item.context_length} tokens` : ''}
+                      {item.context_length_status === 'REPORTED' && item.context_length
+                        ? ` · 上下文 ${item.context_length} tokens`
+                        : ''}
                     </option>
                   ))}
                 </select>
@@ -441,14 +477,14 @@ export function AdminModelModal({
                   <p className="field-hint">
                     模型 ID：{selectedDiscoveredModel.id} · 模型名称：
                     {selectedDiscoveredModel.name || selectedDiscoveredModel.id} · 上下文长度：
-                    {selectedDiscoveredModel.context_length
-                      ? `${selectedDiscoveredModel.context_length} tokens`
-                      : '端点未提供'}
-                    {selectedDiscoveredModel.max_output_tokens
-                      ? ` · 最大输出：${selectedDiscoveredModel.max_output_tokens} tokens`
-                      : ''}
+                    {describeValue(selectedDiscoveredModel, 'context')} · 最大输出：
+                    {describeValue(selectedDiscoveredModel, 'output')} · 来源：
+                    {sourceLabel(selectedDiscoveredModel)}
                   </p>
                 )}
+                <p className="field-hint">
+                  发现结果仅为配置建议，来源为端点元数据，不代表模型推理能力已经过验证。
+                </p>
               </>
             )}
           </div>
@@ -462,7 +498,10 @@ export function AdminModelModal({
               min={1}
               step={1}
               value={contextLength}
-              onChange={(event) => setContextLength(event.target.value)}
+              onChange={(event) => {
+                setContextLength(event.target.value)
+                setContextAutoFilled(false)
+              }}
               placeholder="可自动获取"
               disabled={saving}
             />
@@ -494,7 +533,13 @@ export function AdminModelModal({
               max={200000}
               step={1}
               value={maxTokens}
-              onChange={(event) => setMaxTokens(Number(event.target.value))}
+              onChange={(event) => {
+                setMaxTokens(Number(event.target.value))
+                setMaxTokensAutoFilled(false)
+                setMaxTokensTouched(true)
+    setMaxTokensTouched(false)
+    setContextAutoFilled(false)
+              }}
               disabled={saving}
             />
           </div>

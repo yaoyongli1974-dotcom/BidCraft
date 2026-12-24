@@ -223,6 +223,9 @@ def discover_model_parameters(
         kind=payload.kind,
         api_key=api_key,
     )
+    canonical, _canonical_error = model_config.canonical_parse_llm_endpoint(
+        model_config.api_base(base_url)
+    )
     with session_scope() as db:
         _admin_audit(
             db,
@@ -231,12 +234,23 @@ def discover_model_parameters(
                 "provider": payload.provider,
                 "kind": payload.kind,
                 "config_id": config_id,
+                "endpoint": _mask_discovery_endpoint(canonical or base_url),
                 "ok": result.get("ok"),
+                "status": result.get("status"),
+                "reason": result.get("reason"),
                 "model_count": len(result.get("models", [])),
                 "latency_ms": result.get("latency_ms", 0),
             },
         )
     return result
+
+
+def _mask_discovery_endpoint(value: str) -> str:
+    """Audit stores only scheme/host/port/path, never userinfo/query/secret."""
+
+    text = str(value or "").strip()
+    canonical, _error = model_config.canonical_parse_llm_endpoint(text)
+    return (canonical or text)[:300]
 
 
 @router.patch("/admin/models/{model_id}")

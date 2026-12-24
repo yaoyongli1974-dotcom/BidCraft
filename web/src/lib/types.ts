@@ -113,13 +113,19 @@ export interface ModelDiscoverInput {
   config_id?: string
 }
 
+export type DiscoveryValueStatus = 'REPORTED' | 'AMBIGUOUS' | 'UNKNOWN' | string
+
 export interface DiscoveredModel {
   id: string
   name: string
   context_length?: number | null
   max_output_tokens?: number | null
+  context_length_status?: DiscoveryValueStatus
+  max_output_tokens_status?: DiscoveryValueStatus
   owned_by?: string
   metadata?: Record<string, unknown>
+  metadata_source?: string
+  confidence?: string
 }
 
 export interface ModelDiscoverResult {
@@ -127,6 +133,10 @@ export interface ModelDiscoverResult {
   message: string
   models: DiscoveredModel[]
   latency_ms?: number
+  status?: 'OK' | 'PARTIAL' | 'FAILED' | string
+  reason?: string
+  failed_model_count?: number
+  truncated?: boolean
 }
 
 export type KbKind = 'local' | 'api'

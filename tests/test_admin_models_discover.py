@@ -10,6 +10,39 @@ import pytest
 pytest.importorskip("fastapi")
 
 
+def _authorize_discovery(monkeypatch, *endpoints: str) -> None:
+    from bidcraft.config import settings
+
+    monkeypatch.setattr(settings, "offline", False)
+    monkeypatch.setattr(settings, "model_discovery_allow_external", True)
+    monkeypatch.setattr(settings, "model_discovery_allowed_providers", "openai,ollama")
+    monkeypatch.setattr(
+        settings,
+        "model_discovery_allowed_endpoints",
+        ",".join(endpoints or ("https://api.example.com/v1",)),
+    )
+
+
+def _mock_discovery(monkeypatch, handler):
+    """Route discovery through a pinned mock client without touching real DNS/HTTP."""
+    from bidcraft import model_config as model_config_module
+
+    class _Adapter:
+        resolve = staticmethod(
+            lambda host, port: [(10, 1, 6, "", ("127.0.0.1", port))]
+        )
+
+        @staticmethod
+        def client(addresses, request_timeout):
+            return httpx.Client(
+                transport=httpx.MockTransport(handler),
+                follow_redirects=False,
+                timeout=request_timeout,
+            )
+
+    monkeypatch.setattr(model_config_module, "DiscoveryNetworkAdapter", _Adapter)
+
+
 def _client():
     from fastapi.testclient import TestClient
 
@@ -24,13 +57,12 @@ def _client():
 
 
 def test_discover_openai_compatible_models_returns_metadata_without_key(db, monkeypatch):
-    from bidcraft import model_config as model_config_module
 
     seen: dict = {}
 
-    def fake_get(url, **kwargs):
-        seen["url"] = url
-        seen["headers"] = kwargs.get("headers") or {}
+    def handler(request: httpx.Request):
+        seen["url"] = str(request.url)
+        seen["headers"] = dict(request.headers)
         return httpx.Response(
             200,
             json={
@@ -54,7 +86,8 @@ def test_discover_openai_compatible_models_returns_metadata_without_key(db, monk
             },
         )
 
-    monkeypatch.setattr(model_config_module.httpx, "get", fake_get)
+    _authorize_discovery(monkeypatch)
+    _mock_discovery(monkeypatch, handler)
     client = _client()
     secret = "sk-discover-super-secret"
     response = client.post(
@@ -70,45 +103,45 @@ def test_discover_openai_compatible_models_returns_metadata_without_key(db, monk
     payload = response.json()
     assert payload["ok"] is True
     assert seen["url"] == "https://api.example.com/v1/models"
-    assert seen["headers"]["Authorization"] == f"Bearer {secret}"
+    assert seen["headers"]["authorization"] == f"Bearer {secret}"
     assert secret not in response.text
-    assert payload["models"][0] == {
-        "id": "acme-chat",
-        "name": "Acme Chat",
-        "context_length": 128000,
-        "max_output_tokens": 8192,
-        "owned_by": "acme",
-        "metadata": {"owned_by": "acme"},
-    }
+    first = payload["models"][0]
+    assert first["id"] == "acme-chat"
+    assert first["name"] == "Acme Chat"
+    assert first["context_length"] == 128000
+    assert first["max_output_tokens"] == 8192
+    assert first["owned_by"] == "acme"
+    assert first["metadata_source"] == "endpoint_metadata"
+    assert first["context_length_status"] == "REPORTED"
+    assert first["metadata"]["owned_by"] == "acme"
     assert payload["models"][1]["context_length"] == 32000
     assert payload["models"][1]["max_output_tokens"] == 4096
 
 
 def test_discover_ollama_probes_show_for_context_length(db, monkeypatch):
-    from bidcraft import model_config as model_config_module
 
     seen_posts: list[dict] = []
 
-    def fake_get(url, **kwargs):
-        return httpx.Response(
-            200,
-            json={
-                "models": [
-                    {
-                        "name": "qwen3:32b",
-                        "display_name": "Qwen 3 32B",
-                        "details": {
-                            "family": "qwen3",
-                            "parameter_size": "32B",
-                            "quantization_level": "Q4_K_M",
-                        },
-                    }
-                ]
-            },
-        )
-
-    def fake_post(url, **kwargs):
-        seen_posts.append({"url": url, "json": kwargs.get("json")})
+    def handler(request: httpx.Request):
+        url = str(request.url)
+        if request.method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {
+                            "name": "qwen3:32b",
+                            "display_name": "Qwen 3 32B",
+                            "details": {
+                                "family": "qwen3",
+                                "parameter_size": "32B",
+                                "quantization_level": "Q4_K_M",
+                            },
+                        }
+                    ]
+                },
+            )
+        seen_posts.append({"url": url, "json": json.loads(request.content)})
         if url.endswith("/api/show"):
             return httpx.Response(
                 200,
@@ -119,8 +152,8 @@ def test_discover_ollama_probes_show_for_context_length(db, monkeypatch):
             )
         raise AssertionError(f"unexpected POST {url}")
 
-    monkeypatch.setattr(model_config_module.httpx, "get", fake_get)
-    monkeypatch.setattr(model_config_module.httpx, "post", fake_post)
+    _authorize_discovery(monkeypatch, "http://127.0.0.1:11434/v1")
+    _mock_discovery(monkeypatch, handler)
     client = _client()
     response = client.post(
         "/admin/models/discover",
@@ -138,20 +171,19 @@ def test_discover_ollama_probes_show_for_context_length(db, monkeypatch):
     assert payload["models"][0]["context_length"] == 131072
     assert payload["models"][0]["metadata"]["family"] == "qwen3"
     assert payload["models"][0]["metadata"]["capabilities"] == ["completion", "tools"]
+    assert payload["models"][0]["context_length_status"] == "REPORTED"
+    assert payload["models"][0]["max_output_tokens_status"] == "UNKNOWN"
     assert seen_posts == [
         {"url": "http://127.0.0.1:11434/api/show", "json": {"name": "qwen3:32b"}}
     ]
 
 
 def test_discover_can_reuse_saved_key_only_for_same_endpoint(db, monkeypatch):
-    from bidcraft import model_config as model_config_module
-
-    anon = httpx.get
 
     captured: list[dict] = []
 
-    def fake_get(url, **kwargs):
-        captured.append({"url": url, "headers": kwargs.get("headers") or {}})
+    def handler(request: httpx.Request):
+        captured.append({"url": str(request.url), "headers": dict(request.headers)})
         return httpx.Response(200, json={"data": [{"id": "saved-model"}]})
 
     client = _client()
@@ -170,7 +202,8 @@ def test_discover_can_reuse_saved_key_only_for_same_endpoint(db, monkeypatch):
     assert created.status_code == 201, created.text
     config_id = created.json()["id"]
 
-    monkeypatch.setattr(model_config_module.httpx, "get", fake_get)
+    _authorize_discovery(monkeypatch, "https://saved.example.com/v1")
+    _mock_discovery(monkeypatch, handler)
     ok = client.post(
         "/admin/models/discover",
         json={
@@ -182,11 +215,10 @@ def test_discover_can_reuse_saved_key_only_for_same_endpoint(db, monkeypatch):
     )
     assert ok.status_code == 200, ok.text
     assert ok.json()["ok"] is True
-    assert captured[0]["headers"]["Authorization"] == f"Bearer {secret}"
+    assert captured[0]["headers"]["authorization"] == f"Bearer {secret}"
     assert secret not in ok.text
 
     # A changed endpoint must not receive the previously saved credential.
-    monkeypatch.setattr(model_config_module.httpx, "get", anon)
     changed = client.post(
         "/admin/models/discover",
         json={
@@ -217,14 +249,13 @@ def test_discover_can_reuse_saved_key_only_for_same_endpoint(db, monkeypatch):
 
 
 def test_discover_auth_failure_and_empty_result_are_explicit(db, monkeypatch):
-    from bidcraft import model_config as model_config_module
 
     client = _client()
     secret = "sk-auth-failure-secret"
-    monkeypatch.setattr(
-        model_config_module.httpx,
-        "get",
-        lambda *args, **kwargs: httpx.Response(401, json={"error": "bad key"}),
+    _authorize_discovery(monkeypatch)
+    _mock_discovery(
+        monkeypatch,
+        lambda request: httpx.Response(401, json={"error": "bad key"}),
     )
     denied = client.post(
         "/admin/models/discover",
@@ -240,10 +271,9 @@ def test_discover_auth_failure_and_empty_result_are_explicit(db, monkeypatch):
     assert "鉴权失败（HTTP 401）" in denied.json()["message"]
     assert secret not in denied.text
 
-    monkeypatch.setattr(
-        model_config_module.httpx,
-        "get",
-        lambda *args, **kwargs: httpx.Response(200, json={"data": []}),
+    _mock_discovery(
+        monkeypatch,
+        lambda request: httpx.Response(200, json={"data": []}),
     )
     empty = client.post(
         "/admin/models/discover",
@@ -280,16 +310,15 @@ def test_discover_requires_admin_and_valid_base_url(db, monkeypatch):
     )
     assert login.status_code == 200
 
-    from bidcraft import model_config as model_config_module
-
     called = False
 
-    def fake_get(*args, **kwargs):
+    def handler(request):
         nonlocal called
         called = True
         return httpx.Response(200, json={"data": [{"id": "should-not-run"}]})
 
-    monkeypatch.setattr(model_config_module.httpx, "get", fake_get)
+    _authorize_discovery(monkeypatch, "https://x/v1")
+    _mock_discovery(monkeypatch, handler)
     assert viewer.post("/admin/models/discover", json={"base_url": "https://x/v1"}).status_code == 403
 
     assert (
