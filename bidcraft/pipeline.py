@@ -385,6 +385,69 @@ def resolve_parse_endpoint(db: Session | None):
     return model_config.resolve_chat_endpoint(db)
 
 
+
+def _attach_rule_evidence(extracted, documents: list[dict]) -> None:
+    """给规则抽取结果补充来源文件证据，确保多源文件下每条事实可追溯。"""
+
+    if not documents:
+        return
+
+    def _find_doc(quote: str) -> dict | None:
+        key = llm_extract._match_key(quote)
+        if not key:
+            return None
+        for doc in documents:
+            if key in llm_extract._match_key(str(doc.get("text") or "")):
+                return doc
+        return None
+
+    def _evidence_for(doc: dict | None, field_path: str, value: str, quote: str, page: int = 0) -> dict:
+        if doc is None or not quote:
+            return {}
+        pages = list(doc.get("pages") or [doc.get("text") or ""])
+        compacted_pages = llm_extract._prepare_pages(pages)
+        page_number = int(page or llm_extract._page_for_quote(compacted_pages, quote) or 1)
+        doc_id = str(doc.get("source_document_id") or "")
+        return {
+            "source_document_id": doc_id,
+            "source_file_hash": str(doc.get("source_file_hash") or ""),
+            "source_filename": str(doc.get("source_filename") or ""),
+            "source_chunk_id": f"{doc_id}:rule-chunk-1",
+            "page_number": page_number,
+            "source_quote": quote[:300],
+            "field_path": field_path,
+            "extracted_value": str(value or "")[:500],
+            "evidence_status": "accepted",
+            "validation_reason": "规则抽取引文经来源文件核对",
+            "model_name": "",
+            "prompt_version": "rules_v1",
+        }
+
+    for key, hit in extracted.fields.items():
+        if getattr(hit, "evidence", None):
+            continue
+        quote = str(hit.quote or hit.value or "")
+        doc = _find_doc(quote)
+        ev = _evidence_for(doc, key, hit.value, quote, int(getattr(hit, "page", 0) or 0))
+        if ev:
+            hit.evidence = ev
+    buckets = (
+        ("requirements", "text", lambda item: item.text),
+        ("risks", "text", lambda item: item.text),
+        ("scoring", "name", lambda item: item.name),
+        ("parameters", "name", lambda item: item.name),
+        ("materials", "name", lambda item: item.name),
+    )
+    for bucket, _label, value_fn in buckets:
+        for index, item in enumerate(getattr(extracted, bucket)):
+            if getattr(item, "evidence", None):
+                continue
+            quote = str(getattr(item, "source_quote", "") or value_fn(item) or "")
+            doc = _find_doc(quote)
+            ev = _evidence_for(doc, f"{bucket}[{index}]", value_fn(item), quote)
+            if ev:
+                item.evidence = ev
+
 def parse_documents(
     package_name: str,
     sources: list[dict[str, str]],
@@ -488,6 +551,7 @@ def parse_documents(
         warnings.append(warning)
         notes.append(warning)
     extracted = extract(raw_text, package, pages=pages, tables=tables)
+    _attach_rule_evidence(extracted, documents)
     policy = normalize_parse_policy(parse_policy if parse_policy is not None else _PARSE_POLICY.get())
     active_endpoint = endpoint if endpoint is not None else _PARSE_ENDPOINT.get()
     if active_endpoint is None and settings.model_configured:
