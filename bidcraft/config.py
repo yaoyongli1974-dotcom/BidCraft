@@ -343,7 +343,7 @@ class Settings:
         match = re.match(r"^https?://([^/:\s]+)", base_url)
         if match:
             host = match.group(1)
-        local_hosts = {"localhost", "127.0.0.1", "::1", "0.0.0.0"}
+        local_hosts = {"localhost", "127.0.0.1", "::1"}
         local = (
             provider in {"ollama", "local", "self_hosted"}
             or (host in local_hosts)
