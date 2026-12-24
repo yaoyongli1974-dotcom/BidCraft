@@ -39,7 +39,17 @@ uv lock --check
 # OK
 ```
 
-完整 Python 回归、PostgreSQL、PG 兼容矩阵与 CI 结果以最终 HEAD 的 GitHub Actions Run 为准，见 `PR31_MODEL_DISCOVERY_SECURITY_FINAL_REPORT.md` 与 PR #31 Checks。
+完整 Python 回归、PostgreSQL、PG 兼容矩阵与 CI 结果（实现提交 `4b1305e7f9d2ffc6426f5b83c88bc2f3e0e5c226`）：
+
+- GitHub Actions Run：`51641700286`（push）/ `51641706838`（PR）
+- Python pytest + regression：4493 用例，3402 通过，1091 跳过，0 失败/0 错误
+- PostgreSQL 真实集成：1097 用例全部通过
+- pg-compat：16→16、17→17、17→16、16→17 全部通过
+- Web：lint + test + build 通过
+- Docker、DOCX（28 通过）、Bandit SAST、Secret scanning、Reliability（scheduler/sqlite lease/outbox/migration/API/archive/postgres）、Long-running smoke 全部通过
+- `security (dependency audit)`：failure（已知 Pillow 13.0.0 / CVE-2026-137940，未 ignore/allowlist）
+- `report (CI_REPORT.md)`：随 dependency audit 级联 failure
+- release evidence validation / release decision：PR 按设计 skipped
 
 ## 前端测试
 

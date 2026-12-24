@@ -80,8 +80,11 @@
 
 ## 最终提交与 CI 归档
 
-- 最终 HEAD：待提交
-- 新增提交 SHA：待提交
-- CI Run ID：待推送后记录
-- CI 对应 SHA：待推送后记录
-- CI 结论：待推送后记录（Pillow 依赖审计预期仍失败，其他代码/安全测试以实际 CI 为准）
+- 实现提交 SHA：`4b1305e7f9d2ffc6426f5b83c88bc2f3e0e5c226`
+- 实现提交分支 HEAD：`4b1305e7f9d2ffc6426f5b83c88bc2f3e0e5c226`
+- 文档提交：仅补充 CI 与测试证据，不改变代码或运行行为（最终分支 HEAD 见 PR #31 headRefOid）。
+- Push CI Run ID：`51641700286`
+- PR CI Run ID：`51641706838`
+- CI 对应 HEAD：`4b1305e7f9d2ffc6426f5b83c88bc2f3e0e5c226`
+- CI 结论：`failure`，唯一实质失败为已知 `security (dependency audit)`（Pillow 13.0.0 / CVE-2026-137940）；`report (CI_REPORT.md)` 随依赖审计级联失败；`release evidence validation`/`release decision` 在 PR 按设计 skipped。其余全部成功：python lint、python pytest + regression（4493 用例 / 3402 通过 / 1091 跳过 / 0 失败错误）、PostgreSQL（1097 通过）、四条 pg-compat、web、docker、docx（28 通过）、bandit、secret scanning、reliability 全部子套件与 long-running smoke。
+- PR #31 状态：OPEN，目标分支 `security/v0355-llm-production-reliability`，未合并；未创建 Tag/Release，未部署，未执行生产迁移。
