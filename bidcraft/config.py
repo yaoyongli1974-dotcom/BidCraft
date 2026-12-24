@@ -296,6 +296,18 @@ class Settings:
     #: 实质性条款判定是否启用 LLM 语义匹配；默认关闭，完全走本地规则。
     #: 关闭/模型不可用时自动回退 RuleSemanticMatcher，数字与等级仍由约束层裁决。
     verdict_llm: bool = field(default_factory=lambda: _bool("BIDCRAFT_VERDICT_LLM"))
+    #: 招标文件解析是否启用大模型抽取；默认开启。未配置模型或调用失败时回退规则
+    #: 抽取并在解析提示中明确告知，绝不让解析失败。离线模式下不发外呼。
+    parse_llm: bool = field(default_factory=lambda: _bool("BIDCRAFT_PARSE_LLM", True))
+    parse_llm_chunk_chars: int = field(
+        default_factory=lambda: int(os.getenv("BIDCRAFT_PARSE_LLM_CHUNK_CHARS", "12000"))
+    )
+    parse_llm_max_chunks: int = field(
+        default_factory=lambda: int(os.getenv("BIDCRAFT_PARSE_LLM_MAX_CHUNKS", "12"))
+    )
+    parse_llm_max_tokens: int = field(
+        default_factory=lambda: int(os.getenv("BIDCRAFT_PARSE_LLM_MAX_TOKENS", "4000"))
+    )
     admin_username: str = field(default_factory=lambda: os.getenv("BIDCRAFT_ADMIN_USER", "admin"))
     admin_password: str = field(default_factory=lambda: os.getenv("BIDCRAFT_ADMIN_PASSWORD", ""))
     session_days: int = field(
@@ -589,6 +601,9 @@ class Settings:
         self.kb_rerank_read_timeout = max(0.1, min(120.0, self.kb_rerank_read_timeout))
         self.kb_rerank_max_request_bytes = max(1024, min(16 * 1024 * 1024, self.kb_rerank_max_request_bytes))
         # 解析/解压保护一律至少为 1：非法或 0 值不能变成「无限制」。
+        self.parse_llm_chunk_chars = max(2000, min(60000, int(self.parse_llm_chunk_chars)))
+        self.parse_llm_max_chunks = max(1, min(64, int(self.parse_llm_max_chunks)))
+        self.parse_llm_max_tokens = max(256, min(16000, int(self.parse_llm_max_tokens)))
         self.max_uncompressed_upload_bytes = max(1, int(self.max_uncompressed_upload_bytes))
         self.max_parsed_chars = max(1, int(self.max_parsed_chars))
         self.max_parsed_tables = max(1, int(self.max_parsed_tables))

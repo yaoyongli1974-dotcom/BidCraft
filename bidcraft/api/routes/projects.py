@@ -30,7 +30,11 @@ from ...generation.coverage import (  # noqa: E402
     validate_scoring_coverage,
 )
 from ...parsing.extract import extract_fields  # noqa: E402
-from ...pipeline import defer_unlink  # noqa: E402
+from ...pipeline import (  # noqa: E402
+    defer_unlink,
+    parse_endpoint_context,
+    resolve_parse_endpoint,
+)
 from ...tender_identity import identity_warnings  # noqa: E402
 from ..shared import (  # noqa: F401
     BATCH_STALE_SECONDS,
@@ -1297,6 +1301,18 @@ def sources(
         return [_source_payload(source) for source in rows[start : start + capped]]
 
 
+def _parse_diagnostics(info: dict[str, Any]) -> dict[str, Any]:
+    """Return parse mode metadata so the UI can warn before using rule-only results."""
+
+    llm_info = info.get("llm")
+    llm_used = bool(isinstance(llm_info, dict) and llm_info.get("used"))
+    return {
+        "parse_mode": "llm" if llm_used else "rule",
+        "llm_used": llm_used,
+        "llm": llm_info if isinstance(llm_info, dict) else None,
+    }
+
+
 @router.post("/projects/{ref}/sources")
 async def upload(ref: str, file: UploadFile = File(...)) -> dict[str, Any]:
     raw_name = (file.filename or "").strip()
@@ -1366,6 +1382,7 @@ async def upload(ref: str, file: UploadFile = File(...)) -> dict[str, Any]:
                 "notes": info["notes"],
                 "missing_required": [item.key for item in ledger.missing_required()],
                 "identity_warnings": warnings,
+                **_parse_diagnostics(info),
             }
 
 
@@ -1404,9 +1421,11 @@ def delete_source(ref: str, source_id: str) -> dict[str, Any]:
                 )
             )
         )
+        parse_info: dict[str, Any] | None = None
         if remaining:
             ledger, info = parse_project(db, project.id)
             notes = list(info.get("notes") or [])
+            parse_info = info
         else:
             # 没有招标文件可解析：清空台账而不是调用 parse_project（会抛错）。
             for model in (Fact, Material, Parameter, ScoringItem, Requirement, Risk):
@@ -1417,13 +1436,16 @@ def delete_source(ref: str, source_id: str) -> dict[str, Any]:
             notes = []
 
         audit(db, project.id, "source.delete", {"filename": filename})
-        return {
+        response = {
             "project": _project_payload(project, _project_stats(db, project.id)),
             "ledger_summary": ledger_summary(ledger),
             "notes": notes,
             "missing_required": [item.key for item in ledger.missing_required()],
             "identity_warnings": [],
         }
+        if parse_info is not None:
+            response.update(_parse_diagnostics(parse_info))
+        return response
 
 
 @router.get("/projects/{ref}/sources/{source_id}/file")
@@ -1452,8 +1474,10 @@ def reparse(ref: str) -> dict[str, Any]:
             package_name, source_specs = read_parse_inputs(db, project_id)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        parse_endpoint = resolve_parse_endpoint(db)
     try:
-        ledger, info, updates = parse_documents(package_name, source_specs)
+        with parse_endpoint_context(parse_endpoint):
+            ledger, info, updates = parse_documents(package_name, source_specs)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     with session_scope() as db:
@@ -1472,6 +1496,7 @@ def reparse(ref: str) -> dict[str, Any]:
             "ledger_summary": ledger_summary(ledger),
             "notes": info["notes"],
             "missing_required": [item.key for item in ledger.missing_required()],
+            **_parse_diagnostics(info),
         }
 
 

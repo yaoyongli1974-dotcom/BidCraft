@@ -5,6 +5,8 @@ import os
 import re
 import shutil
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 from sqlalchemy import event, select
@@ -15,6 +17,7 @@ from .config import settings
 from .ledger import build_ledger, load_ledger, save_ledger
 from .models import Issue, Project, Requirement, SourceFile
 from .parsing.extract import extract
+from .parsing.llm_extract import extract_with_llm, merge_extraction
 from .parsing.loader import OversizedUploadError, Table, load_document
 from .rules import store as package_store
 from .rules.engine import run_checks
@@ -321,13 +324,46 @@ def _apply_parse_limits(
     return text, pages, tables
 
 
+#: 接口把「读快照 → 纯解析 → 落库」拆成三段时，解析端点从短读事务带入纯计算
+#: 阶段的上下文通道；同时保留 parse_documents(endpoint=...) 显式参数供调用方/测试。
+_PARSE_ENDPOINT: ContextVar[object | None] = ContextVar("bidcraft_parse_endpoint", default=None)
+
+
+@contextmanager
+def parse_endpoint_context(endpoint: object | None = None):
+    """在解析计算期间传递已解析的对话模型端点（不额外持有数据库会话）。"""
+
+    token = _PARSE_ENDPOINT.set(endpoint)
+    try:
+        yield
+    finally:
+        _PARSE_ENDPOINT.reset(token)
+
+
+def resolve_parse_endpoint(db: Session | None):
+    """解析阶段使用的对话模型端点；离线/关闭大模型解析时返回 None。"""
+
+    if db is None or settings.offline or not getattr(settings, "parse_llm", True):
+        return None
+    from . import model_config
+
+    return model_config.resolve_chat_endpoint(db)
+
+
 def parse_documents(
-    package_name: str, sources: list[dict[str, str]]
+    package_name: str,
+    sources: list[dict[str, str]],
+    *,
+    endpoint: object | None = None,
+    client: object | None = None,
 ) -> tuple[object, dict, dict[str, dict]]:
     """纯计算阶段：打开文件、OCR、抽取与台账构建，不访问数据库。
 
     返回 ``(ledger, info, source_updates)``；``source_updates`` 以 source id
     为键，交给 :func:`persist_parse` 在写事务里逐字段回写。
+
+    配置了对话模型时，规则抽取后再经大模型做内容解析（模型有原文依据的
+    字段优先，规则结果兜底）；模型不可用时自动回退规则并留下提示。
     """
 
     package = load_package(package_name)
@@ -399,20 +435,59 @@ def parse_documents(
         warnings.append(warning)
         notes.append(warning)
     extracted = extract(raw_text, package, pages=pages, tables=tables)
+    llm_meta = None
+    llm_stats: dict[str, int] | None = None
+    active_endpoint = endpoint if endpoint is not None else _PARSE_ENDPOINT.get()
+    if active_endpoint is None and settings.model_configured:
+        active_endpoint = settings
+    if getattr(settings, "parse_llm", True) and (
+        client is not None
+        or (
+            active_endpoint is not None
+            and getattr(active_endpoint, "model_configured", False)
+        )
+    ):
+        llm_meta = extract_with_llm(
+            raw_text,
+            package,
+            pages=pages,
+            endpoint=active_endpoint,
+            client=client,
+        )
+        if llm_meta.used:
+            llm_stats = merge_extraction(extracted, llm_meta.result)
+            notes.append(
+                "大模型解析完成：调用 "
+                f"{llm_meta.calls} 次，补全字段 {llm_stats['fields_added']} 项，"
+                f"修正字段 {llm_stats['fields_replaced']} 项"
+            )
+        for warning in llm_meta.warnings:
+            notes.append(f"大模型解析：{warning}")
+    elif not settings.offline and getattr(settings, "parse_llm", True):
+        notes.append(
+            "大模型解析：未配置对话模型，本次仅使用规则解析，可能遗漏原文明确内容"
+        )
     ledger = build_ledger(
         package, extracted, source_filename=", ".join(s["filename"] for s in sources)
     )
-    return (
-        ledger,
-        {
-            "notes": notes,
-            "tables": len(tables),
-            "pages": len(pages),
-            "parse_warnings": warnings,
-            "truncated": bool(warnings),
-        },
-        updates,
-    )
+    info: dict[str, object] = {
+        "notes": notes,
+        "tables": len(tables),
+        "pages": len(pages),
+        "parse_warnings": warnings,
+        "truncated": bool(warnings),
+    }
+    if llm_meta is not None:
+        info["llm"] = {
+            "used": llm_meta.used,
+            "calls": llm_meta.calls,
+            "chunks_total": llm_meta.chunks_total,
+            "chunks_used": llm_meta.chunks_used,
+            "rejected": llm_meta.rejected,
+            "fields_added": (llm_stats or {}).get("fields_added", 0),
+            "fields_replaced": (llm_stats or {}).get("fields_replaced", 0),
+        }
+    return ledger, info, updates
 
 
 def persist_parse(db: Session, project_id: str, ledger: object, updates: dict) -> None:
@@ -446,7 +521,9 @@ def parse_project(db: Session, project_id: str) -> tuple[object, dict]:
     """兼容原接口：在同一会话内完成读取、解析与落库。"""
 
     package_name, source_specs = read_parse_inputs(db, project_id)
-    ledger, info, updates = parse_documents(package_name, source_specs)
+    ledger, info, updates = parse_documents(
+        package_name, source_specs, endpoint=resolve_parse_endpoint(db)
+    )
     persist_parse(db, project_id, ledger, updates)
     return ledger, info
 
