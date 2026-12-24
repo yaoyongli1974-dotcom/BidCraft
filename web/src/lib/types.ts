@@ -105,6 +105,30 @@ export interface ModelInput {
   clear_api_key?: boolean
 }
 
+export interface ModelDiscoverInput {
+  base_url: string
+  api_key?: string
+  provider: string
+  kind: string
+  config_id?: string
+}
+
+export interface DiscoveredModel {
+  id: string
+  name: string
+  context_length?: number | null
+  max_output_tokens?: number | null
+  owned_by?: string
+  metadata?: Record<string, unknown>
+}
+
+export interface ModelDiscoverResult {
+  ok: boolean
+  message: string
+  models: DiscoveredModel[]
+  latency_ms?: number
+}
+
 export type KbKind = 'local' | 'api'
 export type KbProvider = 'local' | 'generic' | 'dify' | 'ragflow'
 

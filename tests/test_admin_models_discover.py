@@ -1,0 +1,308 @@
+"""管理端模型参数发现：读取模型 ID、名称与上下文/输出限制。"""
+
+from __future__ import annotations
+
+import json
+
+import httpx
+import pytest
+
+pytest.importorskip("fastapi")
+
+
+def _client():
+    from fastapi.testclient import TestClient
+
+    from bidcraft.api import create_app
+
+    client = TestClient(create_app())
+    assert (
+        client.post("/auth/login", json={"username": "admin", "password": "test-admin"}).status_code
+        == 200
+    )
+    return client
+
+
+def test_discover_openai_compatible_models_returns_metadata_without_key(db, monkeypatch):
+    from bidcraft import model_config as model_config_module
+
+    seen: dict = {}
+
+    def fake_get(url, **kwargs):
+        seen["url"] = url
+        seen["headers"] = kwargs.get("headers") or {}
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {
+                        "id": "acme-chat",
+                        "name": "Acme Chat",
+                        "context_length": "128k",
+                        "max_completion_tokens": 8192,
+                        "owned_by": "acme",
+                    },
+                    {
+                        "id": "acme-long",
+                        "top_provider": {
+                            "context_length": 32000,
+                            "max_completion_tokens": 4096,
+                        },
+                        "owned_by": "acme",
+                    },
+                ]
+            },
+        )
+
+    monkeypatch.setattr(model_config_module.httpx, "get", fake_get)
+    client = _client()
+    secret = "sk-discover-super-secret"
+    response = client.post(
+        "/admin/models/discover",
+        json={
+            "base_url": "https://api.example.com/v1",
+            "api_key": secret,
+            "provider": "openai",
+            "kind": "chat",
+        },
+    )
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["ok"] is True
+    assert seen["url"] == "https://api.example.com/v1/models"
+    assert seen["headers"]["Authorization"] == f"Bearer {secret}"
+    assert secret not in response.text
+    assert payload["models"][0] == {
+        "id": "acme-chat",
+        "name": "Acme Chat",
+        "context_length": 128000,
+        "max_output_tokens": 8192,
+        "owned_by": "acme",
+        "metadata": {"owned_by": "acme"},
+    }
+    assert payload["models"][1]["context_length"] == 32000
+    assert payload["models"][1]["max_output_tokens"] == 4096
+
+
+def test_discover_ollama_probes_show_for_context_length(db, monkeypatch):
+    from bidcraft import model_config as model_config_module
+
+    seen_posts: list[dict] = []
+
+    def fake_get(url, **kwargs):
+        return httpx.Response(
+            200,
+            json={
+                "models": [
+                    {
+                        "name": "qwen3:32b",
+                        "display_name": "Qwen 3 32B",
+                        "details": {
+                            "family": "qwen3",
+                            "parameter_size": "32B",
+                            "quantization_level": "Q4_K_M",
+                        },
+                    }
+                ]
+            },
+        )
+
+    def fake_post(url, **kwargs):
+        seen_posts.append({"url": url, "json": kwargs.get("json")})
+        if url.endswith("/api/show"):
+            return httpx.Response(
+                200,
+                json={
+                    "model_info": {"qwen3.context_length": 131072},
+                    "capabilities": ["completion", "tools"],
+                },
+            )
+        raise AssertionError(f"unexpected POST {url}")
+
+    monkeypatch.setattr(model_config_module.httpx, "get", fake_get)
+    monkeypatch.setattr(model_config_module.httpx, "post", fake_post)
+    client = _client()
+    response = client.post(
+        "/admin/models/discover",
+        json={
+            "base_url": "http://127.0.0.1:11434/v1",
+            "provider": "ollama",
+            "kind": "chat",
+        },
+    )
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["ok"] is True
+    assert payload["models"][0]["id"] == "qwen3:32b"
+    assert payload["models"][0]["name"] == "Qwen 3 32B"
+    assert payload["models"][0]["context_length"] == 131072
+    assert payload["models"][0]["metadata"]["family"] == "qwen3"
+    assert payload["models"][0]["metadata"]["capabilities"] == ["completion", "tools"]
+    assert seen_posts == [
+        {"url": "http://127.0.0.1:11434/api/show", "json": {"name": "qwen3:32b"}}
+    ]
+
+
+def test_discover_can_reuse_saved_key_only_for_same_endpoint(db, monkeypatch):
+    from bidcraft import model_config as model_config_module
+
+    anon = httpx.get
+
+    captured: list[dict] = []
+
+    def fake_get(url, **kwargs):
+        captured.append({"url": url, "headers": kwargs.get("headers") or {}})
+        return httpx.Response(200, json={"data": [{"id": "saved-model"}]})
+
+    client = _client()
+    secret = "sk-saved-model-secret"
+    created = client.post(
+        "/admin/models",
+        json={
+            "name": "已保存密钥模型",
+            "kind": "chat",
+            "provider": "openai",
+            "base_url": "https://saved.example.com/v1",
+            "model": "saved-model",
+            "api_key": secret,
+        },
+    )
+    assert created.status_code == 201, created.text
+    config_id = created.json()["id"]
+
+    monkeypatch.setattr(model_config_module.httpx, "get", fake_get)
+    ok = client.post(
+        "/admin/models/discover",
+        json={
+            "base_url": "https://saved.example.com/v1/",
+            "provider": "openai",
+            "kind": "chat",
+            "config_id": config_id,
+        },
+    )
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["ok"] is True
+    assert captured[0]["headers"]["Authorization"] == f"Bearer {secret}"
+    assert secret not in ok.text
+
+    # A changed endpoint must not receive the previously saved credential.
+    monkeypatch.setattr(model_config_module.httpx, "get", anon)
+    changed = client.post(
+        "/admin/models/discover",
+        json={
+            "base_url": "https://evil.example.net/v1",
+            "provider": "openai",
+            "kind": "chat",
+            "config_id": config_id,
+        },
+    )
+    assert changed.status_code == 400
+    assert "重新填写 API Key" in changed.json()["detail"]
+
+    from sqlalchemy import select
+
+    from bidcraft.db import session_scope
+    from bidcraft.models import AuditLog
+
+    with session_scope() as session:
+        rows = list(
+            session.scalars(
+                select(AuditLog)
+                .where(AuditLog.action == "model.discover")
+                .order_by(AuditLog.id)
+            )
+        )
+    assert rows
+    assert all(secret not in json.dumps(row.detail, ensure_ascii=False) for row in rows)
+
+
+def test_discover_auth_failure_and_empty_result_are_explicit(db, monkeypatch):
+    from bidcraft import model_config as model_config_module
+
+    client = _client()
+    secret = "sk-auth-failure-secret"
+    monkeypatch.setattr(
+        model_config_module.httpx,
+        "get",
+        lambda *args, **kwargs: httpx.Response(401, json={"error": "bad key"}),
+    )
+    denied = client.post(
+        "/admin/models/discover",
+        json={
+            "base_url": "https://api.example.com/v1",
+            "api_key": secret,
+            "provider": "openai",
+            "kind": "chat",
+        },
+    )
+    assert denied.status_code == 200, denied.text
+    assert denied.json()["ok"] is False
+    assert "鉴权失败（HTTP 401）" in denied.json()["message"]
+    assert secret not in denied.text
+
+    monkeypatch.setattr(
+        model_config_module.httpx,
+        "get",
+        lambda *args, **kwargs: httpx.Response(200, json={"data": []}),
+    )
+    empty = client.post(
+        "/admin/models/discover",
+        json={
+            "base_url": "https://api.example.com/v1",
+            "provider": "openai",
+            "kind": "chat",
+        },
+    )
+    assert empty.status_code == 200, empty.text
+    assert empty.json()["ok"] is False
+    assert "未返回可用模型" in empty.json()["message"]
+
+
+def test_discover_requires_admin_and_valid_base_url(db, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from bidcraft.api import create_app
+
+    admin = _client()
+    created = admin.post(
+        "/admin/users",
+        json={
+            "username": "discover-viewer",
+            "display_name": "只读同事",
+            "password": "viewer-pass-1",
+            "role": "viewer",
+        },
+    )
+    assert created.status_code == 201, created.text
+    viewer = TestClient(create_app())
+    login = viewer.post(
+        "/auth/login", json={"username": "discover-viewer", "password": "viewer-pass-1"}
+    )
+    assert login.status_code == 200
+
+    from bidcraft import model_config as model_config_module
+
+    called = False
+
+    def fake_get(*args, **kwargs):
+        nonlocal called
+        called = True
+        return httpx.Response(200, json={"data": [{"id": "should-not-run"}]})
+
+    monkeypatch.setattr(model_config_module.httpx, "get", fake_get)
+    assert viewer.post("/admin/models/discover", json={"base_url": "https://x/v1"}).status_code == 403
+
+    assert (
+        admin.post(
+            "/admin/models/discover",
+            json={"base_url": "", "provider": "openai", "kind": "chat"},
+        ).status_code
+        == 400
+    )
+    invalid = admin.post(
+        "/admin/models/discover",
+        json={"base_url": "file:///etc/passwd", "provider": "openai", "kind": "chat"},
+    )
+    assert invalid.status_code == 200
+    assert invalid.json()["ok"] is False
+    assert called is False

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass, field
+from urllib.parse import urlsplit
 
 import httpx
 from sqlalchemy import select
@@ -252,6 +254,323 @@ def test_model(config: ModelConfig) -> tuple[bool, str, int]:
         return _test_rerank(config, headers, base, elapsed)
     return _test_chat(config, headers, base, elapsed)
 
+
+
+_CONTEXT_KEYS = {
+    "context_length",
+    "context_window",
+    "context_size",
+    "max_context_length",
+    "max_context_tokens",
+    "max_model_len",
+    "max_sequence_length",
+    "max_seq_len",
+    "seq_length",
+    "n_ctx",
+    "input_token_limit",
+    "max_input_tokens",
+    "token_limit",
+    "max_position_embeddings",
+    "contextlength",
+    "contextwindow",
+}
+_OUTPUT_KEYS = {
+    "max_output_tokens",
+    "max_completion_tokens",
+    "max_tokens",
+    "output_token_limit",
+    "max_output",
+    "max_new_tokens",
+    "maxoutputtokens",
+}
+_DISCOVERY_TIMEOUT = 8.0
+_OLLAMA_SHOW_TIMEOUT = 4.0
+
+
+def _positive_int(value) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        number = int(value)
+        return number if number > 0 else None
+    if isinstance(value, str):
+        text = value.strip().lower().replace(",", "")
+        match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([km])?", text)
+        if match:
+            number = float(match.group(1))
+            suffix = match.group(2)
+            if suffix == "k":
+                number *= 1000
+            elif suffix == "m":
+                number *= 1_000_000
+            result = int(number)
+            return result if result > 0 else None
+    return None
+
+
+def _normalize_key(key: str) -> str:
+    return str(key).strip().lower().replace("-", "_")
+
+
+def _collect_positive_ints(value, predicate, found: list[int], depth: int = 0) -> None:
+    if depth > 4:
+        return
+    if isinstance(value, dict):
+        for key, item in value.items():
+            normalized = _normalize_key(key)
+            if predicate(normalized):
+                number = _positive_int(item)
+                if number:
+                    found.append(number)
+            elif isinstance(item, (dict, list)):
+                _collect_positive_ints(item, predicate, found, depth + 1)
+    elif isinstance(value, list):
+        for item in value[:30]:
+            if isinstance(item, (dict, list)):
+                _collect_positive_ints(item, predicate, found, depth + 1)
+
+
+def _is_context_key(key: str) -> bool:
+    return key in _CONTEXT_KEYS or key.endswith(
+        (".context_length", ".context_window", "_context_length", "_context_window")
+    )
+
+
+def _is_output_key(key: str) -> bool:
+    return key in _OUTPUT_KEYS or key.endswith(".max_output_tokens")
+
+
+def _extract_context_length(item: dict) -> int | None:
+    found: list[int] = []
+    _collect_positive_ints(item, _is_context_key, found)
+    return max(found) if found else None
+
+
+def _extract_max_output(item: dict) -> int | None:
+    # A model's context length is not a safe substitute for its output limit.
+    found: list[int] = []
+    _collect_positive_ints(
+        item,
+        lambda key: _is_output_key(key) and not _is_context_key(key),
+        found,
+    )
+    return max(found) if found else None
+
+
+def _discovery_metadata(item: dict) -> dict:
+    metadata: dict = {}
+    for key in (
+        "family",
+        "families",
+        "parameter_size",
+        "quantization_level",
+        "format",
+        "size",
+        "capabilities",
+        "type",
+        "owned_by",
+    ):
+        value = item.get(key)
+        if value not in (None, "", [], {}):
+            metadata[key] = value
+    details = item.get("details")
+    if isinstance(details, dict):
+        for key in ("family", "families", "parameter_size", "quantization_level", "format"):
+            if details.get(key) not in (None, "", [], {}) and key not in metadata:
+                metadata[key] = details[key]
+    return metadata
+
+
+def _mask_secret(text: str, secret: str) -> str:
+    if secret and secret in text:
+        return text.replace(secret, "***")
+    return text
+
+
+def _discovery_failure(message: str, elapsed, secret: str = "") -> dict:
+    return {
+        "ok": False,
+        "message": _mask_secret(message, secret)[:300],
+        "models": [],
+        "latency_ms": elapsed(),
+    }
+
+
+def _discovery_headers(api_key: str) -> dict[str, str]:
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    return headers
+
+
+def _ollama_show(base: str, name: str, headers: dict[str, str]) -> dict:
+    try:
+        response = httpx.post(
+            f"{base}/api/show",
+            headers=headers,
+            json={"name": name},
+            timeout=min(TIMEOUT, _OLLAMA_SHOW_TIMEOUT),
+        )
+        if response.status_code != 200:
+            return {}
+        payload = response.json()
+        return payload if isinstance(payload, dict) else {}
+    except (httpx.HTTPError, ValueError):
+        return {}
+
+
+def discover_models(
+    base_url: str,
+    *,
+    provider: str = "openai",
+    kind: str = "chat",
+    api_key: str = "",
+) -> dict:
+    """Read model IDs and metadata from an admin-configured endpoint.
+
+    The returned payload never contains the API key. Context length and output
+    limits are only reported when the endpoint itself exposes them; we do not
+    guess values from model names.
+    """
+    del kind  # Reserved for provider-specific discovery policy; listing is shared.
+    started = time.monotonic()
+
+    def elapsed() -> int:
+        return int((time.monotonic() - started) * 1000)
+
+    base = api_base(base_url)
+    if not base:
+        return _discovery_failure("未填写 Base URL", elapsed, api_key)
+    try:
+        parsed = urlsplit(base)
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+        ):
+            return _discovery_failure("Base URL 格式不正确，请填写 http(s) 根地址", elapsed, api_key)
+    except ValueError:
+        return _discovery_failure("Base URL 格式不正确", elapsed, api_key)
+
+    headers = _discovery_headers(api_key)
+    if provider == "ollama":
+        # Ollama's native API lives at the server root even when users keep the
+        # OpenAI-compatible /v1 suffix in the Base URL field.
+        ollama_base = base.removesuffix("/v1")
+        try:
+            response = httpx.get(
+                f"{ollama_base}/api/tags", headers=headers, timeout=_DISCOVERY_TIMEOUT
+            )
+        except httpx.HTTPError as exc:
+            return _discovery_failure(f"Ollama 连接失败：{exc}", elapsed, api_key)
+        if response.status_code in {401, 403}:
+            return _discovery_failure(f"鉴权失败（HTTP {response.status_code}）", elapsed, api_key)
+        if response.status_code >= 400:
+            return _discovery_failure(f"Ollama 返回 HTTP {response.status_code}", elapsed, api_key)
+        try:
+            payload = response.json()
+        except ValueError:
+            return _discovery_failure("Ollama /api/tags 返回不是有效 JSON", elapsed, api_key)
+        raw = payload.get("models") if isinstance(payload, dict) else None
+        raw_list = raw if isinstance(raw, list) else []
+        models: list[dict] = []
+        for item in raw_list[:100]:
+            if not isinstance(item, dict):
+                continue
+            model_id = str(
+                item.get("name") or item.get("model") or item.get("id") or ""
+            ).strip()
+            if not model_id:
+                continue
+            show = _ollama_show(ollama_base, model_id, headers)
+            merged = {**item, **{k: v for k, v in show.items() if k != "modelfile"}}
+            display_name = str(
+                item.get("display_name")
+                or item.get("name")
+                or show.get("name")
+                or model_id
+            ).strip()
+            models.append(
+                {
+                    "id": model_id,
+                    "name": display_name or model_id,
+                    "context_length": _extract_context_length(merged),
+                    "max_output_tokens": _extract_max_output(merged),
+                    "owned_by": str(item.get("owned_by") or "ollama"),
+                    "metadata": _discovery_metadata(merged),
+                }
+            )
+        if not models:
+            return _discovery_failure("Ollama 未返回可用模型", elapsed, api_key)
+        return {
+            "ok": True,
+            "message": f"已从 Ollama 获取 {len(models)} 个模型",
+            "models": models,
+            "latency_ms": elapsed(),
+        }
+
+    try:
+        response = httpx.get(f"{base}/models", headers=headers, timeout=_DISCOVERY_TIMEOUT)
+    except httpx.HTTPError as exc:
+        return _discovery_failure(f"连接失败：{exc}", elapsed, api_key)
+    if response.status_code in {401, 403}:
+        return _discovery_failure(f"鉴权失败（HTTP {response.status_code}）", elapsed, api_key)
+    if response.status_code >= 400:
+        return _discovery_failure(f"获取模型列表失败（HTTP {response.status_code}）", elapsed, api_key)
+    try:
+        payload = response.json()
+    except ValueError:
+        return _discovery_failure("模型列表响应不是有效 JSON", elapsed, api_key)
+    if isinstance(payload, list):
+        raw = payload
+    elif isinstance(payload, dict):
+        raw = payload.get("data")
+        if raw is None:
+            raw = payload.get("models")
+    else:
+        raw = []
+    if not isinstance(raw, list):
+        raw = []
+    models = []
+    for item in raw[:200]:
+        if isinstance(item, str):
+            model_id = item.strip()
+            record: dict = {"id": model_id, "name": model_id}
+        elif isinstance(item, dict):
+            record = item
+            model_id = str(
+                item.get("id") or item.get("model") or item.get("name") or ""
+            ).strip()
+        else:
+            continue
+        if not model_id:
+            continue
+        display_name = str(
+            record.get("name")
+            or record.get("display_name")
+            or model_id
+        ).strip()
+        models.append(
+            {
+                "id": model_id,
+                "name": display_name or model_id,
+                "context_length": _extract_context_length(record),
+                "max_output_tokens": _extract_max_output(record),
+                "owned_by": str(record.get("owned_by") or ""),
+                "metadata": _discovery_metadata(record),
+            }
+        )
+    if not models:
+        return _discovery_failure("端点未返回可用模型", elapsed, api_key)
+    return {
+        "ok": True,
+        "message": f"已获取 {len(models)} 个模型",
+        "models": models,
+        "latency_ms": elapsed(),
+    }
 
 def _test_chat(config: ModelConfig, headers: dict, base: str, elapsed) -> tuple[bool, str, int]:
     try:
