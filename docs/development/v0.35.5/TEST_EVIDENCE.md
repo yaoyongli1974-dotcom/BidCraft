@@ -1,7 +1,7 @@
 # 测试证据（v0.35.5）
 
 ## 最终 PR HEAD
-`3a046144e1218f240dbccd6380ef32479fe949d3`（branch `security/v0355-llm-production-reliability`，PR #30 OPEN）
+`b3023079d5d902d764f79d43cc1acbf91c0d5285`（代码实现与验证同 `3a04614`，最终提交仅归档本证据文档）（branch `security/v0355-llm-production-reliability`，PR #30 OPEN）
 
 ## 本地定向验证
 - `uv run ruff check bidcraft tests scripts`：All checks passed
@@ -10,7 +10,7 @@
 - `uvx --from bandit bandit -q -ll -f json -r bidcraft -o /tmp/bandit.json && uv run python scripts/bandit_gate.py /tmp/bandit.json`：BANDIT GATE OK（2 项既有迁移精确豁免，未新增豁免）
 - `cd web && npm run lint && npm run test && npm run build`：76 文件 532 用例通过；tsc/vite build 通过
 
-## Push CI Run 51506021924 / 51506014575（HEAD `3a04614`）
+## Push CI Run 51510808121 / 51510802473（最终 HEAD `b302307`）
 | 作业 | 结论 |
 |---|---|
 | python (lint + static checks) | success |
@@ -29,7 +29,7 @@
 | release evidence validation / release decision | skipped |
 
 ## 归档证据
-- PR CI Run：`https://github.com/yaoyongli1974-dotcom/BidCraft/actions/runs/51506021924`
-- 另有 `51506014575`（同 HEAD，push 触发）
+- 最终 HEAD CI Run：`https://github.com/yaoyongli1974-dotcom/BidCraft/actions/runs/51510808121`（另有 `51510802473`）
+- 代码 HEAD CI Run：`https://github.com/yaoyongli1974-dotcom/BidCraft/actions/runs/51506021924`（另有 `51506014575`，同 `3a04614`）
 - `pytest-junit` artifact：4445 tests / 0 failures / 0 errors / 1090 skipped（1090 为既有 opt-in 外部数据/环境跳过，与本专项无关）
 - `postgres-junit`：1096 tests / 0 skipped
