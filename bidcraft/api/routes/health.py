@@ -38,6 +38,7 @@ def health() -> dict[str, Any]:
         "status": "ok",
         "offline": settings.offline,
         "model_configured": bool(endpoint),
+        "parse_llm": settings.parse_llm,
         "embedding_configured": bool(embedding),
         "auth_required": True,
         "registration": True,

@@ -755,10 +755,24 @@ class _PdfDocument:
     def __init__(self, path: Path) -> None:
         import pdfplumber
 
-        self.pdf = pdfplumber.open(str(path))
-        self.pages = list(self.pdf.pages)
-        self.texts = [(page.extract_text() or "") for page in self.pages]
-        self.full_text_value = "\n".join(self.texts)
+        from ..config import settings
+        from ..parsing.loader import _guard_pdf_input
+
+        _guard_pdf_input(path)
+        page_limit = max(1, int(settings.pdf_max_pages))
+        self.pdf = pdfplumber.open(
+            str(path), pages=list(range(1, page_limit + 2))
+        )
+        try:
+            pages = list(self.pdf.pages)
+            if len(pages) > page_limit:
+                raise DeliveryQaError(422, f"PDF 页数超过安全上限（{page_limit} 页）")
+            self.pages = pages
+            self.texts = [(page.extract_text() or "") for page in pages]
+            self.full_text_value = "\n".join(self.texts)
+        except Exception:
+            self.close()
+            raise
 
     def close(self) -> None:
         try:
@@ -1265,7 +1279,10 @@ def build_delivery_report(
     except DeliveryQaError:
         raise
     except Exception as exc:  # noqa: BLE001 - 解析失败是质检结论：失败，不伪装通过
-        raise DeliveryQaError(422, f"交付文件解析失败：{type(exc).__name__}: {exc}") from exc
+        logger.warning("交付文件解析失败：%s", type(exc).__name__, exc_info=True)
+        raise DeliveryQaError(
+            422, f"交付文件解析失败（{type(exc).__name__}），请确认文件有效且未损坏"
+        ) from exc
     finally:
         if document is not None:
             document.close()

@@ -6,6 +6,8 @@ export type FactStatus = 'extracted' | 'confirmed' | 'manual' | 'missing' | 'con
 export interface Health {
   version: string
   model_configured: boolean
+  /** 招标文件解析是否启用大模型；旧后端可能不返回。 */
+  parse_llm?: boolean
   offline: boolean
   home?: string
   model_label?: string
@@ -962,12 +964,26 @@ export interface Job {
   error?: string
 }
 
+export interface ParseLlmInfo {
+  used?: boolean
+  calls?: number
+  chunks_total?: number
+  chunks_used?: number
+  rejected?: number
+  fields_added?: number
+  fields_replaced?: number
+}
+
 export interface UploadResult {
   project?: Project
   ledger_summary?: LedgerSummary
   notes?: string[]
   missing_required?: string[]
   identity_warnings?: string[]
+  /** 本次招标文件解析实际使用的模式：llm（大模型）或 rule（规则解析）。 */
+  parse_mode?: 'llm' | 'rule' | string
+  llm_used?: boolean
+  llm?: ParseLlmInfo | null
 }
 
 export interface ParseResult {
@@ -975,6 +991,10 @@ export interface ParseResult {
   ledger_summary?: LedgerSummary
   notes?: string[]
   missing_required?: string[]
+  /** 本次招标文件解析实际使用的模式：llm（大模型）或 rule（规则解析）。 */
+  parse_mode?: 'llm' | 'rule' | string
+  llm_used?: boolean
+  llm?: ParseLlmInfo | null
 }
 
 export interface ProjectDetail extends Project {

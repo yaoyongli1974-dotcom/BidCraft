@@ -16,7 +16,7 @@ import {
 import { useWorkspace } from '../useWorkspace'
 import { deleteSource, parseProject, sourceFileUrl, uploadSource } from '../../api/project'
 import { messageOf } from '../../lib/http'
-import type { SourceFile } from '../../lib/types'
+import type { ParseResult, SourceFile, UploadResult } from '../../lib/types'
 import {
   className,
   formatDate,
@@ -30,6 +30,7 @@ import { EmptyState, ProgressBar } from '../../components/Feedback'
 import { GateBanner, TabHeading } from '../../components/Workbench'
 import { useToast } from '../../context/useToast'
 import { useConfirm } from '../../context/useConfirm'
+import { useHealth } from '../../context/useHealth'
 
 const ACCEPT = '.pdf,.docx,.txt,.xlsx,.xlsm'
 const EXTENSIONS = ['pdf', 'docx', 'txt', 'xlsx', 'xlsm']
@@ -46,6 +47,18 @@ interface ParseFeedback {
   missing: string[]
 }
 
+type ParseResponse = UploadResult | ParseResult
+
+/** 后端明确返回 parse_mode/llm_used 时优先采用，旧后端则从提示文案兜底识别。 */
+function usedRuleParsing(result: ParseResponse): boolean {
+  if (result.parse_mode) return result.parse_mode !== 'llm'
+  if (typeof result.llm_used === 'boolean') return !result.llm_used
+  if (result.llm && typeof result.llm.used === 'boolean') return !result.llm.used
+  return (result.notes || []).some(
+    (note) => note.includes('仅使用规则解析') || note.includes('回退为规则解析'),
+  )
+}
+
 export function SourcesTab() {
   const {
     ref,
@@ -59,6 +72,7 @@ export function SourcesTab() {
   } = useWorkspace()
   const toast = useToast()
   const confirm = useConfirm()
+  const { health } = useHealth()
   const navigate = useNavigate()
   const location = useLocation()
   const inputRef = useRef<HTMLInputElement>(null)
@@ -72,6 +86,39 @@ export function SourcesTab() {
   )
 
   // 不新增字段：最早的招标文件即为当前准本，供用户判断该删哪一份。
+  const ruleParseReason = !health
+    ? ''
+    : health.parse_llm === false
+      ? '大模型解析已关闭'
+      : health.offline
+        ? '当前处于离线模式，无法调用大模型'
+        : !health.model_configured
+          ? '当前未配置可用的大模型'
+          : ''
+
+  const confirmRuleParseBefore = async (action: string): Promise<boolean> => {
+    if (!ruleParseReason) return true
+    return confirm({
+      title: '当前无法使用大模型解析',
+      description: `${ruleParseReason}。继续后${action}将仅使用规则解析，可能遗漏招标文件原文中已明确写出的内容，导致事实台账缺失。`,
+      note: '建议先在后台配置可用的对话模型；如确认继续，请人工核对解析结果。',
+      confirmLabel: '确认并继续',
+      cancelLabel: '取消',
+      tone: 'warning',
+    })
+  }
+
+  const confirmRuleFallback = async (): Promise<boolean> =>
+    confirm({
+      title: '本次解析未使用大模型',
+      description:
+        '本次招标文件解析已回退为规则解析，可能遗漏原文中已明确写出的内容，事实台账可能不完整。',
+      note: '解析已经完成，点击「确认并继续」后刷新并展示结果；建议配置大模型后重新解析。',
+      confirmLabel: '确认并继续',
+      cancelLabel: '取消',
+      tone: 'warning',
+    })
+
   const primaryId = sources
     .filter((source) => source.role === 'tender')
     .map((source) => ({ id: source.id, created: source.created_at || '' }))
@@ -96,16 +143,19 @@ export function SourcesTab() {
       )
     }
     if (!valid.length) return
+    if (!(await confirmRuleParseBefore('本次上传解析'))) return
 
     const collectedNotes: string[] = []
     const collectedWarnings: string[] = []
     let lastMissing: string[] = []
+    let ruleFallback = false
     for (const file of valid) {
       setUploading({ name: file.name, percent: 0 })
       try {
         const result = await uploadSource(ref, file, (percent) =>
           setUploading({ name: file.name, percent }),
         )
+        if (!ruleParseReason && usedRuleParsing(result)) ruleFallback = true
         collectedNotes.push(...(result.notes || []))
         collectedWarnings.push(...(result.identity_warnings || []))
         lastMissing = result.missing_required || []
@@ -114,6 +164,7 @@ export function SourcesTab() {
       }
     }
     setUploading(null)
+    if (ruleFallback && !(await confirmRuleFallback())) return
     setFeedback({ notes: collectedNotes, missing: lastMissing })
     try {
       await Promise.all([reloadProject(), reloadSources()])
@@ -146,10 +197,14 @@ export function SourcesTab() {
       tone: 'warning',
     })
     if (!accepted) return
+    if (!(await confirmRuleParseBefore('本次重新解析'))) return
     setParsing(true)
     setFeedback(null)
     try {
       const result = await parseProject(ref)
+      if (!ruleParseReason && usedRuleParsing(result) && !(await confirmRuleFallback())) {
+        return
+      }
       setFeedback({
         notes: result.notes || [],
         missing: result.missing_required || [],
@@ -173,9 +228,17 @@ export function SourcesTab() {
       tone: 'danger',
     })
     if (!accepted) return
+    const willReparse = sources.some((item) => item.id !== source.id)
+    if (willReparse && !(await confirmRuleParseBefore('删除后的台账重建'))) return
     setDeleting(source.id)
     try {
-      await deleteSource(ref, source.id)
+      const result = await deleteSource(ref, source.id)
+      if (willReparse && !ruleParseReason && usedRuleParsing(result)) {
+        if (!(await confirmRuleFallback())) {
+          await Promise.all([reloadProject(), reloadSources()])
+          return
+        }
+      }
       await Promise.all([reloadProject(), reloadSources()])
       toast.success('已删除并重建台账', `已移除「${source.filename}」。`)
     } catch (error) {

@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import json
 import re
+import subprocess
+import sys
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -19,6 +22,41 @@ class OversizedUploadError(ValueError):
     子类让解析阶段可以只重抛这一类错误，其它解析失败仍是"该文件 failed"
     的旧行为。
     """
+
+
+class PdfParseError(ValueError):
+    """PDF 输入非法、解析子进程异常或格式不合法。"""
+
+
+class PdfParseTimeout(PdfParseError):
+    """PDF 解析超过安全超时时间；由隔离解析子进程强制终止。"""
+
+
+PDF_HEADER_WINDOW_BYTES = 1024
+
+
+def _guard_pdf_input(path: Path) -> None:
+    """在解析前检查 PDF 为空/过大/伪装或损坏的输入文件。"""
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        raise PdfParseError(f"PDF 文件不可读取：{path.name}") from exc
+    if size <= 0:
+        raise PdfParseError("PDF 文件为空")
+    limit = max(1, int(settings.max_pdf_upload_bytes))
+    if size > limit:
+        raise OversizedUploadError(
+            f"PDF 文件 {path.name} 大小 {size / 1024 / 1024:.1f}MB，超过安全上限 "
+            f"{limit / 1024 / 1024:.1f}MB；请拆分后重试或调高 "
+            "BIDCRAFT_MAX_PDF_UPLOAD_BYTES"
+        )
+    try:
+        with path.open("rb") as handle:
+            head = handle.read(PDF_HEADER_WINDOW_BYTES)
+    except OSError as exc:
+        raise PdfParseError(f"PDF 文件不可读取：{path.name}") from exc
+    if b"%PDF-" not in head:
+        raise PdfParseError("PDF 文件头缺失或格式无效（拒绝伪装或损坏文件）")
 
 
 def _guard_ooxml_size(path: Path) -> None:
@@ -116,9 +154,86 @@ def _read_text_file(path: Path) -> ParsedDocument:
     return ParsedDocument(text=text, pages=[text], meta={"source": path.name})
 
 
+def _extract_pdf_core(path: Path, max_pages: int) -> dict[str, Any]:
+    """在独立子进程中运行的 PDF 文本/表格提取核心（不执行 OCR）。"""
+    page_limit = max(1, int(max_pages))
+    meta: dict[str, Any] = {}
+    pages: list[str] = []
+    tables: list[dict[str, Any]] = []
+    try:
+        from pypdf import PdfReader
+
+        reader = PdfReader(str(path))
+        total_pages = len(reader.pages)
+        meta["pdf_total_pages"] = total_pages
+        if total_pages > page_limit:
+            meta["pdf_pages_truncated"] = True
+        pages = [reader.pages[index].extract_text() or "" for index in range(min(total_pages, page_limit))]
+        meta["pdf_engine"] = "pypdf"
+    except Exception as exc:  # noqa: BLE001 - 损坏 PDF 记录错误后走安全兜底
+        pages = []
+        meta["pdf_error"] = str(exc) or type(exc).__name__
+
+    if not any(page.strip() for page in pages):
+        try:
+            import pdfplumber
+
+            with pdfplumber.open(
+                str(path), pages=list(range(1, page_limit + 2))
+            ) as pdf:
+                plumber_pages = pdf.pages
+                if len(plumber_pages) > page_limit:
+                    meta["pdf_pages_truncated"] = True
+                    plumber_pages = plumber_pages[:page_limit]
+                pages = [(page.extract_text() or "") for page in plumber_pages]
+                for index, page in enumerate(plumber_pages, start=1):
+                    for raw in page.extract_tables() or []:
+                        rows = [[(cell or "").strip() for cell in row] for row in raw if row]
+                        if len(rows) >= 2:
+                            tables.append({"page": index, "rows": rows})
+            meta["pdf_engine"] = "pdfplumber"
+        except Exception as exc:  # noqa: BLE001 - 损坏 PDF 记录错误后交回父进程安全失败
+            meta["pdf_error"] = str(exc) or type(exc).__name__
+    return {"pages": pages, "tables": tables, "meta": meta}
+
+
+def _run_pdf_worker(path: Path, max_pages: int) -> dict[str, Any]:
+    """在带超时的子进程中隔离 pypdf/pdfplumber 解析，避免阻塞或拖垮服务进程。"""
+    timeout = max(0.001, float(settings.pdf_parse_timeout))
+    command = [
+        sys.executable,
+        "-m",
+        "bidcraft.parsing.loader",
+        "--pdf-worker",
+        str(path),
+        str(max(1, int(max_pages))),
+    ]
+    try:
+        completed = subprocess.run(
+            command,
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise PdfParseTimeout(f"PDF 解析超时（{timeout:g} 秒）") from exc
+    except OSError as exc:
+        raise PdfParseError(f"无法启动 PDF 解析子进程：{type(exc).__name__}") from exc
+    if completed.returncode != 0:
+        raise PdfParseError(f"PDF 解析进程异常退出（exit={completed.returncode}）")
+    try:
+        payload = json.loads(completed.stdout.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise PdfParseError("PDF 解析进程返回格式异常") from exc
+    if not isinstance(payload, dict):
+        raise PdfParseError("PDF 解析进程返回格式异常")
+    return payload
+
+
 def _read_pdf(path: Path) -> ParsedDocument:
     from . import mineru
 
+    _guard_pdf_input(path)
     if mineru.available():
         try:
             return mineru.parse_pdf(path)
@@ -134,31 +249,28 @@ def _read_pdf(path: Path) -> ParsedDocument:
     meta: dict[str, Any] = {"source": path.name}
     if mineru_failure:
         meta["mineru_error"] = mineru_failure
-    try:
-        from pypdf import PdfReader
-
-        reader = PdfReader(str(path))
-        for page in reader.pages:
-            pages.append(page.extract_text() or "")
-        meta["pdf_engine"] = "pypdf"
-    except Exception as exc:  # noqa: BLE001
-        meta["pdf_error"] = str(exc)
-
-    if not any(page.strip() for page in pages):
-        # Fall back to pdfplumber, which also gives us table candidates.
-        try:
-            import pdfplumber
-
-            with pdfplumber.open(str(path)) as pdf:
-                pages = [(page.extract_text() or "") for page in pdf.pages]
-                for index, page in enumerate(pdf.pages, start=1):
-                    for raw in page.extract_tables() or []:
-                        rows = [[(cell or "").strip() for cell in row] for row in raw if row]
-                        if len(rows) >= 2:
-                            tables.append(Table(page=index, rows=rows))
-            meta["pdf_engine"] = "pdfplumber"
-        except Exception as exc:  # noqa: BLE001
-            meta["pdf_error"] = str(exc)
+    payload = _run_pdf_worker(path, settings.pdf_max_pages)
+    raw_pages = payload.get("pages")
+    if isinstance(raw_pages, list):
+        pages = [item if isinstance(item, str) else str(item or "") for item in raw_pages]
+    raw_tables = payload.get("tables")
+    if isinstance(raw_tables, list):
+        for item in raw_tables:
+            if not isinstance(item, dict):
+                continue
+            page_no = item.get("page")
+            rows = item.get("rows")
+            if isinstance(page_no, int) and isinstance(rows, list):
+                clean_rows = [
+                    [str(cell) if cell is not None else "" for cell in row]
+                    for row in rows
+                    if isinstance(row, list)
+                ]
+                if clean_rows:
+                    tables.append(Table(page=page_no, rows=clean_rows))
+    worker_meta = payload.get("meta")
+    if isinstance(worker_meta, dict):
+        meta.update(worker_meta)
 
     blank_pages = [index for index, page in enumerate(pages, start=1) if not page.strip()]
     if settings.ocr_enabled and (blank_pages or not pages):
@@ -194,6 +306,19 @@ def _read_pdf(path: Path) -> ParsedDocument:
         meta["blank_pages"] = sum(1 for page in pages if not page.strip())
     text = "\n\n".join(pages)
     return ParsedDocument(text=text, pages=pages, tables=tables, meta=meta)
+
+
+def _pdf_worker_entry(argv: list[str]) -> int:
+    if len(argv) != 3 or argv[0] != "--pdf-worker":
+        print("usage: --pdf-worker <path> <max_pages>", file=sys.stderr)
+        return 2
+    try:
+        max_pages = int(argv[2])
+    except ValueError:
+        return 2
+    payload = _extract_pdf_core(Path(argv[1]), max_pages)
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False))
+    return 0
 
 
 def _read_docx(path: Path) -> ParsedDocument:
@@ -303,3 +428,7 @@ def normalize_fullwidth(text: str) -> str:
 
 def compact(text: str) -> str:
     return re.sub(r"\s+", "", text or "")
+
+
+if __name__ == "__main__":
+    raise SystemExit(_pdf_worker_entry(sys.argv[1:]))
