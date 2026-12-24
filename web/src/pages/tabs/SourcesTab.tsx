@@ -108,6 +108,15 @@ export function SourcesTab() {
       tone: 'warning',
     })
 
+  /** 按用户事前确认的策略执行：已允许规则回退时直接执行，不重复确认或先发 require_llm。 */
+  const runWithPolicy = async <T,>(
+    run: (policy: ParsePolicy) => Promise<T>,
+    policy: ParsePolicy,
+  ): Promise<T | null> => {
+    if (policy === 'allow_rules_fallback' || policy === 'compat') return run(policy)
+    return runWithFallbackPolicy(run)
+  }
+
   /** require_llm 策略失败时后端 409 且不写入业务状态，先询问用户是否允许规则回退再重试。 */
   const runWithFallbackPolicy = async <T,>(run: (policy: ParsePolicy) => Promise<T>): Promise<T | null> => {
     try {
@@ -168,8 +177,10 @@ export function SourcesTab() {
     for (const file of valid) {
       setUploading({ name: file.name, percent: 0 })
       try {
-        const result = await runWithFallbackPolicy((policy) =>
-          uploadSource(ref, file, (percent) => setUploading({ name: file.name, percent }), policy),
+        const result = await runWithPolicy(
+          (policy) =>
+            uploadSource(ref, file, (percent) => setUploading({ name: file.name, percent }), policy),
+          preflightPolicy,
         )
         if (!result) {
           setUploading(null)
@@ -183,7 +194,6 @@ export function SourcesTab() {
       }
     }
     setUploading(null)
-    if (preflightPolicy === 'allow_rules_fallback' && collectedNotes.length === 0) return
     setFeedback({ notes: collectedNotes, missing: lastMissing })
     try {
       await Promise.all([reloadProject(), reloadSources()])
@@ -217,10 +227,11 @@ export function SourcesTab() {
     })
     if (!accepted) return
     if (!(await confirmRuleParseBefore('本次重新解析'))) return
+    const preflightPolicy: ParsePolicy = ruleParseReason ? 'allow_rules_fallback' : 'require_llm'
     setParsing(true)
     setFeedback(null)
     try {
-      const result = await runWithFallbackPolicy((policy) => parseProject(ref, policy))
+      const result = await runWithPolicy((policy) => parseProject(ref, policy), preflightPolicy)
       if (!result) return
       setFeedback({
         notes: result.notes || [],
@@ -247,9 +258,13 @@ export function SourcesTab() {
     if (!accepted) return
     const willReparse = sources.some((item) => item.id !== source.id)
     if (willReparse && !(await confirmRuleParseBefore('删除后的台账重建'))) return
+    const preflightPolicy: ParsePolicy = ruleParseReason ? 'allow_rules_fallback' : 'require_llm'
     setDeleting(source.id)
     try {
-      const result = await runWithFallbackPolicy((policy) => deleteSource(ref, source.id, policy))
+      const result = await runWithPolicy(
+        (policy) => deleteSource(ref, source.id, policy),
+        preflightPolicy,
+      )
       if (!result) {
         await Promise.all([reloadProject(), reloadSources()])
         return

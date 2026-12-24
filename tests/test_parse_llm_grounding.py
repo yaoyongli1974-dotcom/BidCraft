@@ -11,6 +11,14 @@ import pytest
 from bidcraft.api import create_app
 from bidcraft.config import settings
 from bidcraft.parsing import llm_extract
+
+
+@pytest.fixture(autouse=True)
+def _enable_local_test_model_settings(monkeypatch):
+    """测试使用 loopback 假模型或显式授权用例；避免其他用例的 db fixture 把 offline 遗留为 True。"""
+
+    monkeypatch.setattr(settings, "offline", False)
+    monkeypatch.setattr(settings, "parse_llm", True)
 from bidcraft.pipeline import ParsePolicyError, parse_documents
 from bidcraft.rules.loader import load_package
 
@@ -29,6 +37,13 @@ class FakeModelClient:
     instances: ClassVar[list[FakeModelClient]] = []
 
     def __init__(self, endpoint=None):
+        if endpoint is None:
+            from bidcraft.model_config import Endpoint
+            endpoint = Endpoint(
+                model_base_url="http://127.0.0.1:11434/v1",
+                model_name="fake-local",
+                provider="ollama",
+            )
         self.endpoint = endpoint
         self.calls = 0
         FakeModelClient.instances.append(self)
@@ -202,6 +217,10 @@ def test_timeout_rate_limit_service_unavailable_record_failure(tmp_path):
     for exc in (TimeoutError("upstream timeout"), RuntimeError("429 rate limit"), RuntimeError("503 unavailable")):
         class ErrClient:
             available = True
+            from bidcraft.model_config import Endpoint as _Endpoint
+            endpoint = _Endpoint(
+                model_base_url="http://127.0.0.1:11434/v1", model_name="fake-local", provider="ollama"
+            )
             def complete(self, messages, _exc=exc, **_kwargs):
                 raise _exc
         _ledger, info, _ = parse_documents(
@@ -308,8 +327,9 @@ def test_explicit_external_authorization_allows_configured_provider(monkeypatch)
     endpoint = Endpoint(model_base_url="https://cloud.example.com/v1", model_name="cloud-chat", provider="openai")
     monkeypatch.setattr(settings, "offline", False)
     monkeypatch.setattr(settings, "parse_llm_allow_external", True)
-    monkeypatch.setattr(settings, "parse_llm_allowed_endpoints", "https://cloud.example.com")
-    monkeypatch.setattr(settings, "parse_llm_allowed_models", "cloud-*")
+    monkeypatch.setattr(settings, "parse_llm_allowed_endpoints", "https://cloud.example.com/v1")
+    monkeypatch.setattr(settings, "parse_llm_allowed_models", "cloud-chat")
+    monkeypatch.setattr(settings, "parse_llm_allowed_providers", "openai")
     assert settings.parse_llm_external_authorized(endpoint) is True
     monkeypatch.setattr(settings, "parse_llm_allowed_providers", "ollama")
     assert settings.parse_llm_external_authorized(endpoint) is False

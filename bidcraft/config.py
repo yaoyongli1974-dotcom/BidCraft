@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import contextvars
+import ipaddress
 import json
 import logging
 import math
@@ -9,6 +10,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 logger = logging.getLogger("bidcraft.config")
 
@@ -195,6 +197,72 @@ def _csv_values(value: str) -> set[str]:
     return {item.strip().lower() for item in str(value or "").split(",") if item.strip()}
 
 
+_LOCAL_PROVIDER_LABELS = frozenset({"ollama", "local", "self_hosted", "self-hosted", "localhost"})
+
+
+def canonical_parse_llm_endpoint(value: str) -> tuple[str | None, str]:
+    """规范化模型 endpoint，拒绝 userinfo/query/fragment/通配符/路径穿越。"""
+
+    raw = str(value or "").strip()
+    if not raw:
+        return None, "模型 endpoint 为空"
+    if any(ch.isspace() for ch in raw) or any(ch in raw for ch in ("*", "\\", "\x00", "\r", "\n")):
+        return None, "模型 endpoint 含非法字符或通配符"
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return None, "模型 endpoint 无法解析"
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"}:
+        return None, "模型 endpoint 仅允许 http/https"
+    if parsed.username is not None or parsed.password is not None:
+        return None, "模型 endpoint 不允许包含用户信息/密码"
+    if parsed.query or parsed.fragment:
+        return None, "模型 endpoint 不允许 query/fragment"
+    try:
+        host = (parsed.hostname or "").lower().rstrip(".")
+    except ValueError:
+        return None, "模型 endpoint host 非法"
+    if not host:
+        return None, "模型 endpoint 缺少 hostname"
+    if any(ch in host for ch in ("/", "\\", "@", " ")):
+        return None, "模型 endpoint hostname 非法"
+    try:
+        port = parsed.port
+    except ValueError:
+        return None, "模型 endpoint 端口非法"
+    default_port = 443 if scheme == "https" else 80
+    host_part = f"[{host}]" if ":" in host else host
+    netloc = host_part if port in (None, default_port) else f"{host_part}:{port}"
+    path = parsed.path or ""
+    lowered_path = path.lower()
+    if "\\\\" in path or any(part == ".." for part in path.split("/")) or "%2e" in lowered_path or "%2f" in lowered_path:
+        return None, "模型 endpoint path 非法"
+    path = re.sub(r"/+", "/", path)
+    path = "" if path in {"", "/"} else path.rstrip("/")
+    return f"{scheme}://{netloc}{path}", ""
+
+
+def _is_loopback_host(host: str) -> bool:
+    """仅真实 loopback 地址视为本地；.local/私网/provider 标签不能单独放行。"""
+
+    lowered = (host or "").lower().rstrip(".")
+    if lowered == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(lowered).is_loopback
+    except ValueError:
+        return False
+
+
+def _is_loopback_endpoint(base_url: str) -> bool:
+    canonical, error = canonical_parse_llm_endpoint(base_url)
+    if canonical is None:
+        return False
+    host = (urlsplit(canonical).hostname or "").lower()
+    return _is_loopback_host(host) and not error
+
+
 def _bool(name: str, default: bool = False) -> bool:
     raw = os.getenv(name)
     if raw is None:
@@ -327,45 +395,63 @@ class Settings:
         default_factory=lambda: os.getenv("BIDCRAFT_PARSE_LLM_ALLOWED_ENDPOINTS", "")
     )
 
-    def parse_llm_external_authorized(self, endpoint: object | None) -> bool:
-        """默认安全：第三方云端模型必须显式授权，本地/自建模型无需外发授权。"""
+    def parse_llm_authorization(self, endpoint: object | None) -> tuple[bool, str]:
+        """统一模型外发授权判定（fail-closed）。
+
+        第一层：全局开关与 parse_llm 开关；
+        本地模型：仅真实 loopback（localhost/127.0.0.0/8/::1）默认允许；
+        外部模型：必须 allow_external=true，且 provider/model/endpoint 三项白名单
+        全部非空并逐项严格匹配；provider 标签不能把公网 URL 冒充为本地模型。
+        """
 
         if self.offline or not getattr(self, "parse_llm", True):
-            return False
-        if endpoint is None:
-            return False
-        if not getattr(endpoint, "model_configured", False) and not hasattr(endpoint, "complete"):
-            return False
-        base_url = str(getattr(endpoint, "model_base_url", "") or "").strip().lower()
+            return False, "离线模式或大模型解析已关闭"
+        if endpoint is None or not getattr(endpoint, "model_configured", False):
+            return False, "模型端点未配置"
+        raw_url = str(getattr(endpoint, "model_base_url", "") or "").strip()
+        canonical, error = canonical_parse_llm_endpoint(raw_url)
+        if canonical is None:
+            return False, error
         provider = str(getattr(endpoint, "provider", "openai") or "openai").strip().lower()
-        model = str(getattr(endpoint, "model_name", "") or "").strip().lower()
-        host = ""
-        match = re.match(r"^https?://([^/:\s]+)", base_url)
-        if match:
-            host = match.group(1)
-        local_hosts = {"localhost", "127.0.0.1", "::1"}
-        local = (
-            provider in {"ollama", "local", "self_hosted"}
-            or (host in local_hosts)
-            or host.endswith(".local")
-        )
-        if local:
-            return True
-        if not getattr(self, "parse_llm_allow_external", False):
-            return False
+        model_name = str(getattr(endpoint, "model_name", "") or "").strip()
+        host = (urlsplit(canonical).hostname or "").lower()
+        if _is_loopback_host(host):
+            return True, ""
+        if provider in _LOCAL_PROVIDER_LABELS:
+            return False, "非 loopback endpoint 不得声明 local/ollama/self_hosted provider"
+        if not bool(getattr(self, "parse_llm_allow_external", False)):
+            return False, "未授权向外部模型发送招标文本（BIDCRAFT_PARSE_LLM_ALLOW_EXTERNAL=false）"
         allowed_providers = _csv_values(self.parse_llm_allowed_providers)
         allowed_models = _csv_values(self.parse_llm_allowed_models)
-        allowed_endpoints = _csv_values(self.parse_llm_allowed_endpoints)
-        if allowed_providers and provider not in allowed_providers:
-            return False
-        if allowed_models and not any(
-            model == item or model.startswith(item.rstrip("*")) for item in allowed_models
-        ):
-            return False
-        return not (
-            allowed_endpoints
-            and not any(base_url.startswith(item.rstrip("/")) or host == item for item in allowed_endpoints)
-        )
+        allowed_endpoint_raw = [
+            item.strip() for item in str(self.parse_llm_allowed_endpoints or "").split(",") if item.strip()
+        ]
+        if not allowed_providers:
+            return False, "外部模型 provider 白名单为空"
+        if provider not in allowed_providers:
+            return False, f"provider 不在白名单: {provider}"
+        if not allowed_models:
+            return False, "外部模型 model 白名单为空"
+        if model_name.lower() not in allowed_models:
+            return False, f"model 不在白名单: {model_name}"
+        if not allowed_endpoint_raw:
+            return False, "外部模型 endpoint 白名单为空"
+        allowed_endpoints: set[str] = set()
+        for item in allowed_endpoint_raw:
+            canonical_item, _item_error = canonical_parse_llm_endpoint(item)
+            if canonical_item is not None:
+                allowed_endpoints.add(canonical_item)
+        if not allowed_endpoints:
+            return False, "外部模型 endpoint 白名单无合法条目"
+        if canonical not in allowed_endpoints:
+            return False, f"endpoint 不在白名单: {canonical}"
+        return True, ""
+
+    def parse_llm_external_authorized(self, endpoint: object | None) -> bool:
+        """兼容旧调用：返回严格授权判定的布尔结果。"""
+
+        allowed, _reason = self.parse_llm_authorization(endpoint)
+        return allowed
 
     admin_username: str = field(default_factory=lambda: os.getenv("BIDCRAFT_ADMIN_USER", "admin"))
     admin_password: str = field(default_factory=lambda: os.getenv("BIDCRAFT_ADMIN_PASSWORD", ""))
@@ -863,6 +949,15 @@ def validate_startup(config: Settings | None = None) -> None:
 
 
 settings = Settings()
+
+
+def authorize_parse_llm_request(
+    endpoint: object | None, *, settings_obj: Settings | None = None
+) -> tuple[bool, str]:
+    """统一模型调用授权入口：调用方不得自行判断 provider 标签或白名单。"""
+
+    active = settings_obj or settings
+    return active.parse_llm_authorization(endpoint)
 
 
 class _RequestIdFilter(logging.Filter):

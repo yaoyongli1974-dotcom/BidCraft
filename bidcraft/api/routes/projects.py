@@ -1526,10 +1526,14 @@ def source_file(ref: str, source_id: str) -> FileResponse:
 @router.post("/projects/{ref}/parse")
 def reparse(
     ref: str,
-    parse_policy: str | None = Body(default=None),
+    parse_policy: str | None = Query(default=None),
+    payload: dict | None = Body(default=None),
 ) -> dict[str, Any]:
     # 重解析会做 OCR/文档抽取（秒级到分钟级），拆成"短读事务 → 纯解析 →
     # 短写事务"三段，避免整段时间占用数据库写连接；响应结构与原来一致。
+    if parse_policy is None and isinstance(payload, dict):
+        raw_policy = payload.get("parse_policy")
+        parse_policy = str(raw_policy) if raw_policy else None
     with session_scope() as db:
         project, _role = _project(db, ref)
         _require_write(_role)

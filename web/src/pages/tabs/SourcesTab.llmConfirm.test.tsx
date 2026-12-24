@@ -78,7 +78,8 @@ describe('SourcesTab 规则解析提示', () => {
     workspace.sources = []
     healthState.health = { version: 'test', model_configured: false, offline: false, parse_llm: true }
     confirmStub.mockResolvedValue(true)
-    vi.mocked(uploadSource).mockResolvedValue(RULE_RESULT)
+    vi.mocked(uploadSource).mockReset().mockResolvedValue(RULE_RESULT)
+    vi.mocked(deleteSource).mockReset().mockResolvedValue(RULE_RESULT)
     vi.mocked(parseProject).mockReset().mockResolvedValue(RULE_RESULT)
   })
 
@@ -102,6 +103,7 @@ describe('SourcesTab 规则解析提示', () => {
     chooseFile(container)
     await waitFor(() => expect(uploadSource).toHaveBeenCalledTimes(1))
     expect(confirmStub).toHaveBeenCalledTimes(1)
+    expect((uploadSource as Mock).mock.calls[0][3]).toBe('allow_rules_fallback')
     expect(toast.success).toHaveBeenCalled()
   })
 
@@ -111,7 +113,8 @@ describe('SourcesTab 规则解析提示', () => {
     chooseFile(container)
     await waitFor(() => expect(confirmStub).toHaveBeenCalled())
     expect(confirmStub.mock.calls[0][0].description).toContain('大模型解析已关闭')
-    expect(uploadSource).toHaveBeenCalled()
+    await waitFor(() => expect(uploadSource).toHaveBeenCalledTimes(1))
+    expect((uploadSource as Mock).mock.calls[0][3]).toBe('allow_rules_fallback')
   })
 
   it('已配置大模型但运行期回退时先失败且不写入，确认后才用规则回退重试', async () => {
@@ -126,6 +129,7 @@ describe('SourcesTab 规则解析提示', () => {
     chooseFile(container)
     await waitFor(() => expect(uploadSource).toHaveBeenCalledTimes(2), { timeout: 1000 })
     expect(confirmStub).toHaveBeenCalledTimes(1)
+    expect(confirmStub.mock.calls[0][0].title).toBe('本次解析未使用大模型')
     expect((uploadSource as Mock).mock.calls[0][3]).toBe('require_llm')
     expect((uploadSource as Mock).mock.calls[1][3]).toBe('allow_rules_fallback')
     expect(workspace.reloadProject).toHaveBeenCalled()
@@ -142,7 +146,8 @@ describe('SourcesTab 规则解析提示', () => {
     })
     const { container } = renderTab()
     chooseFile(container)
-    await waitFor(() => expect(uploadSource).toHaveBeenCalled())
+    await waitFor(() => expect(uploadSource).toHaveBeenCalledTimes(1))
+    expect((uploadSource as Mock).mock.calls[0][3]).toBe('require_llm')
     expect(confirmStub).not.toHaveBeenCalled()
   })
 
@@ -181,4 +186,34 @@ describe('SourcesTab 规则解析提示', () => {
     expect(confirmStub.mock.calls[1][0].title).toBe('当前无法使用大模型解析')
     expect(parseProject).not.toHaveBeenCalled()
   })
+  it('require_llm 失败后用户取消规则回退时不再发起写操作', async () => {
+    const llmRequiredError = await readError(new Response(JSON.stringify({ detail: { code: 'LLM_REQUIRED_FAILED', message: '大模型解析未通过验收' } }), { status: 409 }))
+    healthState.health = { version: 'test', model_configured: true, offline: false, parse_llm: true }
+    vi.mocked(uploadSource).mockReset().mockRejectedValueOnce(llmRequiredError)
+    confirmStub.mockResolvedValue(false)
+    const { container } = renderTab()
+    chooseFile(container)
+    await waitFor(() => expect(confirmStub).toHaveBeenCalledTimes(1))
+    expect(confirmStub.mock.calls[0][0].title).toBe('本次解析未使用大模型')
+    expect(uploadSource).toHaveBeenCalledTimes(1)
+    expect((uploadSource as Mock).mock.calls[0][3]).toBe('require_llm')
+    expect(workspace.reloadProject).not.toHaveBeenCalled()
+  })
+
+  it('重解析事前同意规则回退后只执行一次 allow_rules_fallback', async () => {
+    workspace.sources = [
+      {
+        id: 's1', filename: 'tender.txt', size: 10, page_count: 1,
+        parse_state: 'parsed', parse_note: '', role: 'tender', created_at: '2026-12-01T00:00:00Z',
+      } as never,
+    ]
+    confirmStub.mockResolvedValue(true)
+    renderTab()
+    fireEvent.click(screen.getAllByRole('button', { name: '重新解析' })[0])
+    await waitFor(() => expect(parseProject).toHaveBeenCalledTimes(1))
+    expect(confirmStub).toHaveBeenCalledTimes(2)
+    expect((parseProject as Mock).mock.calls[0][1]).toBe('allow_rules_fallback')
+    expect(workspace.reloadProject).toHaveBeenCalled()
+  })
+
 })

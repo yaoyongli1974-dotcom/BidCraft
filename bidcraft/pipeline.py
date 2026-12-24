@@ -406,6 +406,7 @@ def parse_documents(
     texts: list[str] = []
     pages: list[str] = []
     tables: list[Table] = []
+    documents: list[dict] = []
     notes: list[str] = []
     warnings: list[str] = []
     updates: dict[str, dict] = {}
@@ -451,6 +452,22 @@ def parse_documents(
                 notes.append(f"{filename}: 未提取到文本，可能是扫描件，需要 OCR")
         elif parsed.meta.get("ocr_pages"):
             notes.append(f"{filename}: 已对 {parsed.meta['ocr_pages']} 页扫描页执行 OCR")
+        file_hash = str(source.get("checksum") or "").strip()
+        if not file_hash:
+            try:
+                file_hash = sha256_bytes(Path(source["stored_path"]).read_bytes())
+            except OSError:
+                file_hash = ""
+        documents.append(
+            {
+                "source_document_id": str(source.get("source_document_id") or source.get("id") or ""),
+                "source_file_hash": file_hash,
+                "source_filename": filename,
+                "text": parsed.text,
+                "pages": list(parsed.pages),
+                "source_index": len(documents),
+            }
+        )
         texts.append(parsed.text)
         pages.extend(parsed.pages)
         tables.extend(parsed.tables)
@@ -484,10 +501,6 @@ def parse_documents(
         "prompt_version": getattr(llm_extract, "PROMPT_VERSION", ""),
     }
     identity = _PARSE_SOURCE_IDENTITY.get() or {}
-    if client is not None:
-        client_endpoint = getattr(client, "endpoint", None)
-        if client_endpoint is not None and not settings.parse_llm_external_authorized(client_endpoint):
-            raise ParsePolicyError("RULES_ONLY", "未获外部模型数据外发授权，禁止向第三方云端模型发送招标文本", audit)
     if getattr(settings, "parse_llm", True) and (
         client is not None
         or (
@@ -505,9 +518,21 @@ def parse_documents(
                 parse_policy=policy,
                 source_document_id=identity.get("source_document_id", ""),
                 source_file_hash=identity.get("source_file_hash", ""),
+                documents=documents,
             )
         except llm_extract.LlmParsePolicyError as exc:
             raise ParsePolicyError(exc.status, exc.reason, exc.audit) from exc
+        # 跨文件冲突字段/评分项不得由规则兜底值静默补回正式台账。
+        for conflict_key in getattr(llm_meta, "conflict_fields", []) or []:
+            extracted.fields.pop(conflict_key, None)
+        if getattr(llm_meta, "conflicting_scoring", []) or []:
+            conflict_names = {
+                name.split("scoring.", 1)[-1]
+                for name in llm_meta.conflicting_scoring
+            }
+            extracted.scoring = [
+                item for item in extracted.scoring if item.name not in conflict_names
+            ]
         if llm_meta.used:
             llm_stats = merge_extraction(extracted, llm_meta.result)
             notes.append(
