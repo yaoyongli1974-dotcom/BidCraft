@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -190,6 +191,10 @@ def _env_name() -> str:
     return raw if raw in ENVIRONMENTS else DEFAULT_ENV
 
 
+def _csv_values(value: str) -> set[str]:
+    return {item.strip().lower() for item in str(value or "").split(",") if item.strip()}
+
+
 def _bool(name: str, default: bool = False) -> bool:
     raw = os.getenv(name)
     if raw is None:
@@ -308,6 +313,60 @@ class Settings:
     parse_llm_max_tokens: int = field(
         default_factory=lambda: int(os.getenv("BIDCRAFT_PARSE_LLM_MAX_TOKENS", "4000"))
     )
+    #: 数据外发授权（默认拒绝）：第三方云端模型不得在未获明确授权时接收招标文本。
+    parse_llm_allow_external: bool = field(
+        default_factory=lambda: _bool("BIDCRAFT_PARSE_LLM_ALLOW_EXTERNAL", False)
+    )
+    parse_llm_allowed_providers: str = field(
+        default_factory=lambda: os.getenv("BIDCRAFT_PARSE_LLM_ALLOWED_PROVIDERS", "")
+    )
+    parse_llm_allowed_models: str = field(
+        default_factory=lambda: os.getenv("BIDCRAFT_PARSE_LLM_ALLOWED_MODELS", "")
+    )
+    parse_llm_allowed_endpoints: str = field(
+        default_factory=lambda: os.getenv("BIDCRAFT_PARSE_LLM_ALLOWED_ENDPOINTS", "")
+    )
+
+    def parse_llm_external_authorized(self, endpoint: object | None) -> bool:
+        """默认安全：第三方云端模型必须显式授权，本地/自建模型无需外发授权。"""
+
+        if self.offline or not getattr(self, "parse_llm", True):
+            return False
+        if endpoint is None:
+            return False
+        if not getattr(endpoint, "model_configured", False) and not hasattr(endpoint, "complete"):
+            return False
+        base_url = str(getattr(endpoint, "model_base_url", "") or "").strip().lower()
+        provider = str(getattr(endpoint, "provider", "openai") or "openai").strip().lower()
+        model = str(getattr(endpoint, "model_name", "") or "").strip().lower()
+        host = ""
+        match = re.match(r"^https?://([^/:\s]+)", base_url)
+        if match:
+            host = match.group(1)
+        local_hosts = {"localhost", "127.0.0.1", "::1"}
+        local = (
+            provider in {"ollama", "local", "self_hosted"}
+            or (host in local_hosts)
+            or host.endswith(".local")
+        )
+        if local:
+            return True
+        if not getattr(self, "parse_llm_allow_external", False):
+            return False
+        allowed_providers = _csv_values(self.parse_llm_allowed_providers)
+        allowed_models = _csv_values(self.parse_llm_allowed_models)
+        allowed_endpoints = _csv_values(self.parse_llm_allowed_endpoints)
+        if allowed_providers and provider not in allowed_providers:
+            return False
+        if allowed_models and not any(
+            model == item or model.startswith(item.rstrip("*")) for item in allowed_models
+        ):
+            return False
+        return not (
+            allowed_endpoints
+            and not any(base_url.startswith(item.rstrip("/")) or host == item for item in allowed_endpoints)
+        )
+
     admin_username: str = field(default_factory=lambda: os.getenv("BIDCRAFT_ADMIN_USER", "admin"))
     admin_password: str = field(default_factory=lambda: os.getenv("BIDCRAFT_ADMIN_PASSWORD", ""))
     session_days: int = field(

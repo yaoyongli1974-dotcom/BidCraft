@@ -1,8 +1,10 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import type { Mock } from 'vitest'
 import { SourcesTab } from './SourcesTab'
-import { parseProject, uploadSource } from '../../api/project'
+import { deleteSource, parseProject, uploadSource } from '../../api/project'
+import { readError } from '../../lib/http'
 import type { Health } from '../../lib/types'
 
 const workspace = vi.hoisted(() => ({
@@ -77,7 +79,7 @@ describe('SourcesTab 规则解析提示', () => {
     healthState.health = { version: 'test', model_configured: false, offline: false, parse_llm: true }
     confirmStub.mockResolvedValue(true)
     vi.mocked(uploadSource).mockResolvedValue(RULE_RESULT)
-    vi.mocked(parseProject).mockResolvedValue(RULE_RESULT)
+    vi.mocked(parseProject).mockReset().mockResolvedValue(RULE_RESULT)
   })
 
   it('未配置大模型时先弹出明确确认，取消后不上传', async () => {
@@ -112,16 +114,21 @@ describe('SourcesTab 规则解析提示', () => {
     expect(uploadSource).toHaveBeenCalled()
   })
 
-  it('已配置大模型但运行期回退规则解析时再次弹出确认', async () => {
+  it('已配置大模型但运行期回退时先失败且不写入，确认后才用规则回退重试', async () => {
+    const llmRequiredError = await readError(new Response(JSON.stringify({ detail: { code: 'LLM_REQUIRED_FAILED', message: '大模型解析未通过验收' } }), { status: 409 }))
+    vi.mocked(uploadSource).mockReset()
     healthState.health = { version: 'test', model_configured: true, offline: false, parse_llm: true }
-    confirmStub.mockResolvedValueOnce(false)
+    vi.mocked(uploadSource)
+      .mockRejectedValueOnce(llmRequiredError)
+      .mockResolvedValueOnce(RULE_RESULT)
+    confirmStub.mockResolvedValue(true)
     const { container } = renderTab()
     chooseFile(container)
-    await waitFor(() => expect(confirmStub).toHaveBeenCalledTimes(1))
-    expect(confirmStub.mock.calls[0][0].title).toBe('本次解析未使用大模型')
-    expect(confirmStub.mock.calls[0][0].description).toContain('规则解析')
-    expect(uploadSource).toHaveBeenCalledTimes(1)
-    expect(workspace.reloadProject).not.toHaveBeenCalled()
+    await waitFor(() => expect(uploadSource).toHaveBeenCalledTimes(2), { timeout: 1000 })
+    expect(confirmStub).toHaveBeenCalledTimes(1)
+    expect((uploadSource as Mock).mock.calls[0][3]).toBe('require_llm')
+    expect((uploadSource as Mock).mock.calls[1][3]).toBe('allow_rules_fallback')
+    expect(workspace.reloadProject).toHaveBeenCalled()
   })
 
   it('大模型正常解析时不弹出规则解析确认', async () => {
@@ -139,6 +146,27 @@ describe('SourcesTab 规则解析提示', () => {
     expect(confirmStub).not.toHaveBeenCalled()
   })
 
+  it('删除源文件时运行期回退在删除前确认：拒绝后不删除，确认后按规则重建', async () => {
+    const llmRequiredError = await readError(new Response(JSON.stringify({ detail: { code: 'LLM_REQUIRED_FAILED', message: '大模型解析未通过验收' } }), { status: 409 }))
+    vi.mocked(deleteSource).mockReset()
+    workspace.sources = [
+      { id: 's1', filename: 'a.txt' } as never,
+      { id: 's2', filename: 'b.txt' } as never,
+    ]
+    healthState.health = { version: 'test', model_configured: true, offline: false, parse_llm: true }
+    vi.mocked(deleteSource)
+      .mockRejectedValueOnce(llmRequiredError)
+      .mockResolvedValueOnce(RULE_RESULT)
+    confirmStub.mockResolvedValue(true)
+    renderTab()
+    fireEvent.click(screen.getAllByRole('button', { name: /删除并重建/ })[0])
+    await waitFor(() => expect(confirmStub).toHaveBeenCalledTimes(2), { timeout: 1000 })
+    expect(confirmStub.mock.calls[1][0].title).toBe('本次解析未使用大模型')
+    expect(deleteSource).toHaveBeenCalledTimes(2)
+    expect((deleteSource as Mock).mock.calls[0][2]).toBe('require_llm')
+    expect((deleteSource as Mock).mock.calls[1][2]).toBe('allow_rules_fallback')
+  })
+
   it('重新解析时未配置模型需要明确确认后才执行', async () => {
     workspace.sources = [
       {
@@ -149,7 +177,7 @@ describe('SourcesTab 规则解析提示', () => {
     confirmStub.mockResolvedValueOnce(true).mockResolvedValueOnce(false)
     renderTab()
     fireEvent.click(screen.getAllByRole('button', { name: '重新解析' })[0])
-    await waitFor(() => expect(confirmStub).toHaveBeenCalledTimes(2))
+    await waitFor(() => expect(confirmStub).toHaveBeenCalledTimes(2), { timeout: 1000 })
     expect(confirmStub.mock.calls[1][0].title).toBe('当前无法使用大模型解析')
     expect(parseProject).not.toHaveBeenCalled()
   })

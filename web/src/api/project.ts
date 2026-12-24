@@ -546,13 +546,17 @@ export async function getSources(ref: string): Promise<SourceFile[]> {
   return asArray<SourceFile>(data, 'sources')
 }
 
+export type ParsePolicy = 'require_llm' | 'allow_rules_fallback'
+
 export function uploadSource(
   ref: string,
   file: File,
   onProgress?: (percent: number) => void,
+  parsePolicy?: ParsePolicy,
 ): Promise<UploadResult> {
   const form = new FormData()
   form.append('file', file)
+  if (parsePolicy) form.append('parse_policy', parsePolicy)
   return uploadForm<UploadResult>(
     `/projects/${encodeURIComponent(ref)}/sources`,
     form,
@@ -560,14 +564,19 @@ export function uploadSource(
   )
 }
 
-export const deleteSource = (ref: string, sourceId: string) =>
-  request<UploadResult>(
-    `/projects/${encodeURIComponent(ref)}/sources/${encodeURIComponent(sourceId)}`,
+export const deleteSource = (ref: string, sourceId: string, parsePolicy?: ParsePolicy) => {
+  const query = parsePolicy ? `?parse_policy=${encodeURIComponent(parsePolicy)}` : ''
+  return request<UploadResult>(
+    `/projects/${encodeURIComponent(ref)}/sources/${encodeURIComponent(sourceId)}${query}`,
     { method: 'DELETE' },
   )
+}
 
-export const parseProject = (ref: string) =>
-  request<ParseResult>(`/projects/${encodeURIComponent(ref)}/parse`, { method: 'POST' })
+export const parseProject = (ref: string, parsePolicy?: ParsePolicy) =>
+  request<ParseResult>(`/projects/${encodeURIComponent(ref)}/parse`, {
+    method: 'POST',
+    ...(parsePolicy ? { body: JSON.stringify({ parse_policy: parsePolicy }) } : {}),
+  })
 
 export const sourceFileUrl = (ref: string, sourceId: string) =>
   `/projects/${encodeURIComponent(ref)}/sources/${encodeURIComponent(sourceId)}/file`

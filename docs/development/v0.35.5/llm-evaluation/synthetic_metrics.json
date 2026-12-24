@@ -1,0 +1,53 @@
+[
+  {
+    "id": "SYN-001-basic",
+    "type": "text",
+    "status": "LLM_REVIEW_REQUIRED",
+    "calls": 1,
+    "accepted_items": 11,
+    "rejected": 1,
+    "chunks_total": 1,
+    "chunks_used": 1,
+    "field_tp": 6,
+    "field_fn": 0,
+    "score_tp": 2,
+    "score_fp": 1,
+    "score_fn": 1,
+    "coverage_complete": true,
+    "manual_review_fields": 1
+  },
+  {
+    "id": "SYN-002-multilot",
+    "type": "text-multilot",
+    "status": "LLM_SUCCEEDED",
+    "calls": 1,
+    "accepted_items": 8,
+    "rejected": 0,
+    "chunks_total": 1,
+    "chunks_used": 1,
+    "field_tp": 1,
+    "field_fn": 0,
+    "score_tp": 2,
+    "score_fp": 2,
+    "score_fn": 2,
+    "coverage_complete": true,
+    "manual_review_fields": 0
+  },
+  {
+    "id": "SYN-003-ocr-noise-long",
+    "type": "ocr-noise",
+    "status": "LLM_SUCCEEDED",
+    "calls": 1,
+    "accepted_items": 6,
+    "rejected": 0,
+    "chunks_total": 1,
+    "chunks_used": 1,
+    "field_tp": 2,
+    "field_fn": 0,
+    "score_tp": 2,
+    "score_fp": 1,
+    "score_fn": 1,
+    "coverage_complete": true,
+    "manual_review_fields": 0
+  }
+]

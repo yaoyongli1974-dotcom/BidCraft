@@ -153,7 +153,7 @@ def test_upload_and_reparse_use_configured_llm(db, tmp_path, monkeypatch):
 
     # 1) 上传时配置了模型：必须走大模型解析并补齐原文明确内容。
     monkeypatch.setattr(settings, "offline", False)
-    monkeypatch.setattr(settings, "model_base_url", "http://fake.local/v1")
+    monkeypatch.setattr(settings, "model_base_url", "http://localhost:9/v1")
     monkeypatch.setattr(settings, "model_name", "fake-chat")
     source = tmp_path / "prose.txt"
     source.write_text(PROSE, encoding="utf-8")
