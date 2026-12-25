@@ -1,0 +1,826 @@
+{
+  "fixtures": {
+    "ok.png": {
+      "size": 143,
+      "production_accept": true,
+      "production_detail": "ok:PNG:64x48:RGB",
+      "poc_accept": true,
+      "poc_reason": "ok",
+      "poc_format": "PNG",
+      "poc_dims": [
+        64,
+        48
+      ],
+      "poc_mode": "RGB",
+      "agreement": true,
+      "probe": {
+        "frames": 1,
+        "alpha": false,
+        "orientation": null
+      }
+    },
+    "truncated.png": {
+      "size": 113,
+      "production_accept": false,
+      "production_detail": "rejected:400:替换文件不是可正常解码的图片",
+      "poc_accept": false,
+      "poc_reason": "truncated_chunk",
+      "poc_format": "PNG",
+      "poc_dims": [
+        64,
+        48
+      ],
+      "poc_mode": "RGB",
+      "agreement": true,
+      "probe": {
+        "frames": 1,
+        "alpha": false,
+        "orientation": null
+      }
+    },
+    "bad_header.png": {
+      "size": 18,
+      "production_accept": false,
+      "production_detail": "rejected:400:替换文件不是可正常解码的图片",
+      "poc_accept": false,
+      "poc_reason": "truncated",
+      "poc_format": "PNG",
+      "poc_dims": [
+        0,
+        0
+      ],
+      "poc_mode": "UNKNOWN",
+      "agreement": true,
+      "probe": {
+        "frames": null,
+        "alpha": null,
+        "orientation": null
+      }
+    },
+    "bmp.bmp": {
+      "size": 9270,
+      "production_accept": true,
+      "production_detail": "ok:BMP:64x48:RGB",
+      "poc_accept": true,
+      "poc_reason": "ok",
+      "poc_format": "BMP",
+      "poc_dims": [
+        64,
+        48
+      ],
+      "poc_mode": "RGB",
+      "agreement": true,
+      "probe": {
+        "frames": 1,
+        "alpha": false,
+        "orientation": null
+      }
+    },
+    "ok.jpg": {
+      "size": 677,
+      "production_accept": true,
+      "production_detail": "ok:JPEG:64x48:RGB",
+      "poc_accept": true,
+      "poc_reason": "ok",
+      "poc_format": "JPEG",
+      "poc_dims": [
+        64,
+        48
+      ],
+      "poc_mode": "RGB",
+      "agreement": true,
+      "probe": {
+        "frames": 1,
+        "alpha": false,
+        "orientation": null
+      }
+    },
+    "cmyk.jpg": {
+      "size": 397,
+      "production_accept": true,
+      "production_detail": "ok:JPEG:32x32:CMYK",
+      "poc_accept": true,
+      "poc_reason": "ok",
+      "poc_format": "JPEG",
+      "poc_dims": [
+        32,
+        32
+      ],
+      "poc_mode": "CMYK",
+      "agreement": true,
+      "probe": {
+        "frames": 1,
+        "alpha": false,
+        "orientation": null
+      }
+    },
+    "multi.gif": {
+      "size": 418,
+      "production_accept": true,
+      "production_detail": "ok:GIF:32x32:P",
+      "poc_accept": true,
+      "poc_reason": "ok",
+      "poc_format": "GIF",
+      "poc_dims": [
+        32,
+        32
+      ],
+      "poc_mode": "P",
+      "agreement": true,
+      "probe": {
+        "frames": 3,
+        "alpha": false,
+        "orientation": null
+      }
+    },
+    "transparent.png": {
+      "size": 101,
+      "production_accept": true,
+      "production_detail": "ok:PNG:32x32:RGBA",
+      "poc_accept": true,
+      "poc_reason": "ok",
+      "poc_format": "PNG",
+      "poc_dims": [
+        32,
+        32
+      ],
+      "poc_mode": "RGBA",
+      "agreement": true,
+      "probe": {
+        "frames": 1,
+        "alpha": true,
+        "orientation": null
+      }
+    },
+    "webp.webp": {
+      "size": 80,
+      "production_accept": true,
+      "production_detail": "ok:WEBP:48x32:RGB",
+      "poc_accept": true,
+      "poc_reason": "ok",
+      "poc_format": "WEBP",
+      "poc_dims": [
+        48,
+        32
+      ],
+      "poc_mode": "RGB",
+      "agreement": true,
+      "probe": {
+        "frames": 1,
+        "alpha": false,
+        "orientation": null
+      }
+    },
+    "rotated.jpg": {
+      "size": 691,
+      "production_accept": true,
+      "production_detail": "ok:JPEG:40x20:RGB",
+      "poc_accept": true,
+      "poc_reason": "ok",
+      "poc_format": "JPEG",
+      "poc_dims": [
+        40,
+        20
+      ],
+      "poc_mode": "RGB",
+      "agreement": true,
+      "probe": {
+        "frames": 1,
+        "alpha": false,
+        "orientation": 6
+      }
+    },
+    "bad_exif.jpg": {
+      "size": 671,
+      "production_accept": true,
+      "production_detail": "ok:JPEG:40x20:RGB",
+      "poc_accept": true,
+      "poc_reason": "ok",
+      "poc_format": "JPEG",
+      "poc_dims": [
+        40,
+        20
+      ],
+      "poc_mode": "RGB",
+      "agreement": true,
+      "probe": {
+        "frames": 1,
+        "alpha": false,
+        "orientation": null
+      }
+    },
+    "ocr_zh.png": {
+      "size": 23138,
+      "production_accept": true,
+      "production_detail": "ok:PNG:900x320:RGB",
+      "poc_accept": true,
+      "poc_reason": "ok",
+      "poc_format": "PNG",
+      "poc_dims": [
+        900,
+        320
+      ],
+      "poc_mode": "RGB",
+      "agreement": true,
+      "probe": {
+        "frames": 1,
+        "alpha": false,
+        "orientation": null
+      }
+    },
+    "ocr_lowres.png": {
+      "size": 4449,
+      "production_accept": true,
+      "production_detail": "ok:PNG:260x90:RGB",
+      "poc_accept": true,
+      "poc_reason": "ok",
+      "poc_format": "PNG",
+      "poc_dims": [
+        260,
+        90
+      ],
+      "poc_mode": "RGB",
+      "agreement": true,
+      "probe": {
+        "frames": 1,
+        "alpha": false,
+        "orientation": null
+      }
+    },
+    "ocr_small.png": {
+      "size": 8585,
+      "production_accept": true,
+      "production_detail": "ok:PNG:800x240:RGB",
+      "poc_accept": true,
+      "poc_reason": "ok",
+      "poc_format": "PNG",
+      "poc_dims": [
+        800,
+        240
+      ],
+      "poc_mode": "RGB",
+      "agreement": true,
+      "probe": {
+        "frames": 1,
+        "alpha": false,
+        "orientation": null
+      }
+    },
+    "ocr_transparent.png": {
+      "size": 4330,
+      "production_accept": true,
+      "production_detail": "ok:PNG:500x120:RGBA",
+      "poc_accept": true,
+      "poc_reason": "ok",
+      "poc_format": "PNG",
+      "poc_dims": [
+        500,
+        120
+      ],
+      "poc_mode": "RGBA",
+      "agreement": true,
+      "probe": {
+        "frames": 1,
+        "alpha": true,
+        "orientation": null
+      }
+    },
+    "ocr_tilt.png": {
+      "size": 8941,
+      "production_accept": true,
+      "production_detail": "ok:PNG:728x336:RGB",
+      "poc_accept": true,
+      "poc_reason": "ok",
+      "poc_format": "PNG",
+      "poc_dims": [
+        728,
+        336
+      ],
+      "poc_mode": "RGB",
+      "agreement": true,
+      "probe": {
+        "frames": 1,
+        "alpha": false,
+        "orientation": null
+      }
+    },
+    "ocr_table.png": {
+      "size": 14323,
+      "production_accept": true,
+      "production_detail": "ok:PNG:700x220:RGB",
+      "poc_accept": true,
+      "poc_reason": "ok",
+      "poc_format": "PNG",
+      "poc_dims": [
+        700,
+        220
+      ],
+      "poc_mode": "RGB",
+      "agreement": true,
+      "probe": {
+        "frames": 1,
+        "alpha": false,
+        "orientation": null
+      }
+    },
+    "ocr_bg.png": {
+      "size": 6079,
+      "production_accept": true,
+      "production_detail": "ok:PNG:700x400:RGB",
+      "poc_accept": true,
+      "poc_reason": "ok",
+      "poc_format": "PNG",
+      "poc_dims": [
+        700,
+        400
+      ],
+      "poc_mode": "RGB",
+      "agreement": true,
+      "probe": {
+        "frames": 1,
+        "alpha": false,
+        "orientation": null
+      }
+    },
+    "ocr_cmyk.jpg": {
+      "size": 10158,
+      "production_accept": true,
+      "production_detail": "ok:JPEG:600x150:CMYK",
+      "poc_accept": true,
+      "poc_reason": "ok",
+      "poc_format": "JPEG",
+      "poc_dims": [
+        600,
+        150
+      ],
+      "poc_mode": "CMYK",
+      "agreement": true,
+      "probe": {
+        "frames": 1,
+        "alpha": false,
+        "orientation": null
+      }
+    },
+    "ocr_rotated.jpg": {
+      "size": 5645,
+      "production_accept": true,
+      "production_detail": "ok:JPEG:600x160:RGB",
+      "poc_accept": true,
+      "poc_reason": "ok",
+      "poc_format": "JPEG",
+      "poc_dims": [
+        600,
+        160
+      ],
+      "poc_mode": "RGB",
+      "agreement": true,
+      "probe": {
+        "frames": 1,
+        "alpha": false,
+        "orientation": 6
+      }
+    },
+    "ocr_multi.gif": {
+      "size": 908,
+      "production_accept": true,
+      "production_detail": "ok:GIF:500x120:P",
+      "poc_accept": true,
+      "poc_reason": "ok",
+      "poc_format": "GIF",
+      "poc_dims": [
+        500,
+        120
+      ],
+      "poc_mode": "P",
+      "agreement": true,
+      "probe": {
+        "frames": 1,
+        "alpha": false,
+        "orientation": null
+      }
+    },
+    "huge.png": {
+      "size": 59861,
+      "production_accept": false,
+      "production_detail": "rejected:413:替换图片像素数超过上限",
+      "poc_accept": false,
+      "poc_reason": "too_many_pixels",
+      "poc_format": "PNG",
+      "poc_dims": [
+        6000,
+        3000
+      ],
+      "poc_mode": "RGB",
+      "agreement": true,
+      "probe": {
+        "frames": 1,
+        "alpha": false,
+        "orientation": null
+      }
+    },
+    "mode_i.tif": {
+      "size": 198,
+      "production_accept": false,
+      "production_detail": "rejected:400:替换图片仅支持 PNG/JPG/GIF/BMP/WEBP 格式",
+      "poc_accept": false,
+      "poc_reason": "unknown_format",
+      "poc_format": "UNKNOWN",
+      "poc_dims": [
+        0,
+        0
+      ],
+      "poc_mode": "UNKNOWN",
+      "agreement": true,
+      "probe": {
+        "frames": null,
+        "alpha": null,
+        "orientation": null
+      }
+    },
+    "empty.bin": {
+      "size": 0,
+      "production_accept": false,
+      "production_detail": "rejected:400:替换图片不能为空",
+      "poc_accept": false,
+      "poc_reason": "empty",
+      "poc_format": "UNKNOWN",
+      "poc_dims": [
+        0,
+        0
+      ],
+      "poc_mode": "UNKNOWN",
+      "agreement": true,
+      "probe": {
+        "frames": null,
+        "alpha": null,
+        "orientation": null
+      }
+    },
+    "text.txt": {
+      "size": 36,
+      "production_accept": false,
+      "production_detail": "rejected:400:替换文件不是可正常解码的图片",
+      "poc_accept": false,
+      "poc_reason": "unknown_format",
+      "poc_format": "UNKNOWN",
+      "poc_dims": [
+        0,
+        0
+      ],
+      "poc_mode": "UNKNOWN",
+      "agreement": true,
+      "probe": {
+        "frames": null,
+        "alpha": null,
+        "orientation": null
+      }
+    },
+    "exe.png": {
+      "size": 69,
+      "production_accept": false,
+      "production_detail": "rejected:400:替换文件不是有效图片",
+      "poc_accept": false,
+      "poc_reason": "executable_disguise",
+      "poc_format": "UNKNOWN",
+      "poc_dims": [
+        0,
+        0
+      ],
+      "poc_mode": "UNKNOWN",
+      "agreement": true,
+      "probe": {
+        "frames": null,
+        "alpha": null,
+        "orientation": null
+      }
+    },
+    "html.png": {
+      "size": 38,
+      "production_accept": false,
+      "production_detail": "rejected:400:替换文件不是有效图片",
+      "poc_accept": false,
+      "poc_reason": "executable_disguise",
+      "poc_format": "UNKNOWN",
+      "poc_dims": [
+        0,
+        0
+      ],
+      "poc_mode": "UNKNOWN",
+      "agreement": true,
+      "probe": {
+        "frames": null,
+        "alpha": null,
+        "orientation": null
+      }
+    },
+    "png_header_only.png": {
+      "size": 8,
+      "production_accept": false,
+      "production_detail": "rejected:400:替换文件不是可正常解码的图片",
+      "poc_accept": false,
+      "poc_reason": "truncated",
+      "poc_format": "PNG",
+      "poc_dims": [
+        0,
+        0
+      ],
+      "poc_mode": "UNKNOWN",
+      "agreement": true,
+      "probe": {
+        "frames": null,
+        "alpha": null,
+        "orientation": null
+      }
+    },
+    "huge_header.png": {
+      "size": 66,
+      "production_accept": false,
+      "production_detail": "rejected:400:替换文件不是可正常解码的图片",
+      "poc_accept": false,
+      "poc_reason": "too_many_pixels",
+      "poc_format": "PNG",
+      "poc_dims": [
+        20000,
+        20000
+      ],
+      "poc_mode": "RGB",
+      "agreement": true,
+      "probe": {
+        "frames": 1,
+        "alpha": false,
+        "orientation": null
+      }
+    },
+    "bad_crc.png": {
+      "size": 143,
+      "production_accept": true,
+      "production_detail": "ok:PNG:64x48:RGB",
+      "poc_accept": false,
+      "poc_reason": "bad_crc",
+      "poc_format": "PNG",
+      "poc_dims": [
+        64,
+        48
+      ],
+      "poc_mode": "RGB",
+      "agreement": false,
+      "probe": {
+        "frames": 1,
+        "alpha": false,
+        "orientation": null
+      }
+    }
+  },
+  "limits": {
+    "max_bytes": 5242880,
+    "max_pixels": 16000000,
+    "poc_max_bytes": 5242880,
+    "poc_max_pixels": 16000000,
+    "byte_cap_matches": true,
+    "pixel_cap_matches": true
+  },
+  "ocr": {
+    "samples": [
+      {
+        "sample": "ocr_zh.png",
+        "reference": "投标文件编制系统\n项目名称：智慧园区建设项目\n投标人：示例科技有限公司",
+        "synthetic": true,
+        "direct": {
+          "text": "投标文件编制系统\n项目名称: 智慧园区建设项目\n投标人: 示例科技有限公司",
+          "cer": 0.0606,
+          "wer": 1.3333,
+          "seconds": 0.267
+        },
+        "preprocessed": {
+          "text": "投标文件编制系统\n项目名称: 智慧园区建设项目\n投标人: 示例科技有限公司",
+          "cer": 0.0606,
+          "wer": 1.3333,
+          "seconds": 0.276
+        }
+      },
+      {
+        "sample": "ocr_lowres.png",
+        "reference": "投标文件编制系统\n报价表 总价 100 万元",
+        "synthetic": true,
+        "direct": {
+          "text": "投标文件编制系统\n报价表 总价 100 万元",
+          "cer": 0.0,
+          "wer": 0.0,
+          "seconds": 0.214
+        },
+        "preprocessed": {
+          "text": "投标文件编制系统\n报价表 总价 100 万元",
+          "cer": 0.0,
+          "wer": 0.0,
+          "seconds": 0.228
+        }
+      },
+      {
+        "sample": "ocr_small.png",
+        "reference": "第三章 评标办法\n1. 资格审查标准\n2. 技术评分明细表",
+        "synthetic": true,
+        "direct": {
+          "text": "2. RAED RAR",
+          "cer": 0.9167,
+          "wer": 1.0,
+          "seconds": 0.192
+        },
+        "preprocessed": {
+          "text": "2. RAED RAR",
+          "cer": 0.9167,
+          "wer": 1.0,
+          "seconds": 0.204
+        }
+      },
+      {
+        "sample": "ocr_transparent.png",
+        "reference": "透明背景 招标文件",
+        "synthetic": true,
+        "direct": {
+          "text": "透明背景 招标文件",
+          "cer": 0.0,
+          "wer": 0.0,
+          "seconds": 0.167
+        },
+        "preprocessed": {
+          "text": "透明背景 招标文件",
+          "cer": 0.0,
+          "wer": 0.0,
+          "seconds": 0.189
+        }
+      },
+      {
+        "sample": "ocr_cmyk.jpg",
+        "reference": "中标候选人公示",
+        "synthetic": true,
+        "direct": {
+          "text": "中标候选人公示",
+          "cer": 0.0,
+          "wer": 0.0,
+          "seconds": 0.195
+        },
+        "preprocessed": {
+          "text": "中标候选人公示",
+          "cer": 0.0,
+          "wer": 0.0,
+          "seconds": 0.207
+        }
+      },
+      {
+        "sample": "ocr_rotated.jpg",
+        "reference": "旋转校正 评标报告",
+        "synthetic": true,
+        "direct": {
+          "text": "旋转校正 评标报告",
+          "cer": 0.0,
+          "wer": 0.0,
+          "seconds": 0.182
+        },
+        "preprocessed": {
+          "text": "旋转校正 评标报告",
+          "cer": 0.0,
+          "wer": 0.0,
+          "seconds": 0.185
+        }
+      },
+      {
+        "sample": "ocr_multi.gif",
+        "reference": "扫描件 第一页",
+        "synthetic": true,
+        "direct": {
+          "text": "扫描件 第一页",
+          "cer": 0.0,
+          "wer": 0.0,
+          "seconds": 0.177
+        },
+        "preprocessed": {
+          "text": "",
+          "cer": 1.0,
+          "wer": 1.0,
+          "seconds": 0.15
+        }
+      },
+      {
+        "sample": "ocr_tilt.png",
+        "reference": "倾斜扫描件 资格预审",
+        "synthetic": true,
+        "direct": {
+          "text": "age Paced",
+          "cer": 1.0,
+          "wer": 1.0,
+          "seconds": 0.204
+        },
+        "preprocessed": {
+          "text": "age Paced",
+          "cer": 1.0,
+          "wer": 1.0,
+          "seconds": 0.255
+        }
+      },
+      {
+        "sample": "ocr_table.png",
+        "reference": "序号\n项目\n金额\n服务器\n120万\n存储\n80万\n交换机\n35万",
+        "synthetic": true,
+        "direct": {
+          "text": "序号                           项目                             金额\n1                                     服务器                              120万\n2                                     存储                                 80万\n3                                     交换机                             35万",
+          "cer": 0.125,
+          "wer": 0.3333,
+          "seconds": 0.244
+        },
+        "preprocessed": {
+          "text": "序号                           项目                             金额\n1                                     服务器                              120万\n2                                     存储                                 80万\n3                                     交换机                             35万",
+          "cer": 0.125,
+          "wer": 0.3333,
+          "seconds": 0.234
+        }
+      },
+      {
+        "sample": "ocr_bg.png",
+        "reference": "准入条件",
+        "synthetic": true,
+        "direct": {
+          "text": "BARE",
+          "cer": 1.0,
+          "wer": 1.0,
+          "seconds": 0.178
+        },
+        "preprocessed": {
+          "text": "准入条件",
+          "cer": 0.0,
+          "wer": 0.0,
+          "seconds": 0.21
+        }
+      }
+    ],
+    "corpus_type": "SYNTHETIC_ONLY"
+  },
+  "svg": {
+    "available_backends": [
+      "inkscape",
+      "magick",
+      "convert"
+    ],
+    "backends": {
+      "inkscape": {
+        "ok": true,
+        "bytes": 24819,
+        "seconds": 0.223,
+        "width": 800,
+        "height": 450
+      },
+      "imagemagick": {
+        "ok": true,
+        "bytes": 24988,
+        "seconds": 0.257,
+        "width": 800,
+        "height": 450
+      }
+    },
+    "pillow_production": {
+      "ok": true,
+      "bytes": 17158,
+      "seconds": 0.027,
+      "width": 800,
+      "height": 450
+    },
+    "auto": {
+      "ok": true,
+      "bytes": 4410,
+      "seconds": 0.22,
+      "backend": "inkscape"
+    },
+    "unsafe_rejected": true
+  },
+  "timings_ms": {
+    "ok.png": 0.004,
+    "truncated.png": 0.003,
+    "bad_header.png": 0.001,
+    "bmp.bmp": 0.002,
+    "ok.jpg": 0.005,
+    "cmyk.jpg": 0.004,
+    "multi.gif": 0.004,
+    "transparent.png": 0.004,
+    "webp.webp": 0.002,
+    "rotated.jpg": 0.007,
+    "bad_exif.jpg": 0.006,
+    "ocr_zh.png": 0.009,
+    "ocr_lowres.png": 0.005,
+    "ocr_small.png": 0.006,
+    "ocr_transparent.png": 0.005,
+    "ocr_tilt.png": 0.006,
+    "ocr_table.png": 0.007,
+    "ocr_bg.png": 0.005,
+    "ocr_cmyk.jpg": 0.004,
+    "ocr_rotated.jpg": 0.007,
+    "ocr_multi.gif": 0.003,
+    "huge.png": 0.017,
+    "mode_i.tif": 0.002,
+    "empty.bin": 0.001,
+    "text.txt": 0.002,
+    "exe.png": 0.001,
+    "html.png": 0.001,
+    "png_header_only.png": 0.001,
+    "huge_header.png": 0.004,
+    "bad_crc.png": 0.005
+  }
+}
