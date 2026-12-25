@@ -27,6 +27,7 @@ class ExtractedField:
     quote: str = ""
     confidence: float = 0.0
     page: int = 0
+    evidence: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass

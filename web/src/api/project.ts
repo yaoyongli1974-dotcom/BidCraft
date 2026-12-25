@@ -546,7 +546,7 @@ export async function getSources(ref: string): Promise<SourceFile[]> {
   return asArray<SourceFile>(data, 'sources')
 }
 
-export type ParsePolicy = 'require_llm' | 'allow_rules_fallback'
+export type ParsePolicy = 'compat' | 'require_llm' | 'allow_rules_fallback'
 
 export function uploadSource(
   ref: string,
@@ -572,11 +572,12 @@ export const deleteSource = (ref: string, sourceId: string, parsePolicy?: ParseP
   )
 }
 
-export const parseProject = (ref: string, parsePolicy?: ParsePolicy) =>
-  request<ParseResult>(`/projects/${encodeURIComponent(ref)}/parse`, {
+export const parseProject = (ref: string, parsePolicy?: ParsePolicy) => {
+  const query = parsePolicy ? `?parse_policy=${encodeURIComponent(parsePolicy)}` : ''
+  return request<ParseResult>(`/projects/${encodeURIComponent(ref)}/parse${query}`, {
     method: 'POST',
-    ...(parsePolicy ? { body: JSON.stringify({ parse_policy: parsePolicy }) } : {}),
   })
+}
 
 export const sourceFileUrl = (ref: string, sourceId: string) =>
   `/projects/${encodeURIComponent(ref)}/sources/${encodeURIComponent(sourceId)}/file`

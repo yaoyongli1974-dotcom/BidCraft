@@ -1,5 +1,5 @@
 import { ApiError, asArray, jsonBody, request } from '../lib/http'
-import type { AdminRulePackage, BulkIssueStatusResult, CheckResult, Issue, IssueStatus, ModelConfig, ModelInput, RequirementResponse, RequirementResponseStatus, RiskGate, RiskOverview, RulePackageValidation, TestResult, TextQaSettings, TypoRule } from '../lib/types'
+import type { AdminRulePackage, BulkIssueStatusResult, CheckResult, Issue, IssueStatus, ModelConfig, ModelDiscoverInput, ModelDiscoverResult, ModelInput, RequirementResponse, RequirementResponseStatus, RiskGate, RiskOverview, RulePackageValidation, TestResult, TextQaSettings, TypoRule } from '../lib/types'
 import { asBool, asNumber, asText, normalizeRequirement, normalizeRiskCategory, normalizeRiskTier, normalizeRulePackage, normalizeTextQa, normalizeValidation } from './shared'
 
 // ---------------------------------------------------------------- compliance domain
@@ -82,6 +82,9 @@ export const deleteModel = (id: string) =>
 
 export const testModel = (id: string) =>
   request<TestResult>(`/admin/models/${encodeURIComponent(id)}/test`, { method: 'POST' })
+
+export const discoverModels = (payload: ModelDiscoverInput) =>
+  request<ModelDiscoverResult>('/admin/models/discover', jsonBody(payload))
 
 export const runCheck = (ref: string) =>
   request<CheckResult>(`/projects/${encodeURIComponent(ref)}/check`, { method: 'POST' })

@@ -504,6 +504,14 @@ class ModelUpdate(BaseModel):
     is_default: bool | None = None
 
 
+class ModelDiscoverRequest(BaseModel):
+    base_url: str = ""
+    api_key: str = ""
+    provider: str = "openai"
+    kind: str = "chat"
+    config_id: str | None = None
+
+
 class KbDocMeta(BaseModel):
     source: str = Field(min_length=1, max_length=1000)
     #: 必填：缺省不再默认成 other，避免把未分类素材当免检类别。

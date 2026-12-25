@@ -39,6 +39,7 @@ from ..shared import (  # noqa: F401
     KnowledgeBase,
     ModelConfig,
     ModelCreate,
+    ModelDiscoverRequest,
     ModelUpdate,
     Path,
     Plugin,
@@ -188,6 +189,68 @@ def create_model(payload: ModelCreate, request: Request) -> dict[str, Any]:
             {"model_id": row.id, "name": row.name, "kind": row.kind, "provider": row.provider},
         )
         return model_config.model_payload(row)
+
+
+@router.post("/admin/models/discover")
+def discover_model_parameters(
+    payload: ModelDiscoverRequest, request: Request
+) -> dict[str, Any]:
+    """按管理员填写的地址与密钥读取可用模型及上下文/输出限制。"""
+    require_super(request)
+    validate_kind(payload.kind, payload.provider)
+    base_url = (payload.base_url or "").strip()
+    if not base_url:
+        raise HTTPException(status_code=400, detail="请填写 Base URL")
+    api_key = (payload.api_key or "").strip()
+    config_id = (payload.config_id or "").strip() or None
+    if not api_key and config_id:
+        with session_scope() as db:
+            row = db.get(ModelConfig, config_id)
+            if row is None:
+                raise HTTPException(status_code=404, detail="模型不存在")
+            if row.kind != payload.kind or row.provider != payload.provider:
+                raise HTTPException(
+                    status_code=400, detail="模型类型或提供方已变更，请重新填写 API Key"
+                )
+            if model_config.api_base(row.base_url).rstrip("/") != model_config.api_base(base_url).rstrip("/"):
+                raise HTTPException(
+                    status_code=400, detail="Base URL 已变更，请重新填写 API Key"
+                )
+            api_key = model_config.endpoint_from_config(row).model_api_key
+    result = model_config.discover_models(
+        base_url,
+        provider=payload.provider,
+        kind=payload.kind,
+        api_key=api_key,
+    )
+    canonical, _canonical_error = model_config.canonical_parse_llm_endpoint(
+        model_config.api_base(base_url)
+    )
+    with session_scope() as db:
+        _admin_audit(
+            db,
+            "model.discover",
+            {
+                "provider": payload.provider,
+                "kind": payload.kind,
+                "config_id": config_id,
+                "endpoint": _mask_discovery_endpoint(canonical or base_url),
+                "ok": result.get("ok"),
+                "status": result.get("status"),
+                "reason": result.get("reason"),
+                "model_count": len(result.get("models", [])),
+                "latency_ms": result.get("latency_ms", 0),
+            },
+        )
+    return result
+
+
+def _mask_discovery_endpoint(value: str) -> str:
+    """Audit stores only scheme/host/port/path, never userinfo/query/secret."""
+
+    text = str(value or "").strip()
+    canonical, _error = model_config.canonical_parse_llm_endpoint(text)
+    return (canonical or text)[:300]
 
 
 @router.patch("/admin/models/{model_id}")

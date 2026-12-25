@@ -385,6 +385,69 @@ def resolve_parse_endpoint(db: Session | None):
     return model_config.resolve_chat_endpoint(db)
 
 
+
+def _attach_rule_evidence(extracted, documents: list[dict]) -> None:
+    """给规则抽取结果补充来源文件证据，确保多源文件下每条事实可追溯。"""
+
+    if not documents:
+        return
+
+    def _find_doc(quote: str) -> dict | None:
+        key = llm_extract._match_key(quote)
+        if not key:
+            return None
+        for doc in documents:
+            if key in llm_extract._match_key(str(doc.get("text") or "")):
+                return doc
+        return None
+
+    def _evidence_for(doc: dict | None, field_path: str, value: str, quote: str, page: int = 0) -> dict:
+        if doc is None or not quote:
+            return {}
+        pages = list(doc.get("pages") or [doc.get("text") or ""])
+        compacted_pages = llm_extract._prepare_pages(pages)
+        page_number = int(page or llm_extract._page_for_quote(compacted_pages, quote) or 1)
+        doc_id = str(doc.get("source_document_id") or "")
+        return {
+            "source_document_id": doc_id,
+            "source_file_hash": str(doc.get("source_file_hash") or ""),
+            "source_filename": str(doc.get("source_filename") or ""),
+            "source_chunk_id": f"{doc_id}:rule-chunk-1",
+            "page_number": page_number,
+            "source_quote": quote[:300],
+            "field_path": field_path,
+            "extracted_value": str(value or "")[:500],
+            "evidence_status": "accepted",
+            "validation_reason": "规则抽取引文经来源文件核对",
+            "model_name": "",
+            "prompt_version": "rules_v1",
+        }
+
+    for key, hit in extracted.fields.items():
+        if getattr(hit, "evidence", None):
+            continue
+        quote = str(hit.quote or hit.value or "")
+        doc = _find_doc(quote)
+        ev = _evidence_for(doc, key, hit.value, quote, int(getattr(hit, "page", 0) or 0))
+        if ev:
+            hit.evidence = ev
+    buckets = (
+        ("requirements", "text", lambda item: item.text),
+        ("risks", "text", lambda item: item.text),
+        ("scoring", "name", lambda item: item.name),
+        ("parameters", "name", lambda item: item.name),
+        ("materials", "name", lambda item: item.name),
+    )
+    for bucket, _label, value_fn in buckets:
+        for index, item in enumerate(getattr(extracted, bucket)):
+            if getattr(item, "evidence", None):
+                continue
+            quote = str(getattr(item, "source_quote", "") or value_fn(item) or "")
+            doc = _find_doc(quote)
+            ev = _evidence_for(doc, f"{bucket}[{index}]", value_fn(item), quote)
+            if ev:
+                item.evidence = ev
+
 def parse_documents(
     package_name: str,
     sources: list[dict[str, str]],
@@ -406,6 +469,7 @@ def parse_documents(
     texts: list[str] = []
     pages: list[str] = []
     tables: list[Table] = []
+    documents: list[dict] = []
     notes: list[str] = []
     warnings: list[str] = []
     updates: dict[str, dict] = {}
@@ -451,6 +515,22 @@ def parse_documents(
                 notes.append(f"{filename}: 未提取到文本，可能是扫描件，需要 OCR")
         elif parsed.meta.get("ocr_pages"):
             notes.append(f"{filename}: 已对 {parsed.meta['ocr_pages']} 页扫描页执行 OCR")
+        file_hash = str(source.get("checksum") or "").strip()
+        if not file_hash:
+            try:
+                file_hash = sha256_bytes(Path(source["stored_path"]).read_bytes())
+            except OSError:
+                file_hash = ""
+        documents.append(
+            {
+                "source_document_id": str(source.get("source_document_id") or source.get("id") or ""),
+                "source_file_hash": file_hash,
+                "source_filename": filename,
+                "text": parsed.text,
+                "pages": list(parsed.pages),
+                "source_index": len(documents),
+            }
+        )
         texts.append(parsed.text)
         pages.extend(parsed.pages)
         tables.extend(parsed.tables)
@@ -471,6 +551,7 @@ def parse_documents(
         warnings.append(warning)
         notes.append(warning)
     extracted = extract(raw_text, package, pages=pages, tables=tables)
+    _attach_rule_evidence(extracted, documents)
     policy = normalize_parse_policy(parse_policy if parse_policy is not None else _PARSE_POLICY.get())
     active_endpoint = endpoint if endpoint is not None else _PARSE_ENDPOINT.get()
     if active_endpoint is None and settings.model_configured:
@@ -484,10 +565,6 @@ def parse_documents(
         "prompt_version": getattr(llm_extract, "PROMPT_VERSION", ""),
     }
     identity = _PARSE_SOURCE_IDENTITY.get() or {}
-    if client is not None:
-        client_endpoint = getattr(client, "endpoint", None)
-        if client_endpoint is not None and not settings.parse_llm_external_authorized(client_endpoint):
-            raise ParsePolicyError("RULES_ONLY", "未获外部模型数据外发授权，禁止向第三方云端模型发送招标文本", audit)
     if getattr(settings, "parse_llm", True) and (
         client is not None
         or (
@@ -505,9 +582,21 @@ def parse_documents(
                 parse_policy=policy,
                 source_document_id=identity.get("source_document_id", ""),
                 source_file_hash=identity.get("source_file_hash", ""),
+                documents=documents,
             )
         except llm_extract.LlmParsePolicyError as exc:
             raise ParsePolicyError(exc.status, exc.reason, exc.audit) from exc
+        # 跨文件冲突字段/评分项不得由规则兜底值静默补回正式台账。
+        for conflict_key in getattr(llm_meta, "conflict_fields", []) or []:
+            extracted.fields.pop(conflict_key, None)
+        if getattr(llm_meta, "conflicting_scoring", []) or []:
+            conflict_names = {
+                name.split("scoring.", 1)[-1]
+                for name in llm_meta.conflicting_scoring
+            }
+            extracted.scoring = [
+                item for item in extracted.scoring if item.name not in conflict_names
+            ]
         if llm_meta.used:
             llm_stats = merge_extraction(extracted, llm_meta.result)
             notes.append(

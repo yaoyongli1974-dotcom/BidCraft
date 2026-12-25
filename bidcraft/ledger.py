@@ -63,10 +63,57 @@ class FactLedgerV032(FactLedger):
 
 
 def _dedupe_scoring(items: list[ScoringItemModel]) -> list[ScoringItemModel]:
-    """台账入库前统一去重，避免与覆盖矩阵使用不同口径。"""
+    """台账入库前统一去重，避免与覆盖矩阵使用不同口径；保留多来源证据。"""
 
     rows, _ = normalize_scoring([item.model_dump() for item in items])
-    return [ScoringItemModel(**row) for row in rows]
+    out = [ScoringItemModel(**row) for row in rows]
+    for entry in out:
+        key = re.sub(r"[\s\u3000()（）\[\]【】{}：:、，,。．.\-_/\\]", "", entry.name or "").lower()
+        merged: dict[str, Any] = {}
+        for item in items:
+            item_key = re.sub(r"[\s\u3000()（）\[\]【】{}：:、，,。．.\-_/\\]", "", item.name or "").lower()
+            if item_key == key and (entry.score is None or item.score == entry.score):
+                merged = _merge_evidence(merged, item.evidence)
+        if merged:
+            entry.evidence = merged
+    return out
+
+
+def _merge_evidence(base: dict[str, Any] | None, extra: dict[str, Any] | None) -> dict[str, Any]:
+    """合并同一事实/清单项的多来源证据，保留每个独立来源记录。"""
+
+    left = dict(base or {})
+    right = dict(extra or {})
+    if not left:
+        return right
+    if not right:
+        return left
+    def _core(record: dict[str, Any]) -> tuple[Any, ...]:
+        return (
+            record.get("source_document_id"),
+            record.get("source_file_hash"),
+            record.get("source_chunk_id"),
+            record.get("source_quote"),
+        )
+    items = list(left.get("supporting_evidence") or []) if isinstance(left.get("supporting_evidence"), list) else []
+    seen = {_core(left)} | {_core(item) for item in items if isinstance(item, dict)}
+    if _core(right) not in seen:
+        clean_right = {k: v for k, v in right.items() if k != "supporting_evidence"}
+        items.append(clean_right)
+    # 若右侧还有 supporting_evidence（较少见）也一并保留。
+    for nested in right.get("supporting_evidence") or []:
+        if isinstance(nested, dict) and _core(nested) not in seen:
+            items.append(nested)
+            seen.add(_core(nested))
+    if items:
+        left["supporting_evidence"] = items
+    return left
+
+
+def _merge_record_evidence(first: Any, second: Any) -> None:
+    merged = _merge_evidence(getattr(first, "evidence", None), getattr(second, "evidence", None))
+    if merged:
+        first.evidence = merged
 
 
 def _dedupe_materials(items: list[MaterialItem]) -> list[MaterialItem]:
@@ -82,6 +129,7 @@ def _dedupe_materials(items: list[MaterialItem]) -> list[MaterialItem]:
             existing = merged[key]
             if existing.qty is None or (item.qty is not None and item.qty > existing.qty):
                 existing.qty = item.qty
+            _merge_record_evidence(existing, item)
             continue
         merged[key] = item.model_copy(deep=True)
         order.append(key)
@@ -138,7 +186,14 @@ def build_ledger(
     for spec in package.fields:
         hit = extracted.fields.get(spec.key)
         if hit and hit.value:
-            quote = hit.quote[:300]
+            evidence = dict(getattr(hit, "evidence", {}) or {})
+            quote = (evidence.get("source_quote") or hit.quote)[:300]
+            page = int(evidence.get("page_number") or hit.page or 0)
+            ev_file_id = str(evidence.get("source_document_id") or "") or None
+            fact_file_id = ev_file_id or source_file_id
+            fact_file_name = str(evidence.get("source_filename") or "")
+            if not fact_file_name and source_filename and (not ev_file_id or ev_file_id == source_file_id):
+                fact_file_name = source_filename
             facts.append(
                 FactItemV032(
                     key=spec.key,
@@ -148,11 +203,12 @@ def build_ledger(
                     status="extracted",
                     confidence=hit.confidence,
                     required=spec.required,
-                    source=SourceRef(file=source_filename, page=hit.page, quote=quote),
-                    source_file_id=source_file_id,
-                    source_file_name=source_filename if source_file_id else "",
+                    source=SourceRef(file=fact_file_name, page=page, quote=quote),
+                    source_file_id=fact_file_id,
+                    source_file_name=fact_file_name if fact_file_id else "",
                     source_quote=quote,
-                    source_page=hit.page,
+                    source_page=page,
+                    evidence=evidence,
                 )
             )
         else:
@@ -195,6 +251,19 @@ def _resolve_source_file(
     文本里做确定性包含校验。找不到就保持空值，绝不编造来源。
     """
 
+    evidence = getattr(item, "evidence", None) or {}
+    if evidence:
+        doc_id = str(evidence.get("source_document_id") or "").strip()
+        file_hash = str(evidence.get("source_file_hash") or "").strip()
+        if not doc_id or not file_hash:
+            return None
+        source = by_id.get(doc_id)
+        if source is None or not source.checksum or source.checksum != file_hash:
+            return None
+        quote = str(evidence.get("source_quote") or item.source_quote or "").strip()
+        if quote and _compact(quote)[:80] not in _compact(source.text_content or ""):
+            return None
+        return source
     if item.source_file_id:
         return by_id.get(item.source_file_id)
     name = (item.source.file or "").strip()
@@ -260,6 +329,7 @@ def save_ledger(
                 "source_page": item.source_page,
                 "provenance_kind": getattr(item, "provenance_kind", "tender_extract"),
                 "supplier_note": getattr(item, "supplier_note", ""),
+                "evidence": item.evidence,
             },
             actor=actor,
             now=now,
@@ -283,6 +353,7 @@ def save_ledger(
                 qty=item.qty,
                 note=item.note,
                 source_quote=item.source_quote,
+                evidence=item.evidence,
             )
             for item in material_rows
         ]
@@ -298,6 +369,7 @@ def save_ledger(
                 category=item.category,
                 mandatory=item.mandatory,
                 source_quote=item.source_quote,
+                evidence=item.evidence,
             )
             for item in ledger.parameters
         ]
@@ -312,6 +384,7 @@ def save_ledger(
                 category=item.category,
                 section_hint=item.section_hint,
                 source_quote=item.source_quote,
+                evidence=item.evidence,
             )
             for item in _dedupe_scoring(ledger.scoring)
         ]
@@ -327,6 +400,7 @@ def save_ledger(
                 marker=item.marker,
                 page=item.page,
                 clause_no=item.clause_no,
+                evidence=item.evidence,
             )
             for item in ledger.requirements
         ]
@@ -338,6 +412,7 @@ def save_ledger(
                 level=item.level,
                 text=item.text,
                 source_quote=item.source_quote,
+                evidence=item.evidence,
             )
             for item in ledger.risks
         ]
@@ -391,6 +466,7 @@ def load_ledger(db: Session, project_id: str) -> FactLedgerV032:
                 source_page=row.source_page,
                 provenance_kind=row.provenance_kind or "tender_extract",
                 supplier_note=row.supplier_note or "",
+                evidence=dict(getattr(row, "evidence", None) or {}),
             )
             for row in facts
         ],
@@ -403,6 +479,7 @@ def load_ledger(db: Session, project_id: str) -> FactLedgerV032:
                     qty=row.qty,
                     note=row.note,
                     source_quote=row.source_quote,
+                    evidence=dict(getattr(row, "evidence", None) or {}),
                 )
                 for row in materials
             ]
@@ -416,6 +493,7 @@ def load_ledger(db: Session, project_id: str) -> FactLedgerV032:
                 category=row.category,
                 mandatory=row.mandatory,
                 source_quote=row.source_quote,
+                evidence=dict(getattr(row, "evidence", None) or {}),
             )
             for row in parameters
         ],
@@ -427,6 +505,7 @@ def load_ledger(db: Session, project_id: str) -> FactLedgerV032:
                 category=row.category,
                 section_hint=row.section_hint,
                 source_quote=row.source_quote,
+                evidence=dict(getattr(row, "evidence", None) or {}),
             )
             for row in scoring
         ],
@@ -437,11 +516,19 @@ def load_ledger(db: Session, project_id: str) -> FactLedgerV032:
                 mandatory=row.mandatory,
                 source_quote=row.source_quote,
                 marker=row.marker or "",
+                page=int(getattr(row, "page", 0) or 0),
+                clause_no=getattr(row, "clause_no", "") or "",
+                evidence=dict(getattr(row, "evidence", None) or {}),
             )
             for row in requirements
         ],
         risks=[
-            RiskItem(level=row.level, text=row.text, source_quote=row.source_quote)
+            RiskItem(
+                level=row.level,
+                text=row.text,
+                source_quote=row.source_quote,
+                evidence=dict(getattr(row, "evidence", None) or {}),
+            )
             for row in risks
         ],
     )
@@ -782,10 +869,14 @@ def update_fact(
     row.status = status
     row.provenance_kind = provenance_kind
     row.supplier_note = supplier_note
+    incoming_evidence = _payload_get(payload, "evidence", None)
     if provenance_kind == "user_supplied":
         row.source_file_id = None
         row.source_quote = ""
         row.source_page = 0
+        row.evidence = {}
+    elif isinstance(incoming_evidence, dict) and incoming_evidence:
+        row.evidence = incoming_evidence
     for field in ("label", "confidence", "required"):
         incoming = _payload_get(payload, field, None)
         if incoming is not None:

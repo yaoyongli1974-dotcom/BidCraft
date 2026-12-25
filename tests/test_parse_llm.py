@@ -10,6 +10,14 @@ import pytest
 
 from bidcraft.config import settings
 from bidcraft.parsing import llm_extract
+
+
+@pytest.fixture(autouse=True)
+def _enable_local_test_model_settings(monkeypatch):
+    """测试使用 loopback 假模型或显式授权用例；避免其他用例的 db fixture 把 offline 遗留为 True。"""
+
+    monkeypatch.setattr(settings, "offline", False)
+    monkeypatch.setattr(settings, "parse_llm", True)
 from bidcraft.pipeline import parse_documents
 
 
@@ -21,6 +29,13 @@ class FakeModelClient:
     instances: ClassVar[list[FakeModelClient]] = []
 
     def __init__(self, endpoint):
+        if endpoint is None:
+            from bidcraft.model_config import Endpoint
+            endpoint = Endpoint(
+                model_base_url="http://127.0.0.1:11434/v1",
+                model_name="fake-local",
+                provider="ollama",
+            )
         self.endpoint = endpoint
         self.calls = 0
         FakeModelClient.instances.append(self)
@@ -117,6 +132,10 @@ def test_llm_failure_falls_back_to_rule_extraction(tmp_path):
 
     class FailingClient:
         available = True
+        from bidcraft.model_config import Endpoint as _Endpoint
+        endpoint = _Endpoint(
+            model_base_url="http://127.0.0.1:11434/v1", model_name="fake-local", provider="ollama"
+        )
 
         def complete(self, messages, **_kwargs):
             raise RuntimeError("upstream timeout")

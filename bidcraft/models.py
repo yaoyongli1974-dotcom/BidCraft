@@ -107,6 +107,9 @@ class Fact(Base):
         default="",
         comment="编制人补充说明；仅 user_supplied 必填，历史 NULL 视为空说明",
     )
+    #: 字段级证据（v0.35.5 PR#30 加固）：来源文件/哈希/分片/页码/引文/校验结果；
+    #: 历史行 NULL 按空对象读取，不伪造来源。
+    evidence: Mapped[dict | None] = mapped_column(JSON, nullable=True, default=dict)
     # 人工确认治理：只有 confirmed/manual 才由服务端盖章；重解析默认保留原确认，
     # 取值/单位被改写时清空这两个字段并让引用章节退回复核。
     confirmed_by: Mapped[str | None] = mapped_column(
@@ -151,6 +154,7 @@ class Material(Base):
     qty: Mapped[float | None] = mapped_column(Float, nullable=True)
     note: Mapped[str] = mapped_column(Text, default="")
     source_quote: Mapped[str] = mapped_column(Text, default="")
+    evidence: Mapped[dict | None] = mapped_column(JSON, nullable=True, default=dict)
 
 
 class BidPackage(Base):
@@ -349,6 +353,7 @@ class Parameter(Base):
     category: Mapped[str] = mapped_column(String(80), default="")
     mandatory: Mapped[bool] = mapped_column(Boolean, default=True)
     source_quote: Mapped[str] = mapped_column(Text, default="")
+    evidence: Mapped[dict | None] = mapped_column(JSON, nullable=True, default=dict)
 
 
 class ScoringItem(Base):
@@ -362,6 +367,7 @@ class ScoringItem(Base):
     category: Mapped[str] = mapped_column(String(80), default="")
     section_hint: Mapped[str] = mapped_column(String(255), default="")
     source_quote: Mapped[str] = mapped_column(Text, default="")
+    evidence: Mapped[dict | None] = mapped_column(JSON, nullable=True, default=dict)
     # R39 得分回填：本项目（或对标中标人）在该评分项的实际得分与备注。
     actual_score: Mapped[float | None] = mapped_column(Float, nullable=True)
     actual_bidder: Mapped[str] = mapped_column(String(80), default="")
@@ -396,6 +402,7 @@ class Requirement(Base):
     section_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     node_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     auto_covered: Mapped[bool] = mapped_column(Boolean, default=False)
+    evidence: Mapped[dict | None] = mapped_column(JSON, nullable=True, default=dict)
 
 
 class Risk(Base):
@@ -406,6 +413,7 @@ class Risk(Base):
     level: Mapped[str] = mapped_column(String(20), default="major")
     text: Mapped[str] = mapped_column(Text, nullable=False)
     source_quote: Mapped[str] = mapped_column(Text, default="")
+    evidence: Mapped[dict | None] = mapped_column(JSON, nullable=True, default=dict)
 
 
 class OutlineNode(Base):

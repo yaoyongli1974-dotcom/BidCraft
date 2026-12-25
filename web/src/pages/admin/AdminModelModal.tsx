@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react'
-import { AlertTriangle, KeyRound } from 'lucide-react'
-import type { ModelConfig, ModelInput } from '../../lib/types'
+import { AlertTriangle, KeyRound, RefreshCw } from 'lucide-react'
+import type { DiscoveredModel, ModelConfig, ModelInput } from '../../lib/types'
 import { MODEL_KINDS, MODEL_PROVIDERS, modelKindMeta } from '../../lib/format'
-import { createModel, updateModel } from '../../api/compliance'
+import { createModel, discoverModels, updateModel } from '../../api/compliance'
 import { messageOf } from '../../lib/http'
 import { Modal } from '../../components/Modal'
 import { Button } from '../../components/Button'
@@ -43,6 +43,15 @@ export function AdminModelModal({
   const [enabled, setEnabled] = useState(true)
   const [isDefault, setIsDefault] = useState(false)
   const [clearKey, setClearKey] = useState(false)
+  const [contextLength, setContextLength] = useState('')
+  const [discovering, setDiscovering] = useState(false)
+  const [discovered, setDiscovered] = useState<DiscoveredModel[]>([])
+  const [selectedDiscovered, setSelectedDiscovered] = useState('')
+  const [discoverMessage, setDiscoverMessage] = useState('')
+  const [discoverOk, setDiscoverOk] = useState(false)
+  const [maxTokensAutoFilled, setMaxTokensAutoFilled] = useState(false)
+  const [maxTokensTouched, setMaxTokensTouched] = useState(false)
+  const [contextAutoFilled, setContextAutoFilled] = useState(false)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [touched, setTouched] = useState(false)
@@ -50,6 +59,14 @@ export function AdminModelModal({
   useEffect(() => {
     if (!open) return
     setSaving(false)
+    setDiscovering(false)
+    setDiscovered([])
+    setSelectedDiscovered('')
+    setDiscoverMessage('')
+    setDiscoverOk(false)
+    setMaxTokensAutoFilled(false)
+    setMaxTokensTouched(false)
+    setContextAutoFilled(false)
     setError(null)
     setTouched(false)
     if (mode === 'edit' && model) {
@@ -62,6 +79,8 @@ export function AdminModelModal({
       setTemperature(model.temperature ?? 0.4)
       setMaxTokens(model.max_tokens ?? 4000)
       setOptionsText(JSON.stringify(model.options || {}, null, 2))
+      const rawContext = Number((model.options || {}).context_length)
+      setContextLength(Number.isFinite(rawContext) && rawContext > 0 ? String(Math.round(rawContext)) : '')
       setEnabled(Boolean(model.enabled))
       setIsDefault(Boolean(model.is_default))
       setClearKey(false)
@@ -75,6 +94,7 @@ export function AdminModelModal({
       setTemperature(0.4)
       setMaxTokens(4000)
       setOptionsText('{}')
+      setContextLength('')
       setEnabled(true)
       setIsDefault(false)
       setClearKey(false)
@@ -88,6 +108,91 @@ export function AdminModelModal({
   }, [kind, provider])
 
   const kindMeta = modelKindMeta(kind)
+
+  const clearDiscovery = () => {
+    setDiscovered([])
+    setSelectedDiscovered('')
+    setDiscoverMessage('')
+    setDiscoverOk(false)
+  }
+
+  const applyDiscovered = (item: DiscoveredModel) => {
+    setSelectedDiscovered(item.id)
+    setModelId(item.id)
+    if (!name.trim()) setName(item.name || item.id)
+    const contextReported = item.context_length_status === 'REPORTED'
+    const contextValue = contextReported ? Number(item.context_length) : NaN
+    if (Number.isFinite(contextValue) && contextValue > 0) {
+      setContextLength(String(Math.round(contextValue)))
+      setContextAutoFilled(true)
+    } else if (contextAutoFilled) {
+      // Only clear a previously auto-filled suggestion; keep human-entered values.
+      setContextLength('')
+      setContextAutoFilled(false)
+    }
+    const outputReported = item.max_output_tokens_status === 'REPORTED'
+    const outputValue = outputReported ? Number(item.max_output_tokens) : NaN
+    const hasManualMaxTokens = maxTokensTouched || (mode === 'edit' && !maxTokensAutoFilled)
+    if (Number.isFinite(outputValue) && outputValue > 0 && !hasManualMaxTokens) {
+      setMaxTokens(Math.min(200000, Math.max(1, Math.round(outputValue))))
+      setMaxTokensAutoFilled(true)
+    }
+  }
+
+  const describeValue = (item: DiscoveredModel, field: 'context' | 'output') => {
+    const value = field === 'context' ? item.context_length : item.max_output_tokens
+    const status = field === 'context' ? item.context_length_status : item.max_output_tokens_status
+    if (status === 'AMBIGUOUS') return '端点返回冲突值，需人工确认'
+    if (value && status === 'REPORTED') return `${value} tokens`
+    return '未获取到，需人工填写'
+  }
+
+  const sourceLabel = (item: DiscoveredModel) => {
+    if (item.metadata_source === 'ollama_show') return '本地模型元数据'
+    if (item.metadata_source === 'ollama_metadata') return '本地模型列表'
+    if (item.metadata_source === 'endpoint_metadata') return '端点报告值'
+    return '未获取到来源'
+  }
+
+  const runDiscover = async () => {
+    if (!baseUrl.trim()) {
+      setDiscoverOk(false)
+      setDiscoverMessage('请先填写 Base URL。')
+      return
+    }
+    setDiscovering(true)
+    setDiscovered([])
+    setSelectedDiscovered('')
+    setDiscoverMessage('')
+    setDiscoverOk(false)
+    try {
+      const result = await discoverModels({
+        base_url: baseUrl.trim(),
+        provider,
+        kind,
+        ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
+        ...(mode === 'edit' && model && !apiKey.trim() && !clearKey && model.has_api_key
+          ? { config_id: model.id }
+          : {}),
+      })
+      const list = Array.isArray(result.models) ? result.models : []
+      setDiscovered(list)
+      setDiscoverOk(Boolean(result.ok && list.length))
+      setDiscoverMessage(result.message || (result.ok ? '已获取模型参数' : '未获取到模型参数'))
+      if (result.ok && list.length) {
+        const preferred = list.find((entry) => entry.id === modelId.trim()) || list[0]
+        applyDiscovered(preferred)
+      }
+    } catch (err) {
+      setDiscoverOk(false)
+      setDiscoverMessage(messageOf(err))
+    } finally {
+      setDiscovering(false)
+    }
+  }
+
+  const selectedDiscoveredModel =
+    discovered.find((entry) => entry.id === selectedDiscovered) || discovered[0]
 
   const submit = async () => {
     setTouched(true)
@@ -105,6 +210,16 @@ export function AdminModelModal({
         setError('高级参数不是合法的 JSON。')
         return
       }
+    }
+    if (contextLength.trim()) {
+      const parsedContext = Math.round(Number(contextLength))
+      if (!Number.isFinite(parsedContext) || parsedContext <= 0) {
+        setError('上下文长度必须是正整数。')
+        return
+      }
+      options = { ...options, context_length: parsedContext }
+    } else {
+      delete options.context_length
     }
     setSaving(true)
     setError(null)
@@ -206,7 +321,10 @@ export function AdminModelModal({
               id="model-kind"
               className="select"
               value={kind}
-              onChange={(event) => setKind(event.target.value)}
+              onChange={(event) => {
+                setKind(event.target.value)
+                clearDiscovery()
+              }}
               disabled={saving}
             >
               {MODEL_KINDS.map((item) => (
@@ -223,7 +341,10 @@ export function AdminModelModal({
               id="model-provider"
               className="select"
               value={provider}
-              onChange={(event) => setProvider(event.target.value)}
+              onChange={(event) => {
+                setProvider(event.target.value)
+                clearDiscovery()
+              }}
               disabled={saving}
             >
               {allowedProviders.map(([id, label]) => (
@@ -255,7 +376,10 @@ export function AdminModelModal({
               id="model-base-url"
               className="input mono"
               value={baseUrl}
-              onChange={(event) => setBaseUrl(event.target.value)}
+              onChange={(event) => {
+                setBaseUrl(event.target.value)
+                clearDiscovery()
+              }}
               placeholder="例如：http://127.0.0.1:11434/v1"
               disabled={saving}
             />
@@ -303,6 +427,87 @@ export function AdminModelModal({
             )}
           </div>
 
+          <div className="form-field admin-form-span">
+            <label>自动获取模型参数</label>
+            <div className="admin-key-input">
+              <Button
+                id="model-discover"
+                variant="secondary"
+                size="sm"
+                type="button"
+                icon={<RefreshCw size={14} aria-hidden />}
+                loading={discovering}
+                disabled={saving || !baseUrl.trim()}
+                onClick={() => void runDiscover()}
+              >
+                {discovering ? '正在获取' : '获取模型参数'}
+              </Button>
+              <span className="field-hint">
+                填写 Base URL 和 API 密钥后，从端点读取模型 ID、模型名称、上下文长度等信息并自动填充。
+              </span>
+            </div>
+            {discoverMessage && (
+              <div className={discoverOk ? 'field-hint' : 'form-alert'} role="status">
+                {discoverMessage}
+              </div>
+            )}
+            {discovered.length > 0 && (
+              <>
+                <label htmlFor="model-discovered-select">发现的模型（{discovered.length}）</label>
+                <select
+                  id="model-discovered-select"
+                  className="select"
+                  value={selectedDiscovered}
+                  onChange={(event) => {
+                    const item = discovered.find((entry) => entry.id === event.target.value)
+                    if (item) applyDiscovered(item)
+                  }}
+                  disabled={saving || discovering}
+                >
+                  {discovered.map((item) => (
+                    <option key={item.id} value={item.id}>
+                      {item.name || item.id} · {item.id}
+                      {item.context_length_status === 'REPORTED' && item.context_length
+                        ? ` · 上下文 ${item.context_length} tokens`
+                        : ''}
+                    </option>
+                  ))}
+                </select>
+                {selectedDiscoveredModel && (
+                  <p className="field-hint">
+                    模型 ID：{selectedDiscoveredModel.id} · 模型名称：
+                    {selectedDiscoveredModel.name || selectedDiscoveredModel.id} · 上下文长度：
+                    {describeValue(selectedDiscoveredModel, 'context')} · 最大输出：
+                    {describeValue(selectedDiscoveredModel, 'output')} · 来源：
+                    {sourceLabel(selectedDiscoveredModel)}
+                  </p>
+                )}
+                <p className="field-hint">
+                  发现结果仅为配置建议，来源为端点元数据，不代表模型推理能力已经过验证。
+                </p>
+              </>
+            )}
+          </div>
+
+          <div className="form-field">
+            <label htmlFor="model-context-length">上下文长度（tokens）</label>
+            <input
+              id="model-context-length"
+              className="input input--number"
+              type="number"
+              min={1}
+              step={1}
+              value={contextLength}
+              onChange={(event) => {
+                setContextLength(event.target.value)
+                setContextAutoFilled(false)
+              }}
+              placeholder="可自动获取"
+              disabled={saving}
+            />
+            <p className="field-hint">保存到 options.context_length；端点未返回时可手动填写。</p>
+          </div>
+
           <div className="form-field">
             <label htmlFor="model-temperature">温度</label>
             <input
@@ -328,7 +533,13 @@ export function AdminModelModal({
               max={200000}
               step={1}
               value={maxTokens}
-              onChange={(event) => setMaxTokens(Number(event.target.value))}
+              onChange={(event) => {
+                setMaxTokens(Number(event.target.value))
+                setMaxTokensAutoFilled(false)
+                setMaxTokensTouched(true)
+    setMaxTokensTouched(false)
+    setContextAutoFilled(false)
+              }}
               disabled={saving}
             />
           </div>

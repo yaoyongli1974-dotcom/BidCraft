@@ -2,11 +2,23 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from pathlib import Path
 
+import pytest
+
+from bidcraft.config import settings
 from bidcraft.parsing import llm_extract
+
+
+@pytest.fixture(autouse=True)
+def _enable_local_test_model_settings(monkeypatch):
+    """测试使用 loopback 假模型或显式授权用例；避免其他用例的 db fixture 把 offline 遗留为 True。"""
+
+    monkeypatch.setattr(settings, "offline", False)
+    monkeypatch.setattr(settings, "parse_llm", True)
 from bidcraft.rules.loader import load_package
 
 ROOT = Path(__file__).resolve().parent / "fixtures" / "tender_llm"
@@ -19,6 +31,13 @@ class SyntheticModel:
     available = True
 
     def __init__(self, endpoint=None):
+        if endpoint is None:
+            from bidcraft.model_config import Endpoint
+            endpoint = Endpoint(
+                model_base_url="http://127.0.0.1:11434/v1",
+                model_name="fake-local",
+                provider="ollama",
+            )
         self.endpoint = endpoint
 
     def complete(self, messages, **_kwargs):
@@ -52,8 +71,23 @@ def _metrics(cases: list[dict]) -> list[dict]:
     package = load_package("weakcurrent-cabling")
     rows: list[dict] = []
     for case in cases:
+        text = case["text"]
         meta = llm_extract.extract_with_llm(
-            case["text"], package, client=SyntheticModel(), chunk_chars=2000, max_chunks=12
+            text,
+            package,
+            client=SyntheticModel(),
+            chunk_chars=2000,
+            max_chunks=12,
+            documents=[
+                {
+                    "source_document_id": case["id"],
+                    "source_file_hash": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                    "source_filename": f"{case['id']}.txt",
+                    "text": text,
+                    "pages": [text],
+                    "source_index": 0,
+                }
+            ],
         )
         fields = meta.result.fields
         annotations = case["annotations"]
