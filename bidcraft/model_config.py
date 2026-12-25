@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import contextvars
 import ipaddress
 import json
 import math
 import re
 import socket
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 import httpcore
 import httpx
@@ -537,8 +541,85 @@ def _classify_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str:
     return "reserved"
 
 
-def _discover_dns(host: str, port: int) -> list[str]:
-    return _resolve_addresses(host, port)
+@dataclass(slots=True)
+class DnsSnapshot:
+    """Immutable DNS authorization snapshot bound to one discovery request."""
+
+    hostname: str
+    port: int
+    scheme: str
+    cname_chain: list[str]
+    addresses: list[str]
+    classifications: dict[str, str]
+    authorized_endpoint: str
+    resolved_at: float
+    deadline: float
+    status: str
+
+
+_DNS_POOL_WORKERS = 4
+_DNS_MAX_PENDING = 16
+_DNS_POOL = ThreadPoolExecutor(max_workers=_DNS_POOL_WORKERS, thread_name_prefix="bidcraft-dns")
+_DNS_LOCK = threading.Lock()
+_DNS_PENDING = 0
+_DNS_QUERY_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "bidcraft_dns_query_deadline", default=None
+)
+
+
+def _getaddrinfo_bounded(host: str, port: int, timeout: float):
+    """Run blocking getaddrinfo in a bounded pool; never create unbounded threads."""
+
+    global _DNS_PENDING
+    if timeout <= 0:
+        raise DiscoveryNetworkError("DNS 解析超过总时间预算")
+    with _DNS_LOCK:
+        if _DNS_PENDING >= _DNS_MAX_PENDING:
+            raise DiscoveryNetworkError("DNS 解析队列已满")
+        _DNS_PENDING += 1
+
+    def _release(_future) -> None:
+        global _DNS_PENDING
+        with _DNS_LOCK:
+            _DNS_PENDING = max(0, _DNS_PENDING - 1)
+
+    try:
+        future = _DNS_POOL.submit(
+            socket.getaddrinfo,
+            host,
+            port,
+            0,
+            socket.SOCK_STREAM,
+        )
+    except Exception:
+        with _DNS_LOCK:
+            _DNS_PENDING = max(0, _DNS_PENDING - 1)
+        raise
+    future.add_done_callback(_release)
+    try:
+        return future.result(timeout=timeout)
+    except FutureTimeoutError as exc:
+        # Python cannot forcibly stop a blocked getaddrinfo call. The bounded pool
+        # and pending queue cap prevent unlimited worker/thread growth.
+        future.cancel()
+        raise DiscoveryNetworkError(f"DNS 解析超时（{timeout:.2f}s）") from exc
+
+
+def _discover_dns(host: str, port: int):
+    configured_timeout = float(settings.model_discovery_dns_timeout_seconds)
+    deadline = _DNS_QUERY_DEADLINE.get()
+    timeout = configured_timeout
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise DiscoveryNetworkError("DNS 解析超过总时间预算")
+        timeout = min(timeout, remaining)
+    try:
+        return _getaddrinfo_bounded(host, port, timeout)
+    except DiscoveryNetworkError:
+        raise
+    except (socket.gaierror, OSError) as exc:
+        raise DiscoveryNetworkError("无法解析目标主机") from exc
 
 
 class DiscoveryNetworkAdapter:
@@ -551,15 +632,21 @@ class DiscoveryNetworkAdapter:
         return _make_discovery_client(addresses, request_timeout)
 
 
-def _resolve_addresses(host: str, port: int) -> list[str]:
+def _dns_records_for(host: str, port: int) -> tuple[str, list[str]]:
     try:
         infos = DiscoveryNetworkAdapter.resolve(host, port)
+    except DiscoveryNetworkError:
+        raise
     except (socket.gaierror, OSError) as exc:
         raise DiscoveryNetworkError("无法解析目标主机") from exc
     addresses: list[str] = []
-    for family, _type, _proto, _canon, sockaddr in infos:
+    canonical_candidates: list[str] = []
+    for family, _type, _proto, canon, sockaddr in infos:
         if family not in {socket.AF_INET, socket.AF_INET6} or not sockaddr:
             continue
+        canonical = str(canon or "").strip().lower().rstrip(".")
+        if canonical and canonical not in canonical_candidates:
+            canonical_candidates.append(canonical)
         raw = sockaddr[0]
         try:
             normalized = str(ipaddress.ip_address(raw))
@@ -567,9 +654,106 @@ def _resolve_addresses(host: str, port: int) -> list[str]:
             continue
         if normalized not in addresses:
             addresses.append(normalized)
+    if len(canonical_candidates) > 1:
+        raise DiscoveryNetworkError("DNS 返回多个不一致的 canonical 目标")
+    canonical = canonical_candidates[0] if canonical_candidates else ""
+    return canonical, addresses
+
+
+def _resolve_addresses(host: str, port: int) -> list[str]:
+    _canonical, addresses = _dns_records_for(host, port)
     if not addresses:
         raise DiscoveryNetworkError("目标主机没有可用地址")
     return addresses
+
+
+def _resolve_dns_snapshot(
+    host: str,
+    port: int,
+    *,
+    scheme: str,
+    canonical_endpoint: str,
+    deadline: float,
+) -> DnsSnapshot:
+    """Resolve CNAME/A/AAAA into a bounded immutable snapshot.
+
+    System resolvers generally return the final A/AAAA set after their own CNAME
+    recursion; the canonical name is still followed up to the configured depth so
+    aliases can be recorded and loops/over-depth responses fail closed.
+    """
+
+    started = time.monotonic()
+    dns_budget = float(settings.model_discovery_dns_budget_seconds)
+    dns_deadline = min(deadline, started + dns_budget)
+    max_depth = int(settings.model_discovery_dns_max_depth)
+    max_addresses = int(settings.model_discovery_dns_max_addresses)
+    current = (host or "").strip().lower().rstrip(".")
+    seen: set[str] = set()
+    chain: list[str] = []
+    addresses: list[str] = []
+    classifications: dict[str, str] = {}
+
+    for depth in range(max_depth):
+        if not current:
+            raise DiscoveryNetworkError("DNS 主机名为空")
+        if time.monotonic() > dns_deadline:
+            raise DiscoveryNetworkError("DNS 解析超过时间预算")
+        token = _DNS_QUERY_DEADLINE.set(dns_deadline)
+        try:
+            canonical, found = _dns_records_for(current, port)
+        finally:
+            _DNS_QUERY_DEADLINE.reset(token)
+        if not found:
+            raise DiscoveryNetworkError(f"目标主机 {current} 没有可用地址")
+        chain.append(current)
+        seen.add(current)
+        for address in found:
+            if address in addresses:
+                continue
+            if len(addresses) >= max_addresses:
+                raise DiscoveryNetworkError("DNS 地址数量超过上限")
+            addresses.append(address)
+            classifications[address] = _classify_ip(ipaddress.ip_address(address))
+        if not canonical or canonical == current:
+            return DnsSnapshot(
+                hostname=host.strip().lower().rstrip("."),
+                port=port,
+                scheme=scheme,
+                cname_chain=chain,
+                addresses=addresses,
+                classifications=classifications,
+                authorized_endpoint=canonical_endpoint,
+                resolved_at=time.time(),
+                deadline=dns_deadline,
+                status="RESOLVED",
+            )
+        if canonical in seen:
+            raise DiscoveryNetworkError("CNAME 循环")
+        if depth + 1 >= max_depth:
+            raise DiscoveryNetworkError("CNAME 递归深度超过上限")
+        current = canonical
+    raise DiscoveryNetworkError("CNAME 递归深度超过上限")
+
+
+def _validate_snapshot_addresses(
+    snapshot: DnsSnapshot,
+    *,
+    allow_trusted_private: bool,
+) -> list[str]:
+    values = set(snapshot.classifications.values())
+    if "link_local" in values or "multicast" in values or "unspecified" in values or "reserved" in values:
+        raise DiscoveryNetworkError("目标地址属于禁止访问的网络类型")
+    if values <= {"loopback"}:
+        return snapshot.addresses
+    if "loopback" in values:
+        raise DiscoveryNetworkError("目标主机同时解析到 loopback 与非 loopback 地址")
+    if allow_trusted_private and values <= {"private"}:
+        return snapshot.addresses
+    if values <= {"public"}:
+        return snapshot.addresses
+    if "private" in values:
+        raise DiscoveryNetworkError("私网地址未登记为可信模型服务")
+    raise DiscoveryNetworkError("目标地址类型混合，禁止连接")
 
 
 def _validate_discovery_addresses(
@@ -578,26 +762,78 @@ def _validate_discovery_addresses(
     *,
     allow_trusted_private: bool,
     provider: str,
+    scheme: str = "http",
+    canonical_endpoint: str = "",
+    deadline: float | None = None,
 ) -> list[str]:
     # Provider labels are display metadata only; every network decision is based
     # on the resolved address classes below.
     del provider
-    addresses = _resolve_addresses(host, port)
-    classes = {ip: _classify_ip(ipaddress.ip_address(ip)) for ip in addresses}
-    values = set(classes.values())
-    if "link_local" in values or "multicast" in values or "unspecified" in values or "reserved" in values:
-        raise DiscoveryNetworkError("目标地址属于禁止访问的网络类型")
-    if values <= {"loopback"}:
-        return addresses
-    if "loopback" in values:
-        raise DiscoveryNetworkError("目标主机同时解析到 loopback 与非 loopback 地址")
-    if allow_trusted_private and values <= {"private"}:
-        return addresses
-    if values <= {"public"}:
-        return addresses
-    if "private" in values:
-        raise DiscoveryNetworkError("私网地址未登记为可信模型服务")
-    raise DiscoveryNetworkError("目标地址类型混合，禁止连接")
+    snapshot = _resolve_dns_snapshot(
+        host,
+        port,
+        scheme=scheme,
+        canonical_endpoint=canonical_endpoint,
+        deadline=deadline if deadline is not None else time.monotonic() + settings.model_discovery_dns_budget_seconds,
+    )
+    return _validate_snapshot_addresses(snapshot, allow_trusted_private=allow_trusted_private)
+
+
+def _validated_discovery_url(
+    base_url: str,
+    *,
+    provider: str,
+    allow_trusted_private: bool,
+    deadline: float | None = None,
+    diagnostics: dict | None = None,
+) -> tuple[str, list[str]]:
+    canonical, error = canonical_parse_llm_endpoint(base_url)
+    if canonical is None:
+        raise DiscoveryNetworkError(error)
+    parsed = urlsplit(canonical)
+    host = (parsed.hostname or "").lower()
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    if diagnostics is not None:
+        diagnostics.update(
+            provider=provider,
+            scheme=parsed.scheme,
+            normalized_hostname=host,
+            normalized_port=port,
+        )
+    dns_started = time.monotonic()
+    snapshot = _resolve_dns_snapshot(
+        host,
+        port,
+        scheme=parsed.scheme,
+        canonical_endpoint=canonical,
+        deadline=deadline if deadline is not None else time.monotonic() + settings.model_discovery_budget_seconds,
+    )
+    try:
+        addresses = _validate_snapshot_addresses(
+            snapshot,
+            allow_trusted_private=allow_trusted_private,
+        )
+    except DiscoveryNetworkError as exc:
+        if diagnostics is not None:
+            diagnostics.update(
+                dns_status="REJECTED",
+                dns_elapsed_ms=int((time.monotonic() - dns_started) * 1000),
+                resolved_address_count=len(snapshot.addresses),
+                authorized_address_count=0,
+                cname_depth=max(0, len(snapshot.cname_chain) - 1),
+                failure_stage="dns_validation",
+                failure_detail=str(exc)[:200],
+            )
+        raise
+    if diagnostics is not None:
+        diagnostics.update(
+            dns_status=snapshot.status,
+            dns_elapsed_ms=int((time.monotonic() - dns_started) * 1000),
+            resolved_address_count=len(snapshot.addresses),
+            authorized_address_count=len(addresses),
+            cname_depth=max(0, len(snapshot.cname_chain) - 1),
+        )
+    return canonical, addresses
 
 
 class _PinnedNetworkBackend(httpcore.SyncBackend):
@@ -625,31 +861,10 @@ class _PinnedNetworkBackend(httpcore.SyncBackend):
                     local_address=local_address,
                     socket_options=socket_options,
                 )
-            except (OSError, httpcore.ConnectError) as exc:  # pragma: no cover - exercised via fake backends
+            except (OSError, httpcore.ConnectError) as exc:
                 last_error = exc
                 continue
         raise DiscoveryNetworkError(str(last_error) if last_error else "无法连接目标地址")
-
-
-def _validated_discovery_url(
-    base_url: str,
-    *,
-    provider: str,
-    allow_trusted_private: bool,
-) -> tuple[str, list[str]]:
-    canonical, error = canonical_parse_llm_endpoint(base_url)
-    if canonical is None:
-        raise DiscoveryNetworkError(error)
-    parsed = urlsplit(canonical)
-    host = (parsed.hostname or "").lower()
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    addresses = _validate_discovery_addresses(
-        host,
-        port,
-        allow_trusted_private=allow_trusted_private,
-        provider=provider,
-    )
-    return canonical, addresses
 
 
 def _make_discovery_client(addresses: list[str], request_timeout: float) -> httpx.Client:
@@ -716,7 +931,12 @@ def _read_limited_json(
     except httpx.HTTPError as exc:
         message = _mask_secret(str(exc), secret)
         raise DiscoveryNetworkError(f"连接失败：{message}") from exc
-    return _parse_checked_json(raw, max_bytes=max_bytes, secret=secret)
+    if time.monotonic() > deadline:
+        raise TimeoutError("发现请求超过总时间预算")
+    payload = _parse_checked_json(raw, max_bytes=max_bytes, secret=secret)
+    if time.monotonic() > deadline:
+        raise TimeoutError("发现请求超过总时间预算")
+    return payload
 
 
 def _check_json_depth(value: object, depth: int = 0) -> None:
@@ -833,6 +1053,7 @@ def _discover_ollama(
     api_key: str,
     started: float,
     deadline: float,
+    diagnostics: dict | None = None,
 ) -> dict:
     def elapsed() -> int:
         return int((time.monotonic() - started) * 1000)
@@ -845,6 +1066,8 @@ def _discover_ollama(
         ollama_base,
         provider=provider,
         allow_trusted_private=ollama_base in trusted_set,
+        deadline=deadline,
+        diagnostics=diagnostics,
     )
     headers = _discovery_headers(api_key)
     with DiscoveryNetworkAdapter.client(addresses, settings.model_discovery_request_timeout_seconds) as client:
@@ -1016,9 +1239,50 @@ def discover_models(
     through the unified authorization service, validates all DNS answers and
     connects only to pinned addresses (no redirects, no API key leaks).
     """
-    del kind  # Reserved for provider-specific discovery policy; listing is shared.
     started = time.monotonic()
     deadline = started + settings.model_discovery_budget_seconds
+    diagnostics: dict = {
+        "discovery_request_id": uuid4().hex,
+        "provider": provider,
+        "total_budget_ms": int(settings.model_discovery_budget_seconds * 1000),
+        "cancellation_status": "none",
+    }
+    result = _discover_models_impl(
+        base_url,
+        provider=provider,
+        kind=kind,
+        api_key=api_key,
+        started=started,
+        deadline=deadline,
+        diagnostics=diagnostics,
+    )
+    now = time.monotonic()
+    reason = str(result.get("reason") or "")
+    diagnostics.update(
+        status=result.get("status", "FAILED"),
+        failure_stage=diagnostics.get("failure_stage") or reason or "",
+        partial_success=result.get("status") == "PARTIAL",
+        failed_model_count=int(result.get("failed_model_count") or 0),
+        total_elapsed_ms=int((now - started) * 1000),
+        deadline_remaining_ms=max(0, int((deadline - now) * 1000)),
+    )
+    if reason == "timeout" or "超时" in str(result.get("message") or ""):
+        diagnostics["cancellation_status"] = "timed_out"
+    result["diagnostics"] = diagnostics
+    return result
+
+
+def _discover_models_impl(
+    base_url: str,
+    *,
+    provider: str = "openai",
+    kind: str = "chat",
+    api_key: str = "",
+    started: float,
+    deadline: float,
+    diagnostics: dict,
+) -> dict:
+    del kind  # Reserved for provider-specific discovery policy; listing is shared.
 
     def elapsed() -> int:
         return int((time.monotonic() - started) * 1000)
@@ -1047,6 +1311,7 @@ def discover_models(
                 api_key=api_key,
                 started=started,
                 deadline=deadline,
+                diagnostics=diagnostics,
             )
         except DiscoveryNetworkError as exc:
             return _discovery_failure(f"Ollama 发现失败：{exc}", elapsed, api_key, reason="ssrf_blocked")
@@ -1058,6 +1323,8 @@ def discover_models(
             canonical,
             provider=provider,
             allow_trusted_private=allow_trusted_private,
+            deadline=deadline,
+            diagnostics=diagnostics,
         )
     except DiscoveryNetworkError as exc:
         return _discovery_failure(f"端点地址被安全检查拒绝：{exc}", elapsed, api_key, reason="ssrf_blocked")

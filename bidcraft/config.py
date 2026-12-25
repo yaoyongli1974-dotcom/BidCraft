@@ -437,6 +437,20 @@ class Settings:
     model_discovery_max_metadata_bytes: int = field(
         default_factory=lambda: int(os.getenv("BIDCRAFT_MODEL_DISCOVERY_MAX_METADATA_BYTES", "262144"))
     )
+    #: DNS/CNAME discovery budget. These are stage budgets bounded by the overall
+    #: discovery deadline, not independent per-stage allowances.
+    model_discovery_dns_timeout_seconds: float = field(
+        default_factory=lambda: float(os.getenv("BIDCRAFT_MODEL_DISCOVERY_DNS_TIMEOUT_SECONDS", "2"))
+    )
+    model_discovery_dns_budget_seconds: float = field(
+        default_factory=lambda: float(os.getenv("BIDCRAFT_MODEL_DISCOVERY_DNS_BUDGET_SECONDS", "3"))
+    )
+    model_discovery_dns_max_depth: int = field(
+        default_factory=lambda: int(os.getenv("BIDCRAFT_MODEL_DISCOVERY_DNS_MAX_DEPTH", "8"))
+    )
+    model_discovery_dns_max_addresses: int = field(
+        default_factory=lambda: int(os.getenv("BIDCRAFT_MODEL_DISCOVERY_DNS_MAX_ADDRESSES", "32"))
+    )
 
     def parse_llm_authorization(self, endpoint: object | None) -> tuple[bool, str]:
         """统一模型外发授权判定（fail-closed）。
@@ -848,6 +862,16 @@ class Settings:
         )
         self.model_discovery_max_metadata_bytes = max(
             1024, min(512 * 1024, int(self.model_discovery_max_metadata_bytes))
+        )
+        self.model_discovery_dns_timeout_seconds = max(
+            0.5, min(3.0, float(self.model_discovery_dns_timeout_seconds))
+        )
+        self.model_discovery_dns_budget_seconds = max(
+            1.0, min(5.0, float(self.model_discovery_dns_budget_seconds))
+        )
+        self.model_discovery_dns_max_depth = max(1, min(16, int(self.model_discovery_dns_max_depth)))
+        self.model_discovery_dns_max_addresses = max(
+            1, min(64, int(self.model_discovery_dns_max_addresses))
         )
         self.max_uncompressed_upload_bytes = max(1, int(self.max_uncompressed_upload_bytes))
         self.max_parsed_chars = max(1, int(self.max_parsed_chars))
